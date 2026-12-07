@@ -175,11 +175,6 @@ class _Kernel:
                     tcgen05.commit(mbar_ptr, cta_group=tcgen05.CtaGroup.ONE)
             mbarrier_wait(mbar_ptr, 0)
             sync_threads()
-            # Re-arm mbar for second MMA
-            if tidx == cutlass.Int32(0):
-                mbarrier_init(mbar_ptr, 1)
-            mbarrier_init_fence()
-
             # Phase 2: Load A_real (rows M..2M of gA_all = real data), masked MMA
             for step in cutlass.range(M_DIM * K_DIM // 128, unroll_full=False):
                 smem_idx = tidx + step * 128
@@ -194,7 +189,7 @@ class _Kernel:
                     tcgen05mma_ss_mask1(desc_a, desc_b, tmem_col, IDESC_M64_N64, 0)
                 with elect_one():
                     tcgen05.commit(mbar_ptr, cta_group=tcgen05.CtaGroup.ONE)
-            mbarrier_wait(mbar_ptr, 0)
+            mbarrier_wait(mbar_ptr, 1)
             sync_threads()
         else:
             # Simple single-phase no_mask
