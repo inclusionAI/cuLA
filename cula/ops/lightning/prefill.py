@@ -23,6 +23,8 @@ def _cuda_device(value: torch.Tensor | torch.device | str | int) -> torch.device
     device = torch.device(value)
     if device.type != "cuda":
         raise ValueError("Lightning Attention prefill requires a CUDA device")
+    if device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
     return device
 
 
