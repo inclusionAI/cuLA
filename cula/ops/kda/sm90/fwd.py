@@ -280,22 +280,30 @@ def _get_or_build_varlen_layout(seq_lens: tuple[int, ...], device, cu_dtype):
 
 
 def _get_or_build_varlen_metadata(cu_seqlens: torch.Tensor, cu_seqlens_cpu: torch.Tensor | None = None) -> _VarlenMetadata:
-    """Cache varlen metadata (seq_lens, tile offsets, padding flags) for cu_seqlens."""
-    cache_key = (id(cu_seqlens), _stream_key(cu_seqlens.device))
-    version = 0 if torch.is_inference(cu_seqlens) else int(cu_seqlens._version)
-    attrs = (
-        cu_seqlens.data_ptr(),
-        tuple(cu_seqlens.shape),
-        str(cu_seqlens.device),
-        cu_seqlens.dtype,
-        version,
-    )
-    cached = _VARLEN_METADATA_CACHE.get(cache_key)
-    if cached is not None:
-        tensor_ref, cached_attrs, meta = cached
-        if tensor_ref() is cu_seqlens and cached_attrs == attrs:
-            return meta
-        _VARLEN_METADATA_CACHE.pop(cache_key, None)
+    """Cache varlen metadata (seq_lens, tile offsets, padding flags) for cu_seqlens.
+
+    Inference tensors do not track a version counter, so an in-place cu_seqlens
+    mutation after the first call cannot be detected through (id, _version).
+    Rebuild their metadata on every call instead of returning stale boundaries.
+    """
+    is_inference = torch.is_inference(cu_seqlens)
+    cache_key = None
+    attrs = None
+    if not is_inference:
+        cache_key = (id(cu_seqlens), _stream_key(cu_seqlens.device))
+        attrs = (
+            cu_seqlens.data_ptr(),
+            tuple(cu_seqlens.shape),
+            str(cu_seqlens.device),
+            cu_seqlens.dtype,
+            int(cu_seqlens._version),
+        )
+        cached = _VARLEN_METADATA_CACHE.get(cache_key)
+        if cached is not None:
+            tensor_ref, cached_attrs, meta = cached
+            if tensor_ref() is cu_seqlens and cached_attrs == attrs:
+                return meta
+            _VARLEN_METADATA_CACHE.pop(cache_key, None)
 
     src_cpu = cu_seqlens_cpu if cu_seqlens_cpu is not None else cu_seqlens.detach().to("cpu")
     cu_values = tuple(int(v) for v in src_cpu.tolist())
@@ -330,13 +338,14 @@ def _get_or_build_varlen_metadata(cu_seqlens: torch.Tensor, cu_seqlens_cpu: torc
         tile_starts=tile_starts,
         tile_actual_lens=tile_actual_lens,
     )
-    if len(_VARLEN_METADATA_CACHE) >= _VARLEN_LAYOUT_CACHE_MAXSIZE:
-        for k, (ref, _a, _m) in list(_VARLEN_METADATA_CACHE.items()):
-            if ref() is None:
-                _VARLEN_METADATA_CACHE.pop(k, None)
-    if len(_VARLEN_METADATA_CACHE) >= _VARLEN_LAYOUT_CACHE_MAXSIZE:
-        _VARLEN_METADATA_CACHE.pop(next(iter(_VARLEN_METADATA_CACHE)))
-    _VARLEN_METADATA_CACHE[cache_key] = (weakref.ref(cu_seqlens), attrs, meta)
+    if not is_inference:
+        if len(_VARLEN_METADATA_CACHE) >= _VARLEN_LAYOUT_CACHE_MAXSIZE:
+            for k, (ref, _a, _m) in list(_VARLEN_METADATA_CACHE.items()):
+                if ref() is None:
+                    _VARLEN_METADATA_CACHE.pop(k, None)
+        if len(_VARLEN_METADATA_CACHE) >= _VARLEN_LAYOUT_CACHE_MAXSIZE:
+            _VARLEN_METADATA_CACHE.pop(next(iter(_VARLEN_METADATA_CACHE)))
+        _VARLEN_METADATA_CACHE[cache_key] = (weakref.ref(cu_seqlens), attrs, meta)
     return meta
 
 
