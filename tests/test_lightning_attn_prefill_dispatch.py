@@ -178,14 +178,14 @@ def test_packed_dispatch_rejects_invalid_scheduler_policy(
 
 
 def test_unsupported_device_is_a_hard_error_before_backend_import(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(dispatch, "_device_capability", lambda _: (8, 0))
+    monkeypatch.setattr(dispatch, "_device_capability", lambda _: (7, 0))
     monkeypatch.setattr(
         dispatch.importlib,
         "import_module",
         lambda name: pytest.fail(f"unsupported dispatch imported {name}"),
     )
 
-    with pytest.raises(RuntimeError, match="supports SM90, SM100, and SM103"):
+    with pytest.raises(RuntimeError, match="supports SM80, SM90, SM100, and SM103"):
         dispatch._backend_module(torch.device("cuda:0"))
     with pytest.raises(ValueError, match="requires a CUDA device"):
         dispatch._backend_module(torch.device("cpu"))
