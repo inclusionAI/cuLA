@@ -38,16 +38,24 @@ def _backend_name(value: torch.Tensor | torch.device | str | int) -> str:
         return "sm90"
     if capability in {(10, 0), (10, 3)}:
         return "sm100"
+    if capability[0] == 8:
+        return "sm80"
     raise RuntimeError(
-        "Lightning Attention prefill supports SM90, SM100, and SM103; "
+        "Lightning Attention prefill supports SM80, SM90, SM100, and SM103; "
         f"found compute capability sm_{capability[0]}{capability[1]}"
     )
 
 
+_BACKEND_MODULES = {
+    "sm80": "cula.ops.lightning.prefill_sm80",
+    "sm90": "cula.ops.lightning.prefill_sm90",
+    "sm100": "cula.ops.lightning.prefill_sm100",
+}
+
+
 def _backend_module(value: torch.Tensor | torch.device | str | int):
     backend = _backend_name(value)
-    module_name = "cula.ops.lightning.prefill_sm90" if backend == "sm90" else "cula.ops.lightning.prefill_sm100"
-    return backend, importlib.import_module(module_name)
+    return backend, importlib.import_module(_BACKEND_MODULES[backend])
 
 
 def _resolve_persistent(backend: str, persistent: bool | None) -> bool:
@@ -56,7 +64,7 @@ def _resolve_persistent(backend: str, persistent: bool | None) -> bool:
     if persistent is not None and not isinstance(persistent, bool):
         raise TypeError("persistent must be boolean or None")
     if persistent is None:
-        return backend != "sm90"
+        return backend not in {"sm80", "sm90"}
     return persistent
 
 
@@ -72,6 +80,11 @@ def get_lightning_attn_prefill_backend_identity(
         raise TypeError("varlen must be boolean")
     backend, module = _backend_module(device)
     persistent = _resolve_persistent(backend, persistent)
+    if backend == "sm80":
+        return module.get_sm80_lightning_attn_prefill_backend_identity(
+            varlen=varlen,
+            persistent=persistent,
+        )
     if backend == "sm90":
         return module.get_sm90_lightning_attn_prefill_backend_identity(
             varlen=varlen,
