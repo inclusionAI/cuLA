@@ -11,7 +11,7 @@ import cutlass.cute as cute
 
 TARGET_ARCH = "sm_80"
 HEAD_DIM = 128
-TILE_V = 32
+TILE_V = 8
 NUM_WARPS = 4
 THREADS_PER_CTA = NUM_WARPS * 32
 ROWS_PER_WARP = TILE_V // NUM_WARPS  # 8
