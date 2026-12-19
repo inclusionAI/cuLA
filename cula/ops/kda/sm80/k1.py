@@ -259,9 +259,9 @@ def k1_kernel(
         if tidx < 128:
             for r in cutlass.range_constexpr(CHUNK):
                 if actual_len > cutlass.Int32(r):
-                    sQ[r, tidx] = q[token_start + r, tidx, 0]
-                    sK[r, tidx] = k[token_start + r, tidx, 0]
-                    sG_raw[r, tidx] = g[token_start + r, tidx, 0]
+                    sQ[r, tidx] = q[token_start + r, tidx, head_idx]
+                    sK[r, tidx] = k[token_start + r, tidx, head_idx]
+                    sG_raw[r, tidx] = g[token_start + r, tidx, head_idx]
     cute.arch.barrier()
 
     if tidx < 128:

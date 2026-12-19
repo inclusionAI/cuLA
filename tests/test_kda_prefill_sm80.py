@@ -1,0 +1,225 @@
+# Copyright 2025-2026 Ant Group Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+"""SM80 KDA prefill tests against a self-contained pure-torch token recurrence.
+
+Forward-only: compares ``o`` (bf16, [B, T, H, V]) and ``ht`` (fp32, cuLA
+VK layout [N, H, V, K]).  SM80/sm90 cuLA prefill keeps its state VK-transposed
+(``state[v, k]``), so the reference builds the state in that same layout:
+    d      = exp(lower_bound * sigmoid(exp(A_log) * (g + dt_bias)))
+    H      = diag(d) @ H
+    v_new  = sigmoid(beta) * (v - H^T @ k_norm)
+    H      = H + v_new @ k_norm^T
+    o      = H^T @ (q_norm * scale)
+"""
+
+from __future__ import annotations
+
+import pathlib
+import sys
+
+import pytest
+import torch
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
+
+from cula.kda import kda_prefill
+
+pytestmark = [
+    pytest.mark.kda_fast,
+    pytest.mark.skipif(
+        not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 8,
+        reason="SM80-family CUDA device required",
+    ),
+]
+
+D = 128
+
+
+# ---------------------------------------------------------------------------
+# Pure-torch reference (chunk-free, token loop, fp32 accumulate)
+# ---------------------------------------------------------------------------
+def torch_kda_prefill_ref(
+    q,  # (B, T, H, D) bf16
+    k,  # (B, T, H, D) bf16
+    v,  # (B, T, H, D) bf16
+    g,  # (B, T, H, D) bf16, log-space gate input
+    beta,  # (B, T, H) bf16, pre-sigmoid logits
+    A_log,  # (H,) fp32
+    dt_bias,  # (H, D) fp32
+    initial_state=None,  # (N, H, V, K) fp32 (VK layout)
+    scale=None,
+    lower_bound=-5.0,
+    cu_seqlens=None,  # (N+1,) int32
+):
+    """Returns (o: (B, T, H, V) fp32, ht: (N, H, V, K) fp32)."""
+    B, T, H, head_dim = q.shape
+    if scale is None:
+        scale = head_dim**-0.5
+    A = torch.exp(A_log.float())  # (H,)
+    if cu_seqlens is None:
+        seqs = [(b, 0, T) for b in range(B)]
+        n_seqs = B
+    else:
+        cu = cu_seqlens.tolist()
+        seqs = [(0, cu[i], cu[i + 1]) for i in range(len(cu) - 1)]
+        n_seqs = len(seqs)
+
+    if initial_state is None:
+        ht = torch.zeros(n_seqs, H, head_dim, head_dim, dtype=torch.float32, device=q.device)
+    else:
+        ht = initial_state.float().clone()
+    o = torch.zeros(B, T, H, head_dim, dtype=torch.float32, device=q.device)
+
+    for n, (b, start, end) in enumerate(seqs):
+        for t in range(start, end):
+            for h in range(H):
+                qv = q[b, t, h].float()
+                kv = k[b, t, h].float()
+                qn = qv * torch.rsqrt((qv * qv).sum() + 1e-6) * scale
+                kn = kv * torch.rsqrt((kv * kv).sum() + 1e-6)
+
+                x = A[h] * (g[b, t, h].float() + dt_bias[h].float())
+                decay = torch.exp(lower_bound * torch.sigmoid(x))
+
+                # Decay state, then delta-rule update (VK layout: H is [V, K]).
+                state = decay[None, :] * ht[n, h]
+                v_new = torch.sigmoid(beta[b, t, h].float()) * (v[b, t, h].float() - state @ kn)
+                state = state + v_new[:, None] * kn[None, :]
+                ht[n, h] = state
+                o[b, t, h] = state @ qn
+
+    return o, ht
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+def _make_inputs(B, T, H, *, with_state, n_state=None, seed=42):
+    torch.manual_seed(seed)
+    dev = "cuda"
+    q = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=dev)
+    k = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=dev)
+    v = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=dev)
+    g = torch.randn(B, T, H, D, dtype=torch.bfloat16, device=dev)
+    A_log = torch.randn(H, dtype=torch.float32, device=dev) * 0.5
+    dt_bias = torch.randn(H, D, dtype=torch.float32, device=dev) * 0.1
+    # pre-sigmoid logits; kernel runs with use_beta_sigmoid_in_kernel=True
+    beta = torch.randn(B, T, H, dtype=torch.bfloat16, device=dev)
+    n_state = B if n_state is None else n_state
+    h0 = torch.randn(n_state, H, D, D, dtype=torch.float32, device=dev) * 0.1 if with_state else None
+    return q, k, v, g, beta, A_log, dt_bias, h0
+
+
+def _assert_close(name, ref, actual, atol=3e-2, rtol=2e-2):
+    diff = (ref.float() - actual.float()).abs()
+    max_diff = diff.max().item()
+    mean_diff = diff.mean().item()
+    ok = torch.allclose(ref.float(), actual.float(), atol=atol, rtol=rtol)
+    assert ok, f"{name}: max_diff={max_diff:.6f}, mean_diff={mean_diff:.6f}, atol={atol}, rtol={rtol}"
+
+
+def _run(q, k, v, g, beta, A_log, dt_bias, h0, *, output_final_state, cu_seqlens=None):
+    kwargs = {}
+    if cu_seqlens is not None:
+        kwargs["cu_seqlens"] = cu_seqlens
+        kwargs["cu_seqlens_cpu"] = cu_seqlens.cpu()
+    with torch.no_grad():
+        return kda_prefill(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            initial_state=h0,
+            output_final_state=output_final_state,
+            use_beta_sigmoid_in_kernel=True,
+            safe_gate=True,
+            lower_bound=-5.0,
+            **kwargs,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("B", "T", "H", "with_state", "final_state"),
+    [
+        pytest.param(1, 16, 1, False, True, id="B1-T16-H1-aligned"),
+        pytest.param(1, 64, 2, True, True, id="B1-T64-H2-init_state"),
+        pytest.param(1, 63, 1, False, False, id="B1-T63-H1-tail-no_state"),
+        pytest.param(2, 63, 2, True, True, id="B2-T63-H2-tail-init_state"),
+    ],
+)
+def test_kda_prefill_sm80_dense(B, T, H, with_state, final_state):
+    q, k, v, g, beta, A_log, dt_bias, h0 = _make_inputs(B, T, H, with_state=with_state)
+
+    o_ref, ht_ref = torch_kda_prefill_ref(q, k, v, g, beta, A_log, dt_bias, initial_state=h0)
+    o_k, ht_k = _run(q, k, v, g, beta, A_log, dt_bias, h0, output_final_state=final_state)
+
+    _assert_close("output", o_ref, o_k)
+    if final_state:
+        _assert_close("state", ht_ref, ht_k)
+    else:
+        assert ht_k is None
+
+
+@pytest.mark.parametrize(
+    ("cu", "H", "with_state", "final_state"),
+    [
+        pytest.param([0, 15, 32, 63], 2, True, True, id="cu[0,15,32,63]-H2-init_state"),
+        pytest.param([0, 5, 21], 1, False, False, id="cu[0,5,21]-H1-no_state"),
+    ],
+)
+def test_kda_prefill_sm80_varlen(cu, H, with_state, final_state):
+    cu_t = torch.tensor(cu, dtype=torch.int32, device="cuda")
+    total_t = cu[-1]
+    q, k, v, g, beta, A_log, dt_bias, h0 = _make_inputs(
+        1, total_t, H, with_state=with_state, n_state=len(cu) - 1
+    )
+
+    o_ref, ht_ref = torch_kda_prefill_ref(
+        q, k, v, g, beta, A_log, dt_bias, initial_state=h0, cu_seqlens=cu_t
+    )
+    o_k, ht_k = _run(q, k, v, g, beta, A_log, dt_bias, h0, output_final_state=final_state, cu_seqlens=cu_t)
+
+    _assert_close("output", o_ref, o_k)
+    if final_state:
+        _assert_close("state", ht_ref, ht_k)
+    else:
+        assert ht_k is None
+
+
+def test_reference_single_token_matches_manual():
+    """CPU self-check of the reference math/indexing (no kernel needed)."""
+    torch.manual_seed(0)
+    H = 1
+    q = torch.randn(1, 1, H, D, dtype=torch.bfloat16)
+    k = torch.randn(1, 1, H, D, dtype=torch.bfloat16)
+    v = torch.randn(1, 1, H, D, dtype=torch.bfloat16)
+    g = torch.randn(1, 1, H, D, dtype=torch.bfloat16)
+    beta = torch.randn(1, 1, H, dtype=torch.bfloat16)
+    A_log = torch.randn(H, dtype=torch.float32) * 0.5
+    dt_bias = torch.randn(H, D, dtype=torch.float32) * 0.1
+    h0 = torch.randn(1, H, D, D, dtype=torch.float32) * 0.1
+
+    o, ht = torch_kda_prefill_ref(q, k, v, g, beta, A_log, dt_bias, initial_state=h0)
+
+    # Manual single-token step, written from the kernel's gate/l2norm expressions.
+    qv, kv = q[0, 0, 0].float(), k[0, 0, 0].float()
+    qn = qv / torch.sqrt((qv * qv).sum() + 1e-6) * (D**-0.5)
+    kn = kv / torch.sqrt((kv * kv).sum() + 1e-6)
+    x = torch.exp(A_log) * (g[0, 0, 0].float() + dt_bias[0])
+    d = torch.exp(-5.0 * torch.sigmoid(x))
+    s = d[None, :] * h0[0, 0]
+    vn = torch.sigmoid(beta[0, 0, 0].float()) * (v[0, 0, 0].float() - s @ kn)
+    s = s + vn[:, None] * kn[None, :]
+    assert torch.allclose(o[0, 0, 0], s @ qn, atol=1e-5, rtol=1e-5)
+    assert torch.allclose(ht[0, 0], s, atol=1e-5, rtol=1e-5)
+
+
+if __name__ == "__main__":
+    pytest.main([__file__, "-v", "--tb=short"])
