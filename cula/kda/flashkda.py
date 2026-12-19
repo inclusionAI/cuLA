@@ -11,7 +11,18 @@ from torch.amp import custom_bwd, custom_fwd
 from cula.kda._flashkda_arch import assert_flashkda_supported
 from cula.ops.kda.cp_mode import CPMode
 from cula.ops.kda.sm90.cp.plan import plan_prefill
-from cula.ops.kda.sm90.fwd import _seq_tiles_from_problem, _validate_inputs, _validate_launch_options, flash_kda_fwd
+
+
+def _fwd_for_device(device: torch.device):
+    """Return (is_sm80, fwd_module); the sm80 import stays lazy so the module
+    collects even before the SM80 K2 kernel lands."""
+    if torch.cuda.get_device_capability(device)[0] == 8:
+        from cula.ops.kda.sm80 import fwd
+
+        return True, fwd
+    from cula.ops.kda.sm90 import fwd
+
+    return False, fwd
 
 
 def _beta_logits_bf16(beta: torch.Tensor) -> torch.Tensor:
@@ -115,10 +126,15 @@ class HopperChunkKDAFunction(torch.autograd.Function):
         else:
             beta = _beta_logits_bf16(beta)
 
-        problem = _validate_inputs(q, k, v, g, beta, A_log, dt_bias, initial_state, final_state, cu_seqlens, cu_seqlens_cpu)
-        _validate_launch_options(q, out, lower_bound, True)
+        is_sm80, fwd = _fwd_for_device(q.device)
+        problem = fwd._validate_inputs(q, k, v, g, beta, A_log, dt_bias, initial_state, final_state, cu_seqlens, cu_seqlens_cpu)
+        fwd._validate_launch_options(q, out, lower_bound, True)
+        if is_sm80:
+            if use_intracard_cp is CPMode.FORCE:
+                raise NotImplementedError("SM80 FlashKDA prefill does not support intracard CP.")
+            use_intracard_cp = CPMode.OFF
         plan = plan_prefill(
-            _seq_tiles_from_problem(problem),
+            fwd._seq_tiles_from_problem(problem),
             num_heads,
             q.device,
             use_intracard_cp,
@@ -145,7 +161,7 @@ class HopperChunkKDAFunction(torch.autograd.Function):
                 _problem=problem,
             )
         else:
-            flash_kda_fwd(
+            fwd.flash_kda_fwd(
                 q,
                 k,
                 v,
