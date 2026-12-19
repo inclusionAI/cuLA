@@ -51,6 +51,8 @@ Across all 28 fixed-length and variable-length configs, the arithmetic mean of t
 
 Parity vs FLA on the same inputs: max |o diff| = 9.77e-04, max |ht diff| = 2.27e-02 (ht compared after cuLA VK→FLA KV transpose).
 
+Sanitizer on A100-40GB: compute-sanitizer memcheck 0 errors; racecheck reports 6 shared-memory race warnings in the K1 kernel (1240 hazards each) — open follow-up.
+
 Intracard CP comparison is not included: no SM80 CP kernel is shipped (the chunk-parallel prototype in `sm80-kda-c2` was correct but slower than the serial K2 path).
 
 To reproduce:
