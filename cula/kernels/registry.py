@@ -176,7 +176,7 @@ _KERNELS = (
         "linear_attention_decode_mtp",
         "lightning",
         "operator",
-        ("sm90+",),
+        ("sm80", "sm90+"),
         "specialized",
         "Multi-token Lightning Attention verification.",
     ),
