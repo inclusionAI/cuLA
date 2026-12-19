@@ -14,7 +14,7 @@ from cula.kda._flashkda_arch import assert_flashkda_supported, is_flashkda_suppo
     [
         ((9, 0), True),
         ((10, 0), True),
-        ((8, 0), False),
+        ((8, 0), True),
         ((10, 3), False),
     ],
 )

@@ -599,6 +599,14 @@ def linear_attention_verify_kvbuffer(
     for smaller T (where MMA's GEMMs are under-utilised). Both share the same
     interface, grid, and KVBuffer write semantics.
     """
+    if q.is_cuda and torch.cuda.get_device_capability(q.device)[0] == 8:
+        from cula.ops.lightning import kvbuffer_sm80
+
+        return kvbuffer_sm80.linear_attention_verify_kvbuffer_sm80(
+            q, k, v, s, out, decay_scales, h0_indices, softmax_scale, T,
+            k_buf=k_buf, v_buf=v_buf,
+        )
+
     if T < MMA_MIN_T:
         return linear_attention_verify_kvbuffer_shuffle(
             q,

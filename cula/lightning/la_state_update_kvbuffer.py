@@ -279,6 +279,13 @@ def linear_attention_state_update_kvbuffer(
     integration path: verify writes per-layer draft k/v into the request pool,
     then commit advances the fp32 temporal state directly from those buffers.
     """
+    if k_buf.is_cuda and torch.cuda.get_device_capability(k_buf.device)[0] == 8:
+        from cula.ops.lightning import kvbuffer_sm80
+
+        return kvbuffer_sm80.linear_attention_state_update_kvbuffer_sm80(
+            k_buf, v_buf, s, decay_scales, h0_indices, accepted_len, T
+        )
+
     pool_size, T_k, H, K = k_buf.shape
     assert T_k == T, f"k.shape[1]={T_k} doesn't match T={T}"
     assert K == 128, f"K={K} != 128: kernel hardcodes K=128 (threads_per_group, lane K-coverage)"
@@ -514,6 +521,13 @@ def linear_attention_state_update_kvbuffer_fused(
     accepted_len: torch.Tensor,
     T: int,
 ) -> None:
+    if k_buf.is_cuda and torch.cuda.get_device_capability(k_buf.device)[0] == 8:
+        from cula.ops.lightning import kvbuffer_sm80
+
+        return kvbuffer_sm80.linear_attention_state_update_kvbuffer_fused_sm80(
+            k_buf, v_buf, s, decay_scales, h0_indices, accepted_len, T
+        )
+
     num_layers, pool_size_l, HV, V, K = s.shape
     num_layers_k, pool_size_k, T_k, H, K_k = k_buf.shape
     assert T_k == T, f"k_buf T={T_k} doesn't match T={T}"

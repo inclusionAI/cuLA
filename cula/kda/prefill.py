@@ -42,7 +42,7 @@ def kda_prefill(
 ):
     """Run the CuTeDSL FlashKDA forward prefill implementation.
 
-    This forward-only API supports SM90 and SM100. It has no native-extension
+    This forward-only API supports SM80, SM90 and SM100. It has no native-extension
     fallback: unsupported inputs are rejected by FlashKDA with a concrete
     validation error. In particular, grouped-value attention is not currently
     supported and the Q/K/V head counts must match.

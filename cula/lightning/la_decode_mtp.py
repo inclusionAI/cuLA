@@ -513,6 +513,26 @@ def linear_attention_decode_mtp(
     ``cu_seqlens`` must be 16-byte aligned; pass a fresh ``torch.empty(N, dtype=int32)``
     (CUDA allocator guarantees alignment) — do NOT pass a slice that may misalign.
     """
+    if q.is_cuda and torch.cuda.get_device_capability(q.device)[0] == 8:
+        from cula.ops.lightning import decode_mtp_sm80
+
+        return decode_mtp_sm80.linear_attention_decode_mtp(
+            q,
+            k,
+            v,
+            s,
+            intermediate_states,
+            out,
+            decay_scales=decay_scales,
+            s_offsets=s_offsets,
+            cu_seqlens=cu_seqlens,
+            softmax_scale=softmax_scale,
+            T=T,
+            cache_intermediate_states=cache_intermediate_states,
+            disable_state_update=disable_state_update,
+            is_varlen=is_varlen,
+        )
+
     B, T_q, H, K = q.shape
     assert T_q == T, f"q.shape[1]={T_q} doesn't match T={T}"
     _, _, HV, V = v.shape
