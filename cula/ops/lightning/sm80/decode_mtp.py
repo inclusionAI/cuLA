@@ -103,8 +103,10 @@ class LightningSm80MtpDecodeKernel:
                 cute.make_layout((ROWS_PER_GROUP, VEC), stride=(VEC, 1)), cutlass.Float32
             )
             for slot in cutlass.range_constexpr(ROWS_PER_GROUP):
-                for j in cutlass.range_constexpr(VEC):
-                    r_h[slot, j] = s[cache_idx, value_head_idx, row_base + slot, d_base + j]
+                s_tile = cute.local_tile(
+                    s, (1, 1, 1, VEC), (cache_idx, value_head_idx, row_base + slot, lane)
+                )
+                cute.autovec_copy(s_tile, cute.slice_(r_h, (slot, None)))
 
             for t in cutlass.range(self.num_tokens, unroll=1):
                 for j in cutlass.range_constexpr(VEC):
@@ -117,14 +119,17 @@ class LightningSm80MtpDecodeKernel:
                     for j in cutlass.range_constexpr(VEC):
                         h_new = r_h[slot, j] * decay + r_k[j] * v_val
                         r_h[slot, j] = h_new
-                        if cutlass.const_expr(self.cache_intermediate_states):
-                            flat_idx = (
-                                batch_idx * cutlass.Int32(self.num_tokens * self.value_heads)
-                                + t * cutlass.Int32(self.value_heads)
-                                + value_head_idx
-                            )
-                            intermediate_states[flat_idx, row_base + slot, d_base + j] = h_new
                         dot = dot + h_new * r_q[j]
+                    if cutlass.const_expr(self.cache_intermediate_states):
+                        flat_idx = (
+                            batch_idx * cutlass.Int32(self.num_tokens * self.value_heads)
+                            + t * cutlass.Int32(self.value_heads)
+                            + value_head_idx
+                        )
+                        inter_tile = cute.local_tile(
+                            intermediate_states, (1, 1, VEC), (flat_idx, row_base + slot, lane)
+                        )
+                        cute.autovec_copy(cute.slice_(r_h, (slot, None)), inter_tile)
                     for offset in [16, 8, 4, 2, 1]:
                         dot = dot + cute.arch.shuffle_sync_bfly(
                             dot, offset=offset, mask=-1, mask_and_clamp=31
@@ -134,5 +139,7 @@ class LightningSm80MtpDecodeKernel:
 
             if cutlass.const_expr(not self.disable_state_update):
                 for slot in cutlass.range_constexpr(ROWS_PER_GROUP):
-                    for j in cutlass.range_constexpr(VEC):
-                        s[cache_idx, value_head_idx, row_base + slot, d_base + j] = r_h[slot, j]
+                    s_tile = cute.local_tile(
+                        s, (1, 1, 1, VEC), (cache_idx, value_head_idx, row_base + slot, lane)
+                    )
+                    cute.autovec_copy(cute.slice_(r_h, (slot, None)), s_tile)

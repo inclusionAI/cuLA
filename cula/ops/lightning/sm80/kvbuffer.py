@@ -80,8 +80,10 @@ class LightningSm80VerifyKvbufferKernel:
                 cute.make_layout((ROWS_PER_WARP, VEC), stride=(VEC, 1)), cutlass.Float32
             )
             for slot in cutlass.range_constexpr(ROWS_PER_WARP):
-                for j in cutlass.range_constexpr(VEC):
-                    r_h[slot, j] = s[h0, value_head_idx, row_base + slot, d_base + j]
+                s_tile = cute.local_tile(
+                    s, (1, 1, 1, VEC), (h0, value_head_idx, row_base + slot, lane)
+                )
+                cute.autovec_copy(s_tile, cute.slice_(r_h, (slot, None)))
 
             for t in cutlass.range(self.num_tokens, unroll=1):
                 for j in cutlass.range_constexpr(VEC):
@@ -196,10 +198,12 @@ class LightningSm80StateUpdateKvbufferKernel:
                 )
                 if cutlass.const_expr(self.fused):
                     for slot in cutlass.range_constexpr(ROWS_PER_WARP):
-                        for j in cutlass.range_constexpr(VEC):
-                            r_h[slot, j] = s[
-                                layer_idx, h0, value_head_idx, row_base + slot, d_base + j
-                            ]
+                        s_tile = cute.local_tile(
+                            s,
+                            (1, 1, 1, 1, VEC),
+                            (layer_idx, h0, value_head_idx, row_base + slot, lane),
+                        )
+                        cute.autovec_copy(s_tile, cute.slice_(r_h, (slot, None)))
                     for i_t in cutlass.range(accepted, unroll=1):
                         for j in cutlass.range_constexpr(VEC):
                             r_k[j] = cutlass.Float32(
@@ -210,12 +214,18 @@ class LightningSm80StateUpdateKvbufferKernel:
                             for j in cutlass.range_constexpr(VEC):
                                 r_h[slot, j] = r_h[slot, j] * decay + r_k[j] * v_val
                     for slot in cutlass.range_constexpr(ROWS_PER_WARP):
-                        for j in cutlass.range_constexpr(VEC):
-                            s[layer_idx, h0, value_head_idx, row_base + slot, d_base + j] = r_h[slot, j]
+                        s_tile = cute.local_tile(
+                            s,
+                            (1, 1, 1, 1, VEC),
+                            (layer_idx, h0, value_head_idx, row_base + slot, lane),
+                        )
+                        cute.autovec_copy(cute.slice_(r_h, (slot, None)), s_tile)
                 else:
                     for slot in cutlass.range_constexpr(ROWS_PER_WARP):
-                        for j in cutlass.range_constexpr(VEC):
-                            r_h[slot, j] = s[h0, value_head_idx, row_base + slot, d_base + j]
+                        s_tile = cute.local_tile(
+                            s, (1, 1, 1, VEC), (h0, value_head_idx, row_base + slot, lane)
+                        )
+                        cute.autovec_copy(s_tile, cute.slice_(r_h, (slot, None)))
                     for i_t in cutlass.range(accepted, unroll=1):
                         for j in cutlass.range_constexpr(VEC):
                             r_k[j] = cutlass.Float32(k_buf[h0, i_t, qk_head_idx, d_base + j])
@@ -224,5 +234,7 @@ class LightningSm80StateUpdateKvbufferKernel:
                             for j in cutlass.range_constexpr(VEC):
                                 r_h[slot, j] = r_h[slot, j] * decay + r_k[j] * v_val
                     for slot in cutlass.range_constexpr(ROWS_PER_WARP):
-                        for j in cutlass.range_constexpr(VEC):
-                            s[h0, value_head_idx, row_base + slot, d_base + j] = r_h[slot, j]
+                        s_tile = cute.local_tile(
+                            s, (1, 1, 1, VEC), (h0, value_head_idx, row_base + slot, lane)
+                        )
+                        cute.autovec_copy(cute.slice_(r_h, (slot, None)), s_tile)
