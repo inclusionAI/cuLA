@@ -16,7 +16,7 @@ from __future__ import annotations
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
-from cutlass.cute.nvgpu import warp
+from cutlass.cute.nvgpu import cpasync, warp
 from cutlass.utils import SmemAllocator
 
 TARGET_ARCH = "sm_80"
@@ -163,6 +163,23 @@ class LightningSm80PrefillKernel:
         k_transposed_layout = cute.make_layout((HEAD_DIM, CHUNK_TOKENS), stride=(1, _QK_STRIDE))
         v_transposed_layout = cute.make_layout((VALUE_TILE, CHUNK_TOKENS), stride=(1, _V_STRIDE))
 
+        # 128-bit cp.async copies for the full-chunk load path (Q/K: 64x128, V: 64x32).
+        cp_atom = cute.make_copy_atom(
+            cpasync.CopyG2SOp(cache_mode=cpasync.LoadCacheMode.GLOBAL),
+            bf16,
+            num_bits_per_copy=128,
+        )
+        copy_qk = cute.make_tiled_copy_tv(
+            cp_atom,
+            cute.make_layout((8, 16), stride=(16, 1)),
+            cute.make_layout((1, 8)),
+        )
+        copy_v = cute.make_tiled_copy_tv(
+            cp_atom,
+            cute.make_layout((32, 4), stride=(4, 1)),
+            cute.make_layout((1, 8)),
+        )
+
         @cute.struct
         class SharedStorage:
             decay_lut: cute.struct.Align[cute.struct.MemRange[f32, DECAY_LUT_ENTRIES], 128]
@@ -199,6 +216,8 @@ class LightningSm80PrefillKernel:
             qk_mma,
             o_mma,
             state_mma,
+            copy_qk,
+            copy_v,
         ).launch(grid=grid, block=(THREADS_PER_CTA, 1, 1), stream=stream)
 
     @cute.kernel
@@ -226,6 +245,8 @@ class LightningSm80PrefillKernel:
         qk_mma: cute.TiledMma,
         o_mma: cute.TiledMma,
         state_mma: cute.TiledMma,
+        copy_qk: cute.TiledCopy,
+        copy_v: cute.TiledCopy,
     ):
         tidx, _, _ = cute.arch.thread_idx()
         value_tile_idx, value_head_idx, batch_idx = cute.arch.block_idx()
@@ -346,26 +367,53 @@ class LightningSm80PrefillKernel:
             if chunk < num_chunks - cutlass.Int32(1):
                 valid_tokens = cutlass.Int32(CHUNK_TOKENS)
 
-            # --- load Q / K chunks ---
-            for row in cutlass.range(CHUNK_TOKENS):
-                loaded = cutlass.BFloat16(0.0)
-                if row < valid_tokens:
-                    loaded = q_head[token_base + row, tidx]
-                s_q[row, tidx] = loaded
-            for row in cutlass.range(CHUNK_TOKENS):
-                loaded = cutlass.BFloat16(0.0)
-                if row < valid_tokens:
-                    loaded = k_head[token_base + row, tidx]
-                s_k[row, tidx] = loaded
-            # --- load V tile [64 tokens, 32 value rows] ---
-            for item in cutlass.range(CHUNK_TOKENS * VALUE_TILE // THREADS_PER_CTA):
-                flat = item * cutlass.Int32(THREADS_PER_CTA) + tidx
-                token = flat // cutlass.Int32(VALUE_TILE)
-                value_col = flat % cutlass.Int32(VALUE_TILE)
-                loaded = cutlass.BFloat16(0.0)
-                if token < valid_tokens:
-                    loaded = v_head[token_base + token, value_base + value_col]
-                s_v[token, value_col] = loaded
+            # --- load Q / K / V tiles ---
+            if valid_tokens == cutlass.Int32(CHUNK_TOKENS):
+                g_q = cute.local_tile(q_head, (CHUNK_TOKENS, HEAD_DIM), (chunk, cutlass.Int32(0)))
+                g_k = cute.local_tile(k_head, (CHUNK_TOKENS, HEAD_DIM), (chunk, cutlass.Int32(0)))
+                g_v = cute.local_tile(v_head, (CHUNK_TOKENS, VALUE_TILE), (chunk, cutlass.Int32(value_tile_idx)))
+                thr_cp_qk = copy_qk.get_slice(tidx)
+                tQgQ = thr_cp_qk.partition_S(g_q)
+                tQsQl = thr_cp_qk.partition_D(s_q)
+                tQgK = thr_cp_qk.partition_S(g_k)
+                tQsKl = thr_cp_qk.partition_D(s_k)
+                thr_cp_v = copy_v.get_slice(tidx)
+                tVgV = thr_cp_v.partition_S(g_v)
+                tVsV = thr_cp_v.partition_D(s_v)
+                # 128-bit cp.async needs explicit 16-byte alignment on both sides.
+                tQgQ = cute.make_tensor(tQgQ.iterator.align(16), tQgQ.layout)
+                tQsQl = cute.make_tensor(tQsQl.iterator.align(16), tQsQl.layout)
+                tQgK = cute.make_tensor(tQgK.iterator.align(16), tQgK.layout)
+                tQsKl = cute.make_tensor(tQsKl.iterator.align(16), tQsKl.layout)
+                tVgV = cute.make_tensor(tVgV.iterator.align(16), tVgV.layout)
+                tVsV = cute.make_tensor(tVsV.iterator.align(16), tVsV.layout)
+                for mi in cutlass.range_constexpr(cute.size(tQgQ, mode=[1])):
+                    cute.copy(copy_qk, tQgQ[None, mi, 0], tQsQl[None, mi, 0])
+                    cute.copy(copy_qk, tQgK[None, mi, 0], tQsKl[None, mi, 0])
+                for mi in cutlass.range_constexpr(cute.size(tVgV, mode=[1])):
+                    cute.copy(copy_v, tVgV[None, mi, 0], tVsV[None, mi, 0])
+                cute.arch.cp_async_commit_group()
+                cute.arch.cp_async_wait_group(0)
+            else:
+                # Tail chunk only: zero-fill rows past the sequence end.
+                for row in cutlass.range(CHUNK_TOKENS):
+                    loaded = cutlass.BFloat16(0.0)
+                    if row < valid_tokens:
+                        loaded = q_head[token_base + row, tidx]
+                    s_q[row, tidx] = loaded
+                for row in cutlass.range(CHUNK_TOKENS):
+                    loaded = cutlass.BFloat16(0.0)
+                    if row < valid_tokens:
+                        loaded = k_head[token_base + row, tidx]
+                    s_k[row, tidx] = loaded
+                for item in cutlass.range(CHUNK_TOKENS * VALUE_TILE // THREADS_PER_CTA):
+                    flat = item * cutlass.Int32(THREADS_PER_CTA) + tidx
+                    token = flat // cutlass.Int32(VALUE_TILE)
+                    value_col = flat % cutlass.Int32(VALUE_TILE)
+                    loaded = cutlass.BFloat16(0.0)
+                    if token < valid_tokens:
+                        loaded = v_head[token_base + token, value_base + value_col]
+                    s_v[token, value_col] = loaded
             cute.arch.sync_threads()
 
             # --- QK^T with causal decay mask -> s_m (BF16) ---
