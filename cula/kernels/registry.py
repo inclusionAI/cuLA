@@ -168,7 +168,7 @@ _KERNELS = (
         "linear_attention_decode",
         "lightning",
         "operator",
-        ("sm90+",),
+        ("sm80", "sm90+"),
         "stable",
         "Recurrent Lightning Attention decode.",
     ),

@@ -651,6 +651,29 @@ def linear_attention_decode(
     if k_dim_block > 1:
         raise NotImplementedError(f"CuTe kernel doesn't support K splitting (k_dim_block={k_dim_block})")
 
+    if q.is_cuda and torch.cuda.get_device_capability(q.device)[0] == 8:
+        from cula.ops.lightning import decode_sm80
+
+        decode_sm80.linear_attention_decode(
+            q,
+            k,
+            v,
+            s,
+            out,
+            softmax_scale,
+            stride_q,
+            stride_k,
+            stride_v,
+            stride_s,
+            stride_o,
+            s_offsets,
+            decay_scales,
+            HEAD_DIM,
+            K_SPLIT_DIM,
+            V_SPLIT_DIM,
+        )
+        return
+
     # Get compiled kernel (cached)
     pool_dim0 = s.shape[0]
     cache_key = (B, 1, H, HV, HEAD_DIM, HEAD_DIM, pool_dim0, softmax_scale, USE_FAST_MATH)
