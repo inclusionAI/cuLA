@@ -40,15 +40,28 @@ from cula.ops.kda.sm90._common import _stream_key, movm_t_b16
 CHUNK: int = 16
 D: int = 128
 THREADS_PER_CTA: int = 128
+# V-dimension tiling across CTAs: each CTA owns V_TILE output columns and the
+# matching columns of the [K, V] state.  Tiled-MMA tile N is 32, so V_TILE
+# must be a multiple of 32.
+V_TILES: int = 4
+V_TILE: int = D // V_TILES
 
 
 def _make_state_smem_layout():
-    atom = cute.make_composed_layout(
-        cute.make_swizzle(3, 3, 3),
-        0,
-        cute.make_layout((8, 64), stride=(64, 1)),
-    )
-    return cute.tile_to_shape(atom, (D, D), (0, 1))
+    if V_TILE % 64 == 0:
+        atom = cute.make_composed_layout(
+            cute.make_swizzle(3, 3, 3),
+            0,
+            cute.make_layout((8, 64), stride=(64, 1)),
+        )
+    else:
+        assert V_TILE == 32
+        atom = cute.make_composed_layout(
+            cute.make_swizzle(2, 3, 3),
+            0,
+            cute.make_layout((8, 32), stride=(32, 1)),
+        )
+    return cute.tile_to_shape(atom, (D, V_TILE), (0, 1))
 
 
 def _make_kinter_qk_layout():
@@ -81,15 +94,16 @@ def k2_kernel(
     v_is_varlen: cutlass.Constexpr[bool],
 ):
     # Longest-first launch order: pure reordering — no math changes.
-    seq_slot, head_idx, _ = cute.arch.block_idx()
+    seq_slot, head_idx, v_blk = cute.arch.block_idx()
     seq_idx = cutlass.Int32(seq_order[seq_slot])
+    v0 = cutlass.Int32(v_blk * V_TILE)
     tidx, _, _ = cute.arch.thread_idx()
 
     smem = cutlass.utils.SmemAllocator()
 
     state_layout = _make_state_smem_layout()
     kinter_qk_layout = _make_kinter_qk_layout()
-    v_layout = cute.make_layout((CHUNK, D), stride=(D, 1))
+    v_layout = cute.make_layout((CHUNK, V_TILE), stride=(V_TILE, 1))
     cc_layout = cute.make_layout((CHUNK, CHUNK), stride=(CHUNK, 1))
     kr_mninter_atom = make_smem_layout_atom(SmemLayoutAtomKind.MN_INTER, cutlass.BFloat16)
     kr_t_layout = cute.tile_to_shape(kr_mninter_atom, (D, CHUNK), order=(1, 0))
@@ -104,24 +118,25 @@ def k2_kernel(
     sGt = smem.allocate_tensor(cutlass.Float32, cute.make_layout((D,), stride=(1,)), 128)
     sBeta = smem.allocate_tensor(cutlass.BFloat16, cute.make_layout((CHUNK,), stride=(1,)), 128)
 
-    # Load initial_state -> sState[K_in, D_out]
+    # Load initial_state -> sState[K_in, V_local]
     if has_initial_state:
         state_base = cutlass.Int32(seq_idx) * cutlass.Int32(H * D * D) + cutlass.Int32(head_idx) * cutlass.Int32(D * D)
-        if tidx < D:
-            if state_transposed:
+        if state_transposed:
+            if tidx < V_TILE:
                 for k_in in cutlass.range_constexpr(D):
                     sState[k_in, tidx] = cutlass.BFloat16(
-                        initial_state_g[state_base + cutlass.Int32(k_in * D) + cutlass.Int32(tidx)]
+                        initial_state_g[state_base + cutlass.Int32(k_in * D) + v0 + cutlass.Int32(tidx)]
                     )
-            else:
-                for d_out in cutlass.range_constexpr(D):
-                    sState[tidx, d_out] = cutlass.BFloat16(
-                        initial_state_g[state_base + cutlass.Int32(d_out * D) + cutlass.Int32(tidx)]
+        else:
+            if tidx < D:
+                for v_l in cutlass.range_constexpr(V_TILE):
+                    sState[tidx, v_l] = cutlass.BFloat16(
+                        initial_state_g[state_base + cutlass.Int32((v0 + cutlass.Int32(v_l)) * D) + cutlass.Int32(tidx)]
                     )
     else:
         if tidx < D:
-            for e in cutlass.range_constexpr(D):
-                sState[tidx, e] = cutlass.BFloat16(0.0)
+            for v_l in cutlass.range_constexpr(V_TILE):
+                sState[tidx, v_l] = cutlass.BFloat16(0.0)
     cute.arch.barrier()
 
     mma_atom = warp.MmaF16BF16Op(cutlass.BFloat16, cutlass.Float32, (16, 8, 16))
@@ -158,7 +173,7 @@ def k2_kernel(
     sQd_tile = cute.flat_divide(sQd, (CHUNK, 16))
     # sState[K_in, D_out] transposed view for B-operand in Phase 1/4.
     sState_B_view = cute.make_tensor(sState.iterator, layout=cute.select(sState.layout, mode=[1, 0]))
-    sState_tile = cute.flat_divide(sState_B_view, (D, 16))
+    sState_tile = cute.flat_divide(sState_B_view, (V_TILE, 16))
 
     sKd_ref = sKd_tile[None, None, 0, 0]
     sQd_ref = sQd_tile[None, None, 0, 0]
@@ -167,9 +182,9 @@ def k2_kernel(
     tCrKd = thr_mma.make_fragment_A(thr_mma.partition_A(sKd_ref))
     tCrQd = thr_mma.make_fragment_A(thr_mma.partition_A(sQd_ref))
     tCrState = thr_mma.make_fragment_B(thr_mma.partition_B(sState_ref))
-    tCrU = thr_mma.make_fragment_C(tiled_mma.partition_shape_C((CHUNK, D)))
-    tCrOut = thr_mma.make_fragment_C(tiled_mma.partition_shape_C((CHUNK, D)))
-    tCcOut = thr_mma.partition_C(cute.make_identity_tensor((CHUNK, D)))
+    tCrU = thr_mma.make_fragment_C(tiled_mma.partition_shape_C((CHUNK, V_TILE)))
+    tCrOut = thr_mma.make_fragment_C(tiled_mma.partition_shape_C((CHUNK, V_TILE)))
+    tCcOut = thr_mma.partition_C(cute.make_identity_tensor((CHUNK, V_TILE)))
 
     tCrKd_cv = smem_thr_copy_A.retile(tCrKd)
     tCrQd_cv = smem_thr_copy_A.retile(tCrQd)
@@ -182,14 +197,14 @@ def k2_kernel(
 
     # State update: MN_INTER transposed view of sKr.
     sKr_T_view = cute.make_tensor(sKr.iterator, kr_t_layout)
-    sKr_T_ref = cute.flat_divide(sKr_T_view, (D, CHUNK))[None, None, 0, 0]
+    sKr_T_ref = cute.flat_divide(sKr_T_view, (V_TILE, CHUNK))[None, None, 0, 0]
 
     sKr_T_blk_for_frag = cute.flat_divide(sKr_T_view, (CHUNK, CHUNK))[None, None, 0, 0]
     tCrKrA_state_blk = thr_mma_state.make_fragment_A(thr_mma_state.partition_A(sKr_T_blk_for_frag))
     tCrKrA_state_blk_cv = smem_thr_copy_A_state.retile(tCrKrA_state_blk)
-    tCrUpd_blk = thr_mma_state.make_fragment_C(tiled_mma_state.partition_shape_C((CHUNK, D)))
-    sState_blk_tile = cute.flat_divide(sState, (CHUNK, D))
-    coord_state_blk = cute.make_identity_tensor((CHUNK, D))
+    tCrUpd_blk = thr_mma_state.make_fragment_C(tiled_mma_state.partition_shape_C((CHUNK, V_TILE)))
+    sState_blk_tile = cute.flat_divide(sState, (CHUNK, V_TILE))
+    coord_state_blk = cute.make_identity_tensor((CHUNK, V_TILE))
     tCcState_blk = thr_mma_state.partition_C(coord_state_blk)
 
     tCrU_T = thr_mma.make_fragment_B(thr_mma.partition_B(sKr_T_ref))
@@ -198,7 +213,7 @@ def k2_kernel(
     sINV_ref = sINV_tile[None, None, 0, 0]
     tCrInv = thr_mma.make_fragment_A(thr_mma.partition_A(sINV_ref))
     tCrInv_cv = smem_thr_copy_A.retile(tCrInv)
-    tCrU_post = thr_mma.make_fragment_C(tiled_mma.partition_shape_C((CHUNK, D)))
+    tCrU_post = thr_mma.make_fragment_C(tiled_mma.partition_shape_C((CHUNK, V_TILE)))
     tCrU_T_post = cute.make_fragment_like(tCrU_T)
     tCrU_post_bf16 = cute.make_fragment_like(tCrU_post, cutlass.BFloat16)
     tCrU_pre_bf16 = cute.make_fragment_like(tCrU, cutlass.BFloat16)
@@ -225,10 +240,10 @@ def k2_kernel(
 
         # --- load tile into smem ---
         if actual_len == cutlass.Int32(CHUNK):
-            row_v = tidx // 8
-            c_v = (tidx % 8) * 8
-            for p in cutlass.range_constexpr(2):
-                c_off = c_v + cutlass.Int32(p * 64)
+            THR_PER_ROW: cutlass.Constexpr[int] = V_TILE // 8
+            if tidx < CHUNK * THR_PER_ROW:
+                row_v = tidx // THR_PER_ROW
+                c_off = v0 + (tidx % THR_PER_ROW) * 8
                 v_src = cute.make_tensor(
                     (
                         v.iterator
@@ -239,16 +254,16 @@ def k2_kernel(
                     vec8_layout,
                 )
                 v_dst = cute.make_tensor(
-                    (sV.iterator + row_v * cutlass.Int32(D) + c_off).align(16),
+                    (sV.iterator + row_v * cutlass.Int32(V_TILE) + (c_off - v0)).align(16),
                     vec8_layout,
                 )
                 cute.copy(cp_atom, v_src, v_dst)
         else:
             # Tail tile: bounds-checked scalar loads, zero past the sequence end.
-            if tidx < D:
+            if tidx < V_TILE:
                 for r in cutlass.range_constexpr(CHUNK):
                     if actual_len > cutlass.Int32(r):
-                        sV[r, tidx] = v[ts + r, head_idx, tidx]
+                        sV[r, tidx] = v[ts + r, head_idx, v0 + tidx]
                     else:
                         sV[r, tidx] = cutlass.BFloat16(0.0)
 
@@ -340,10 +355,10 @@ def k2_kernel(
             m = crd[0]
             n = crd[1]
             if cutlass.const_expr(not v_is_varlen):
-                out[ts + m, head_idx, n] = cutlass.BFloat16(tCrOut[ii])
+                out[ts + m, head_idx, v0 + n] = cutlass.BFloat16(tCrOut[ii])
             else:
                 if m < actual_len:
-                    out[ts + m, head_idx, n] = cutlass.BFloat16(tCrOut[ii])
+                    out[ts + m, head_idx, v0 + n] = cutlass.BFloat16(tCrOut[ii])
 
         # State update: state = state*gt + kr^T @ U (blocked M-loop)
         sKr_T_blk_tile = cute.flat_divide(sKr_T_view, (CHUNK, CHUNK))
@@ -375,16 +390,17 @@ def k2_kernel(
 
     if has_final_state:
         state_base_f = cutlass.Int32(seq_idx) * cutlass.Int32(H * D * D) + cutlass.Int32(head_idx) * cutlass.Int32(D * D)
-        if tidx < D:
-            if state_transposed:
+        if state_transposed:
+            if tidx < V_TILE:
                 for k_in in cutlass.range_constexpr(D):
-                    final_state_g[state_base_f + cutlass.Int32(k_in * D) + cutlass.Int32(tidx)] = cutlass.Float32(
+                    final_state_g[state_base_f + cutlass.Int32(k_in * D) + v0 + cutlass.Int32(tidx)] = cutlass.Float32(
                         sState[k_in, tidx]
                     )
-            else:
-                for d_out in cutlass.range_constexpr(D):
-                    final_state_g[state_base_f + cutlass.Int32(d_out * D) + cutlass.Int32(tidx)] = cutlass.Float32(
-                        sState[tidx, d_out]
+        else:
+            if tidx < D:
+                for v_l in cutlass.range_constexpr(V_TILE):
+                    final_state_g[state_base_f + cutlass.Int32((v0 + cutlass.Int32(v_l)) * D) + cutlass.Int32(tidx)] = cutlass.Float32(
+                        sState[tidx, v_l]
                     )
 
 
@@ -417,8 +433,9 @@ def run_k2(
     stream: cuda_drv.CUstream,
 ):
     smem_bytes = (
-        D * D * 2
-        + 4 * (CHUNK * D * 2)
+        D * V_TILE * 2
+        + CHUNK * V_TILE * 2
+        + 3 * (CHUNK * D * 2)
         + 2 * (CHUNK * CHUNK * 2)
         + D * 4
         + CHUNK * 2
@@ -448,7 +465,7 @@ def run_k2(
         state_transposed,
         v_is_varlen,
     ).launch(
-        grid=(N, H, 1),
+        grid=(N, H, V_TILES),
         block=[THREADS_PER_CTA, 1, 1],
         smem=smem_bytes,
         stream=stream,
