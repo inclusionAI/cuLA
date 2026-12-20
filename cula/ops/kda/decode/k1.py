@@ -176,6 +176,11 @@ def kda_k1_kernel(
                     r = chunk * half_rows + rr
                     h_tile_out = cute.local_tile(h0_source, (1, 1, 1, K1_VEC), (pool_idx, i_hv, v_base + r, lane_id))
                     cute.autovec_copy(cute.slice_(r_io, (rr, None)), h_tile_out)
+    else:
+        v_base = i_v * K1_TILE_V + warp_idx * K1_ROWS_PER_WARP
+        if lane_id == 0:
+            for r in cutlass.range_constexpr(K1_ROWS_PER_WARP):
+                o[i_n, 0, i_hv, v_base + r] = cutlass.BFloat16(0.0)
 
 
 def _get_k1_jit():

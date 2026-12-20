@@ -191,6 +191,8 @@ def _try_fast_dense_decode(
         and dt_bias.is_contiguous()
     ):
         return None
+    if initial_state_source.data_ptr() % 16 != 0:
+        raise ValueError("initial_state_source data pointer must be 16-byte aligned")
 
     if A_log.numel() != HV or dt_bias.shape != (HV, K):
         return None
@@ -893,6 +895,19 @@ def _define_kernels():
                     )
 
                     cute.arch.barrier()
+        else:
+            k_local = in_warp_tid // V_PER_WARP_SMALL
+            v_local = in_warp_tid % V_PER_WARP_SMALL
+            v_idx = warp_idx * V_PER_WARP_SMALL + v_local
+            if k_local == 0:
+                for hv_offset in range(num_hv_iters):
+                    i_hv = i_hv_base + hv_offset
+                    for v_tile_offset in range(num_v_tiles_per_block):
+                        v_tile = start_v_tile + v_tile_offset
+                        v_global = v_tile * TILE_V_SMALL + v_idx
+                        if v_global < v.shape[3]:
+                            o[(i_n, 0, i_hv, v_global)] = cutlass.BFloat16(0.0)
+
 
     @cute.kernel
     def kda_kernel_small_batch_varlen(
@@ -1114,6 +1129,17 @@ def _define_kernels():
                 )
 
                 cute.arch.barrier()
+        else:
+            k_local = in_warp_tid // V_PER_WARP_SMALL
+            v_local = in_warp_tid % V_PER_WARP_SMALL
+            v_idx = warp_idx * V_PER_WARP_SMALL + v_local
+            if k_local == 0:
+                for v_tile_offset in range(num_v_tiles_per_block):
+                    v_tile = start_v_tile + v_tile_offset
+                    v_global = v_tile * TILE_V_SMALL + v_idx
+                    if v_global < v.shape[3]:
+                        o[(0, i_n, i_hv, v_global)] = cutlass.BFloat16(0.0)
+
 
     @cute.kernel
     def kda_kernel_large_batch(
@@ -1324,6 +1350,15 @@ def _define_kernels():
                 state_vec,
                 state_layout_is_kv,
             )
+        else:
+            k_local = in_warp_tid // V_PER_WARP
+            v_local = in_warp_tid % V_PER_WARP
+            v_idx = warp_idx * V_PER_WARP + v_local
+            if k_local == 0:
+                v_global = v_tile * TILE_V + v_idx
+                if v_global < v.shape[3]:
+                    o[(i_n, 0, i_hv, v_global)] = cutlass.BFloat16(0.0)
+
 
     @cute.kernel
     def kda_kernel_large_batch_varlen(
@@ -1534,6 +1569,15 @@ def _define_kernels():
                 state_vec,
                 state_layout_is_kv,
             )
+        else:
+            k_local = in_warp_tid // V_PER_WARP
+            v_local = in_warp_tid % V_PER_WARP
+            v_idx = warp_idx * V_PER_WARP + v_local
+            if k_local == 0:
+                v_global = v_tile * TILE_V + v_idx
+                if v_global < v.shape[3]:
+                    o[(0, i_n, i_hv, v_global)] = cutlass.BFloat16(0.0)
+
 
     return (
         kda_kernel_small_batch,
@@ -2257,6 +2301,8 @@ def _normalize_state_source(initial_state_source, *, N, HV, K, V, device, state_
 
     if initial_state_source.dim() != 4:
         raise ValueError(f"Unexpected initial_state_source shape: {initial_state_source.shape}; expected a 4D state tensor")
+    if initial_state_source.data_ptr() % 16 != 0:
+        raise ValueError("initial_state_source data pointer must be 16-byte aligned")
 
     if initial_state_source.shape[1] != HV:
         raise ValueError(f"Unexpected initial_state_source shape: {initial_state_source.shape}; expected HV={HV}")
@@ -2704,6 +2750,8 @@ def kda_packed_decode(
 
     if state.dim() != 4:
         raise ValueError(f"Unexpected state shape: {state.shape}; expected a 4D state tensor")
+    if state.data_ptr() % 16 != 0:
+        raise ValueError("state data pointer must be 16-byte aligned")
 
     if state_layout_is_kv:
         pool_size, HV, K, V = state.shape

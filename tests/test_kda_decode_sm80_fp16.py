@@ -158,7 +158,8 @@ def test_packed_dense_16bit_state():
 
 def test_large_batch_16bit_state():
     # N >= SMALL_BATCH_THRESHOLD exercises the large-batch kernel store path.
-    N, H, HV, K, V = 1024, 1, 1, 128, 128
+    # V=64 makes K1 ineligible so this reaches the tiled large-batch kernel.
+    N, H, HV, K, V = 1024, 1, 1, 128, 64
     scale = K**-0.5
     q, k, v, a, b, A_log, dt_bias, state = make_inputs(N, H, HV, K, V)
     indices = torch.arange(N, device="cuda", dtype=torch.int32)
