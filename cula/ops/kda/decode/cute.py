@@ -489,6 +489,117 @@ def _define_kernels():
     ROWS_PER_ITER_SMALL = 32 // V_PER_WARP_SMALL
     NUM_K_ITERS_SMALL = TILE_K // ROWS_PER_ITER_SMALL
 
+    @cute.jit
+    def _state_load_tile(
+        h0_source: cute.Tensor,
+        sData: cute.Tensor,
+        pool_idx,
+        i_hv,
+        v_global_base,
+        stage,
+        tidx,
+        v_limit,
+        tile_v: cutlass.Constexpr[int],
+        num_threads: cutlass.Constexpr[int],
+        state_vec: cutlass.Constexpr[int],
+        state_layout_is_kv: cutlass.Constexpr[bool],
+    ):
+        # 128-bit for kv and FP32 state, 64-bit for vk 16-bit (K-contiguous staging).
+        r_state = cute.make_rmem_tensor(
+            cute.make_layout((state_vec,), stride=(1,)), h0_source.element_type
+        )
+        vecs_per_col = tile_v // state_vec
+        num_vec_iters = (TILE_K * tile_v) // (num_threads * state_vec)
+        for vec_iter in cutlass.range_constexpr(num_vec_iters):
+            vec_idx = tidx + vec_iter * num_threads
+            k_load = 0
+            v_load = 0
+            row_coord = 0
+            chunk_coord = 0
+            if state_layout_is_kv:
+                k_load = vec_idx // vecs_per_col
+                v_load = (vec_idx % vecs_per_col) * state_vec
+                row_coord = k_load
+                chunk_coord = (v_global_base + v_load) // state_vec
+            else:
+                chunks_per_row = TILE_K // state_vec
+                rows_per_warp = 32 // chunks_per_row
+                group_idx = vec_idx // 32
+                lane_in_group = vec_idx % 32
+                v_load = group_idx * rows_per_warp + lane_in_group // chunks_per_row
+                k_load = (lane_in_group % chunks_per_row) * state_vec
+                row_coord = v_global_base + v_load
+                chunk_coord = k_load // state_vec
+            v_global_load = v_global_base + v_load
+            if v_global_load < v_limit:
+                h_tile = cute.local_tile(
+                    h0_source, (1, 1, 1, state_vec), (pool_idx, i_hv, row_coord, chunk_coord)
+                )
+                cute.autovec_copy(h_tile, r_state)
+                for c in cutlass.range_constexpr(state_vec):
+                    if state_layout_is_kv:
+                        sData[(k_load, v_load + c, stage)] = cutlass.Float32(r_state[c])
+                    else:
+                        sData[(k_load + c, v_load, stage)] = cutlass.Float32(r_state[c])
+            else:
+                for c in cutlass.range_constexpr(state_vec):
+                    if state_layout_is_kv:
+                        sData[(k_load, v_load + c, stage)] = 0.0
+                    else:
+                        sData[(k_load + c, v_load, stage)] = 0.0
+
+    @cute.jit
+    def _state_store_tile(
+        h0_source: cute.Tensor,
+        sData: cute.Tensor,
+        pool_idx,
+        i_hv,
+        v_global_base,
+        stage,
+        tidx,
+        v_limit,
+        tile_v: cutlass.Constexpr[int],
+        num_threads: cutlass.Constexpr[int],
+        state_vec: cutlass.Constexpr[int],
+        state_layout_is_kv: cutlass.Constexpr[bool],
+    ):
+        r_state = cute.make_rmem_tensor(
+            cute.make_layout((state_vec,), stride=(1,)), h0_source.element_type
+        )
+        vecs_per_col = tile_v // state_vec
+        num_vec_iters = (TILE_K * tile_v) // (num_threads * state_vec)
+        for vec_iter in cutlass.range_constexpr(num_vec_iters):
+            vec_idx = tidx + vec_iter * num_threads
+            k_load = 0
+            v_load = 0
+            row_coord = 0
+            chunk_coord = 0
+            if state_layout_is_kv:
+                k_load = vec_idx // vecs_per_col
+                v_load = (vec_idx % vecs_per_col) * state_vec
+                row_coord = k_load
+                chunk_coord = (v_global_base + v_load) // state_vec
+            else:
+                chunks_per_row = TILE_K // state_vec
+                rows_per_warp = 32 // chunks_per_row
+                group_idx = vec_idx // 32
+                lane_in_group = vec_idx % 32
+                v_load = group_idx * rows_per_warp + lane_in_group // chunks_per_row
+                k_load = (lane_in_group % chunks_per_row) * state_vec
+                row_coord = v_global_base + v_load
+                chunk_coord = k_load // state_vec
+            v_global_write = v_global_base + v_load
+            if v_global_write < v_limit:
+                for c in cutlass.range_constexpr(state_vec):
+                    if state_layout_is_kv:
+                        r_state[c] = h0_source.element_type(sData[(k_load, v_load + c, stage)])
+                    else:
+                        r_state[c] = h0_source.element_type(sData[(k_load + c, v_load, stage)])
+                h_tile = cute.local_tile(
+                    h0_source, (1, 1, 1, state_vec), (pool_idx, i_hv, row_coord, chunk_coord)
+                )
+                cute.autovec_copy(r_state, h_tile)
+
     @cute.kernel
     def kda_kernel_small_batch(
         tiled_copy_load: cute.TiledCopy,
@@ -512,6 +623,7 @@ def _define_kernels():
         HV: cutlass.Constexpr[int],
         use_qk_l2norm: cutlass.Constexpr[bool],
         state_layout_is_kv: cutlass.Constexpr[bool],
+        state_vec: cutlass.Constexpr[int],
         precomputed_decay_beta: cutlass.Constexpr[bool],
         dense_small_hv_parallel: cutlass.Constexpr[bool],
     ):
@@ -648,43 +760,25 @@ def _define_kernels():
                     sGK[tidx] = sG[tidx] * sK[tidx]
                 cute.arch.barrier()
 
-                kv_v_load = 0
-                kv_k_load_base = 0
-                kv_k_load_step = 0
-                vk_k_load = 0
-                vk_v_load_base = 0
-                vk_v_load_step = 0
-                if state_layout_is_kv:
-                    kv_v_load = tidx % TILE_V_SMALL
-                    kv_k_load_base = tidx // TILE_V_SMALL
-                    kv_k_load_step = NUM_THREADS // TILE_V_SMALL
-                else:
-                    vk_k_load = tidx % TILE_K
-                    vk_v_load_base = tidx // TILE_K
-                    vk_v_load_step = NUM_THREADS // TILE_K
-
                 for v_tile_offset in range(num_v_tiles_per_block):
                     stage = v_tile_offset % NUM_STAGES
                     v_tile = start_v_tile + v_tile_offset
                     v_global_base = v_tile * TILE_V_SMALL
 
-                    for k_iter in range(NUM_K_ITERS_SMALL):
-                        k_load = 0
-                        v_load = 0
-                        if state_layout_is_kv:
-                            k_load = kv_k_load_base + k_iter * kv_k_load_step
-                            v_load = kv_v_load
-                        else:
-                            k_load = vk_k_load
-                            v_load = vk_v_load_base + k_iter * vk_v_load_step
-                        v_global_load = v_global_base + v_load
-                        h_val = 0.0
-                        if v_global_load < v.shape[3]:
-                            if state_layout_is_kv:
-                                h_val = cutlass.Float32(h0_source[(pool_idx, i_hv, k_load, v_global_load)])
-                            else:
-                                h_val = cutlass.Float32(h0_source[(pool_idx, i_hv, v_global_load, k_load)])
-                        sData[(k_load, v_load, stage)] = h_val
+                    _state_load_tile(
+                        h0_source,
+                        sData,
+                        pool_idx,
+                        i_hv,
+                        v_global_base,
+                        stage,
+                        tidx,
+                        v.shape[3],
+                        TILE_V_SMALL,
+                        NUM_THREADS,
+                        state_vec,
+                        state_layout_is_kv,
+                    )
 
                     cute.arch.barrier()
 
@@ -732,25 +826,20 @@ def _define_kernels():
 
                     cute.arch.barrier()
 
-                    for k_iter in cutlass.range(NUM_K_ITERS_SMALL, unroll=2):
-                        k_write = 0
-                        v_write = 0
-                        if state_layout_is_kv:
-                            k_write = kv_k_load_base + k_iter * kv_k_load_step
-                            v_write = kv_v_load
-                        else:
-                            k_write = vk_k_load
-                            v_write = vk_v_load_base + k_iter * vk_v_load_step
-                        v_global_write = v_global_base + v_write
-                        if v_global_write < v.shape[3]:
-                            if state_layout_is_kv:
-                                h0_source[(pool_idx, i_hv, k_write, v_global_write)] = h0_source.element_type(
-                                    sData[(k_write, v_write, stage)]
-                                )
-                            else:
-                                h0_source[(pool_idx, i_hv, v_global_write, k_write)] = h0_source.element_type(
-                                    sData[(k_write, v_write, stage)]
-                                )
+                    _state_store_tile(
+                        h0_source,
+                        sData,
+                        pool_idx,
+                        i_hv,
+                        v_global_base,
+                        stage,
+                        tidx,
+                        v.shape[3],
+                        TILE_V_SMALL,
+                        NUM_THREADS,
+                        state_vec,
+                        state_layout_is_kv,
+                    )
 
                     cute.arch.barrier()
 
@@ -777,6 +866,7 @@ def _define_kernels():
         HV: cutlass.Constexpr[int],
         use_qk_l2norm: cutlass.Constexpr[bool],
         state_layout_is_kv: cutlass.Constexpr[bool],
+        state_vec: cutlass.Constexpr[int],
         precomputed_decay_beta: cutlass.Constexpr[bool],
     ):
         """Small batch KDA kernel for varlen decode: q/k/v shapes (1, N, ...)."""
@@ -891,43 +981,25 @@ def _define_kernels():
                 sGK[tidx] = sG[tidx] * sK[tidx]
             cute.arch.barrier()
 
-            kv_v_load = 0
-            kv_k_load_base = 0
-            kv_k_load_step = 0
-            vk_k_load = 0
-            vk_v_load_base = 0
-            vk_v_load_step = 0
-            if state_layout_is_kv:
-                kv_v_load = tidx % TILE_V_SMALL
-                kv_k_load_base = tidx // TILE_V_SMALL
-                kv_k_load_step = NUM_THREADS // TILE_V_SMALL
-            else:
-                vk_k_load = tidx % TILE_K
-                vk_v_load_base = tidx // TILE_K
-                vk_v_load_step = NUM_THREADS // TILE_K
-
             for v_tile_offset in range(num_v_tiles_per_block):
                 stage = v_tile_offset % NUM_STAGES
                 v_tile = start_v_tile + v_tile_offset
                 v_global_base = v_tile * TILE_V_SMALL
 
-                for k_iter in range(NUM_K_ITERS_SMALL):
-                    k_load = 0
-                    v_load = 0
-                    if state_layout_is_kv:
-                        k_load = kv_k_load_base + k_iter * kv_k_load_step
-                        v_load = kv_v_load
-                    else:
-                        k_load = vk_k_load
-                        v_load = vk_v_load_base + k_iter * vk_v_load_step
-                    v_global_load = v_global_base + v_load
-                    h_val = 0.0
-                    if v_global_load < v.shape[3]:
-                        if state_layout_is_kv:
-                            h_val = cutlass.Float32(h0_source[(pool_idx, i_hv, k_load, v_global_load)])
-                        else:
-                            h_val = cutlass.Float32(h0_source[(pool_idx, i_hv, v_global_load, k_load)])
-                    sData[(k_load, v_load, stage)] = h_val
+                _state_load_tile(
+                    h0_source,
+                    sData,
+                    pool_idx,
+                    i_hv,
+                    v_global_base,
+                    stage,
+                    tidx,
+                    v.shape[3],
+                    TILE_V_SMALL,
+                    NUM_THREADS,
+                    state_vec,
+                    state_layout_is_kv,
+                )
 
                 cute.arch.barrier()
 
@@ -975,25 +1047,20 @@ def _define_kernels():
 
                 cute.arch.barrier()
 
-                for k_iter in cutlass.range(NUM_K_ITERS_SMALL, unroll=2):
-                    k_write = 0
-                    v_write = 0
-                    if state_layout_is_kv:
-                        k_write = kv_k_load_base + k_iter * kv_k_load_step
-                        v_write = kv_v_load
-                    else:
-                        k_write = vk_k_load
-                        v_write = vk_v_load_base + k_iter * vk_v_load_step
-                    v_global_write = v_global_base + v_write
-                    if v_global_write < v.shape[3]:
-                        if state_layout_is_kv:
-                            h0_source[(pool_idx, i_hv, k_write, v_global_write)] = h0_source.element_type(
-                                sData[(k_write, v_write, stage)]
-                            )
-                        else:
-                            h0_source[(pool_idx, i_hv, v_global_write, k_write)] = h0_source.element_type(
-                                sData[(k_write, v_write, stage)]
-                            )
+                _state_store_tile(
+                    h0_source,
+                    sData,
+                    pool_idx,
+                    i_hv,
+                    v_global_base,
+                    stage,
+                    tidx,
+                    v.shape[3],
+                    TILE_V_SMALL,
+                    NUM_THREADS,
+                    state_vec,
+                    state_layout_is_kv,
+                )
 
                 cute.arch.barrier()
 
@@ -1019,6 +1086,7 @@ def _define_kernels():
         HV: cutlass.Constexpr[int],
         use_qk_l2norm: cutlass.Constexpr[bool],
         state_layout_is_kv: cutlass.Constexpr[bool],
+        state_vec: cutlass.Constexpr[int],
     ):
         """Large batch KDA kernel for dense decode: q/k/v shapes (N, 1, ...)."""
         del tiled_copy_load
@@ -1130,24 +1198,20 @@ def _define_kernels():
 
             stage = 0
 
-            for k_iter in range(NUM_K_ITERS):
-                flat_idx = tidx + k_iter * NUM_THREADS_LARGE
-                k_load = 0
-                v_load = 0
-                if state_layout_is_kv:
-                    k_load = flat_idx // TILE_V
-                    v_load = flat_idx % TILE_V
-                else:
-                    k_load = flat_idx % TILE_K
-                    v_load = flat_idx // TILE_K
-                v_global_load = v_tile * TILE_V + v_load
-                h_val = 0.0
-                if v_global_load < v.shape[3]:
-                    if state_layout_is_kv:
-                        h_val = cutlass.Float32(h0_source[(pool_idx, i_hv, k_load, v_global_load)])
-                    else:
-                        h_val = cutlass.Float32(h0_source[(pool_idx, i_hv, v_global_load, k_load)])
-                sData[(k_load, v_load, stage)] = h_val
+            _state_load_tile(
+                h0_source,
+                sData,
+                pool_idx,
+                i_hv,
+                v_tile * TILE_V,
+                stage,
+                tidx,
+                v.shape[3],
+                TILE_V,
+                NUM_THREADS_LARGE,
+                state_vec,
+                state_layout_is_kv,
+            )
 
             cute.arch.barrier()
 
@@ -1195,26 +1259,20 @@ def _define_kernels():
 
             cute.arch.barrier()
 
-            for k_iter in cutlass.range(NUM_K_ITERS, unroll=2):
-                flat_idx = tidx + k_iter * NUM_THREADS_LARGE
-                k_write = 0
-                v_write = 0
-                if state_layout_is_kv:
-                    k_write = flat_idx // TILE_V
-                    v_write = flat_idx % TILE_V
-                else:
-                    k_write = flat_idx % TILE_K
-                    v_write = flat_idx // TILE_K
-                v_global_write = v_tile * TILE_V + v_write
-                if v_global_write < v.shape[3]:
-                    if state_layout_is_kv:
-                        h0_source[(pool_idx, i_hv, k_write, v_global_write)] = h0_source.element_type(
-                            sData[(k_write, v_write, stage)]
-                        )
-                    else:
-                        h0_source[(pool_idx, i_hv, v_global_write, k_write)] = h0_source.element_type(
-                            sData[(k_write, v_write, stage)]
-                        )
+            _state_store_tile(
+                h0_source,
+                sData,
+                pool_idx,
+                i_hv,
+                v_tile * TILE_V,
+                stage,
+                tidx,
+                v.shape[3],
+                TILE_V,
+                NUM_THREADS_LARGE,
+                state_vec,
+                state_layout_is_kv,
+            )
 
     @cute.kernel
     def kda_kernel_large_batch_varlen(
@@ -1238,6 +1296,7 @@ def _define_kernels():
         HV: cutlass.Constexpr[int],
         use_qk_l2norm: cutlass.Constexpr[bool],
         state_layout_is_kv: cutlass.Constexpr[bool],
+        state_vec: cutlass.Constexpr[int],
     ):
         """Large batch KDA kernel for varlen decode: q/k/v shapes (1, N, ...)."""
         del tiled_copy_load
@@ -1349,24 +1408,20 @@ def _define_kernels():
 
             stage = 0
 
-            for k_iter in range(NUM_K_ITERS):
-                flat_idx = tidx + k_iter * NUM_THREADS_LARGE
-                k_load = 0
-                v_load = 0
-                if state_layout_is_kv:
-                    k_load = flat_idx // TILE_V
-                    v_load = flat_idx % TILE_V
-                else:
-                    k_load = flat_idx % TILE_K
-                    v_load = flat_idx // TILE_K
-                v_global_load = v_tile * TILE_V + v_load
-                h_val = 0.0
-                if v_global_load < v.shape[3]:
-                    if state_layout_is_kv:
-                        h_val = cutlass.Float32(h0_source[(pool_idx, i_hv, k_load, v_global_load)])
-                    else:
-                        h_val = cutlass.Float32(h0_source[(pool_idx, i_hv, v_global_load, k_load)])
-                sData[(k_load, v_load, stage)] = h_val
+            _state_load_tile(
+                h0_source,
+                sData,
+                pool_idx,
+                i_hv,
+                v_tile * TILE_V,
+                stage,
+                tidx,
+                v.shape[3],
+                TILE_V,
+                NUM_THREADS_LARGE,
+                state_vec,
+                state_layout_is_kv,
+            )
 
             cute.arch.barrier()
 
@@ -1414,26 +1469,20 @@ def _define_kernels():
 
             cute.arch.barrier()
 
-            for k_iter in cutlass.range(NUM_K_ITERS, unroll=2):
-                flat_idx = tidx + k_iter * NUM_THREADS_LARGE
-                k_write = 0
-                v_write = 0
-                if state_layout_is_kv:
-                    k_write = flat_idx // TILE_V
-                    v_write = flat_idx % TILE_V
-                else:
-                    k_write = flat_idx % TILE_K
-                    v_write = flat_idx // TILE_K
-                v_global_write = v_tile * TILE_V + v_write
-                if v_global_write < v.shape[3]:
-                    if state_layout_is_kv:
-                        h0_source[(pool_idx, i_hv, k_write, v_global_write)] = h0_source.element_type(
-                            sData[(k_write, v_write, stage)]
-                        )
-                    else:
-                        h0_source[(pool_idx, i_hv, v_global_write, k_write)] = h0_source.element_type(
-                            sData[(k_write, v_write, stage)]
-                        )
+            _state_store_tile(
+                h0_source,
+                sData,
+                pool_idx,
+                i_hv,
+                v_tile * TILE_V,
+                stage,
+                tidx,
+                v.shape[3],
+                TILE_V,
+                NUM_THREADS_LARGE,
+                state_vec,
+                state_layout_is_kv,
+            )
 
     return (
         kda_kernel_small_batch,
@@ -1473,6 +1522,7 @@ def _create_jit_functions():
         use_initial_state: cutlass.Constexpr[bool],
         use_qk_l2norm: cutlass.Constexpr[bool],
         state_layout_is_kv: cutlass.Constexpr[bool],
+        state_vec: cutlass.Constexpr[int],
         precomputed_decay_beta: cutlass.Constexpr[bool],
         num_blocks_per_state_small: cutlass.Constexpr[int],
         dense_small_hv_parallel: cutlass.Constexpr[bool],
@@ -1483,11 +1533,21 @@ def _create_jit_functions():
         batch_size = n_indices * (HV if dense_small_hv_parallel else H)
 
         num_v_tiles_small = cute.ceil_div(V, TILE_V_SMALL)
-        smem_layout_small = cute.make_layout(
-            (TILE_K, TILE_V_SMALL, NUM_STAGES),
-            stride=(TILE_V_SMALL_PADDED, 1, TILE_K * TILE_V_SMALL_PADDED),
-        )
-        smem_bytes_small = 4 * TILE_K * TILE_V_SMALL_PADDED * NUM_STAGES + 4 * TILE_V_SMALL + 4 * TILE_K * 4 + 64
+        if cutlass.const_expr(state_layout_is_kv):
+            smem_layout_small = cute.make_layout(
+                (TILE_K, TILE_V_SMALL, NUM_STAGES),
+                stride=(TILE_V_SMALL_PADDED, 1, TILE_K * TILE_V_SMALL_PADDED),
+            )
+            smem_bytes_small = 4 * TILE_K * TILE_V_SMALL_PADDED * NUM_STAGES + 4 * TILE_V_SMALL + 4 * TILE_K * 4 + 64
+        else:
+            # vk state is K-contiguous: keep K innermost in SMEM so loads/stores
+            # stay vectorized and the V stride (TILE_K + 8) keeps compute conflict-free.
+            vk_stride = TILE_K + 8
+            smem_layout_small = cute.make_layout(
+                (TILE_K, TILE_V_SMALL, NUM_STAGES),
+                stride=(1, vk_stride, TILE_V_SMALL * vk_stride),
+            )
+            smem_bytes_small = 4 * TILE_V_SMALL * vk_stride * NUM_STAGES + 4 * TILE_V_SMALL + 4 * TILE_K * 4 + 64
 
         kda_small(
             None,
@@ -1511,6 +1571,7 @@ def _create_jit_functions():
             HV,
             use_qk_l2norm,
             state_layout_is_kv,
+            state_vec,
             precomputed_decay_beta,
             dense_small_hv_parallel,
         ).launch(
@@ -1545,6 +1606,7 @@ def _create_jit_functions():
         use_initial_state: cutlass.Constexpr[bool],
         use_qk_l2norm: cutlass.Constexpr[bool],
         state_layout_is_kv: cutlass.Constexpr[bool],
+        state_vec: cutlass.Constexpr[int],
         precomputed_decay_beta: cutlass.Constexpr[bool],
         num_blocks_per_state_small: cutlass.Constexpr[int],
         dense_small_hv_parallel: cutlass.Constexpr[bool],
@@ -1555,11 +1617,21 @@ def _create_jit_functions():
         batch_size = n_indices * HV
 
         num_v_tiles_small = cute.ceil_div(V, TILE_V_SMALL)
-        smem_layout_small = cute.make_layout(
-            (TILE_K, TILE_V_SMALL, NUM_STAGES),
-            stride=(TILE_V_SMALL_PADDED, 1, TILE_K * TILE_V_SMALL_PADDED),
-        )
-        smem_bytes_small = 4 * TILE_K * TILE_V_SMALL_PADDED * NUM_STAGES + 4 * TILE_V_SMALL + 4 * TILE_K * 4 + 64
+        if cutlass.const_expr(state_layout_is_kv):
+            smem_layout_small = cute.make_layout(
+                (TILE_K, TILE_V_SMALL, NUM_STAGES),
+                stride=(TILE_V_SMALL_PADDED, 1, TILE_K * TILE_V_SMALL_PADDED),
+            )
+            smem_bytes_small = 4 * TILE_K * TILE_V_SMALL_PADDED * NUM_STAGES + 4 * TILE_V_SMALL + 4 * TILE_K * 4 + 64
+        else:
+            # vk state is K-contiguous: keep K innermost in SMEM so loads/stores
+            # stay vectorized and the V stride (TILE_K + 8) keeps compute conflict-free.
+            vk_stride = TILE_K + 8
+            smem_layout_small = cute.make_layout(
+                (TILE_K, TILE_V_SMALL, NUM_STAGES),
+                stride=(1, vk_stride, TILE_V_SMALL * vk_stride),
+            )
+            smem_bytes_small = 4 * TILE_V_SMALL * vk_stride * NUM_STAGES + 4 * TILE_V_SMALL + 4 * TILE_K * 4 + 64
 
         kda_small_varlen(
             None,
@@ -1583,6 +1655,7 @@ def _create_jit_functions():
             HV,
             use_qk_l2norm,
             state_layout_is_kv,
+            state_vec,
             precomputed_decay_beta,
         ).launch(
             grid=(batch_size * num_blocks_per_state_small, 1, 1),
@@ -1616,6 +1689,7 @@ def _create_jit_functions():
         use_initial_state: cutlass.Constexpr[bool],
         use_qk_l2norm: cutlass.Constexpr[bool],
         state_layout_is_kv: cutlass.Constexpr[bool],
+        state_vec: cutlass.Constexpr[int],
         precomputed_decay_beta: cutlass.Constexpr[bool],
         num_blocks_per_state_small: cutlass.Constexpr[int],
         dense_small_hv_parallel: cutlass.Constexpr[bool],
@@ -1626,11 +1700,19 @@ def _create_jit_functions():
         batch_size = n_indices * HV
 
         num_v_tiles = cute.ceil_div(V, TILE_V)
-        smem_layout = cute.make_layout(
-            (TILE_K, TILE_V, NUM_STAGES),
-            stride=(TILE_V_PADDED, 1, TILE_K * TILE_V_PADDED),
-        )
-        smem_bytes = 4 * TILE_K * TILE_V_PADDED * NUM_STAGES + 4 * TILE_V + 4 * TILE_K * 2 + 4 * TILE_K + 64
+        if cutlass.const_expr(state_layout_is_kv):
+            smem_layout = cute.make_layout(
+                (TILE_K, TILE_V, NUM_STAGES),
+                stride=(TILE_V_PADDED, 1, TILE_K * TILE_V_PADDED),
+            )
+            smem_bytes = 4 * TILE_K * TILE_V_PADDED * NUM_STAGES + 4 * TILE_V + 4 * TILE_K * 2 + 4 * TILE_K + 64
+        else:
+            vk_stride = TILE_K + 8
+            smem_layout = cute.make_layout(
+                (TILE_K, TILE_V, NUM_STAGES),
+                stride=(1, vk_stride, TILE_V * vk_stride),
+            )
+            smem_bytes = 4 * TILE_V * vk_stride * NUM_STAGES + 4 * TILE_V + 4 * TILE_K * 2 + 4 * TILE_K + 64
 
         kda_large(
             None,
@@ -1653,6 +1735,7 @@ def _create_jit_functions():
             HV,
             use_qk_l2norm,
             state_layout_is_kv,
+            state_vec,
         ).launch(
             grid=(batch_size * num_v_tiles, 1, 1),
             block=[NUM_THREADS_LARGE, 1, 1],
@@ -1685,6 +1768,7 @@ def _create_jit_functions():
         use_initial_state: cutlass.Constexpr[bool],
         use_qk_l2norm: cutlass.Constexpr[bool],
         state_layout_is_kv: cutlass.Constexpr[bool],
+        state_vec: cutlass.Constexpr[int],
         precomputed_decay_beta: cutlass.Constexpr[bool],
         num_blocks_per_state_small: cutlass.Constexpr[int],
         dense_small_hv_parallel: cutlass.Constexpr[bool],
@@ -1695,11 +1779,19 @@ def _create_jit_functions():
         batch_size = n_indices * HV
 
         num_v_tiles = cute.ceil_div(V, TILE_V)
-        smem_layout = cute.make_layout(
-            (TILE_K, TILE_V, NUM_STAGES),
-            stride=(TILE_V_PADDED, 1, TILE_K * TILE_V_PADDED),
-        )
-        smem_bytes = 4 * TILE_K * TILE_V_PADDED * NUM_STAGES + 4 * TILE_V + 4 * TILE_K * 2 + 4 * TILE_K + 64
+        if cutlass.const_expr(state_layout_is_kv):
+            smem_layout = cute.make_layout(
+                (TILE_K, TILE_V, NUM_STAGES),
+                stride=(TILE_V_PADDED, 1, TILE_K * TILE_V_PADDED),
+            )
+            smem_bytes = 4 * TILE_K * TILE_V_PADDED * NUM_STAGES + 4 * TILE_V + 4 * TILE_K * 2 + 4 * TILE_K + 64
+        else:
+            vk_stride = TILE_K + 8
+            smem_layout = cute.make_layout(
+                (TILE_K, TILE_V, NUM_STAGES),
+                stride=(1, vk_stride, TILE_V * vk_stride),
+            )
+            smem_bytes = 4 * TILE_V * vk_stride * NUM_STAGES + 4 * TILE_V + 4 * TILE_K * 2 + 4 * TILE_K + 64
 
         kda_large_varlen(
             None,
@@ -1722,6 +1814,7 @@ def _create_jit_functions():
             HV,
             use_qk_l2norm,
             state_layout_is_kv,
+            state_vec,
         ).launch(
             grid=(batch_size * num_v_tiles, 1, 1),
             block=[NUM_THREADS_LARGE, 1, 1],
@@ -1745,6 +1838,15 @@ def _get_jit_functions():
     if _jit_functions is None:
         _jit_functions = _create_jit_functions()
     return _jit_functions
+
+
+def _state_vec_for(state_dtype, state_layout_is_kv: bool) -> int:
+    """Vector width (elements) for state global access.
+
+    16-bit kv gets 8-wide (128-bit) accesses; 16-bit vk uses 4-wide (64-bit)
+    because its K-contiguous SMEM layout would otherwise add bank conflicts.
+    """
+    return 8 if (state_layout_is_kv and state_dtype != torch.float32) else 4
 
 
 def _get_compiled_kernel(
@@ -1866,6 +1968,7 @@ def _get_compiled_kernel(
         use_initial_state=True,
         use_qk_l2norm=use_qk_l2norm,
         state_layout_is_kv=state_layout_is_kv,
+        state_vec=_state_vec_for(state_dtype, state_layout_is_kv),
         precomputed_decay_beta=precomputed_decay_beta,
         num_blocks_per_state_small=num_blocks_per_state_small,
         dense_small_hv_parallel=dense_small_hv_parallel,
@@ -2011,6 +2114,7 @@ def _get_compiled_packed_kernel(
         use_initial_state=True,
         use_qk_l2norm=use_qk_l2norm,
         state_layout_is_kv=state_layout_is_kv,
+        state_vec=_state_vec_for(state_dtype, state_layout_is_kv),
         precomputed_decay_beta=precomputed_decay_beta,
         num_blocks_per_state_small=num_blocks_per_state_small,
         dense_small_hv_parallel=dense_small_hv_parallel,
