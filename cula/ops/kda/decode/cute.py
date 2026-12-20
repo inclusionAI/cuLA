@@ -23,6 +23,8 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import from_dlpack
 
+from cula.ops.kda.decode.k1 import kda_decode_k1
+
 logger = logging.getLogger(__name__)
 
 # -----------------------------------------------------------------------------
@@ -232,6 +234,25 @@ def _try_fast_dense_decode(
 
     o = _prepare_output_tensor(q, out, (N, 1, HV, V))
 
+    if not state_layout_is_kv and q.device.type == "cuda":
+        if kda_decode_k1(
+            q,
+            k,
+            v,
+            a_kernel.view(N, HV, K),
+            b_kernel.view(N, HV),
+            A_log,
+            dt_bias,
+            initial_state_source,
+            initial_state_indices,
+            o,
+            scale=scale,
+            use_qk_l2norm=use_qk_l2norm_in_kernel,
+            softplus_beta=softplus_beta,
+            softplus_threshold=softplus_threshold,
+        ):
+            return o
+
     if cu_seqlens is not None:
         if cu_seqlens.dtype != torch.int32 or cu_seqlens.numel() != N + 1:
             return None
@@ -421,6 +442,36 @@ def _try_fast_dense_packed_decode(
         k_view = mixed_qkv.narrow(1, H * K, H * K).view(N, 1, H, K)
         v_view = mixed_qkv.narrow(1, 2 * H * K, HV * V).view(N, 1, HV, V)
         o = _prepare_output_tensor(mixed_qkv, out, (N, 1, HV, V))
+
+    if not state_layout_is_kv:
+        if is_varlen_decode:
+            q_can = q_view.view(N, 1, H, K)
+            k_can = k_view.view(N, 1, H, K)
+            v_can = v_view.view(N, 1, HV, V)
+            o_can = o.view(N, 1, HV, V)
+            a_can = a_kernel
+            b_can = b_kernel
+        else:
+            q_can, k_can, v_can, o_can = q_view, k_view, v_view, o
+            a_can = a_kernel.view(N, HV, K)
+            b_can = b_kernel.view(N, HV)
+        if kda_decode_k1(
+            q_can,
+            k_can,
+            v_can,
+            a_can,
+            b_can,
+            A_log,
+            dt_bias,
+            initial_state_source,
+            initial_state_indices,
+            o_can,
+            scale=scale,
+            use_qk_l2norm=use_qk_l2norm_in_kernel,
+            softplus_beta=softplus_beta,
+            softplus_threshold=softplus_threshold,
+        ):
+            return o
 
     if cu_seqlens is not None:
         if cu_seqlens.dtype != torch.int32 or cu_seqlens.numel() != N + 1 or not cu_seqlens.is_contiguous():
@@ -2525,6 +2576,36 @@ def kda_decode(
         )
     if cu_seqlens is not None:
         cu_seqlens_to_use = cu_seqlens.contiguous()
+
+    if not state_layout_is_kv and q.device.type == "cuda":
+        if is_varlen_decode:
+            q_can = q.view(N, 1, H, K)
+            k_can = k.view(N, 1, H, K)
+            v_can = v.view(N, 1, HV, V)
+            o_can = o.view(N, 1, HV, V)
+            a_can = a_kernel
+            b_can = b_kernel
+        else:
+            q_can, k_can, v_can, o_can = q, k, v, o
+            a_can = a_kernel.view(N, HV, K)
+            b_can = b_kernel.view(N, HV)
+        if kda_decode_k1(
+            q_can,
+            k_can,
+            v_can,
+            a_can,
+            b_can,
+            A_log,
+            dt_bias,
+            h0_source,
+            initial_state_indices,
+            o_can,
+            scale=scale,
+            use_qk_l2norm=use_qk_l2norm_in_kernel,
+            softplus_beta=softplus_beta,
+            softplus_threshold=softplus_threshold,
+        ):
+            return o
 
     stream = _get_cached_stream(q.device)
 
