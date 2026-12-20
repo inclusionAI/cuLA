@@ -171,7 +171,7 @@ def _try_fast_dense_decode(
         or q.dtype != torch.bfloat16
         or k.dtype != torch.bfloat16
         or v.dtype != torch.bfloat16
-        or initial_state_source.dtype != torch.float32
+        or initial_state_source.dtype not in (torch.float32, torch.float16, torch.bfloat16)
         or initial_state_indices.dtype != torch.int32
         or A_log.dtype != torch.float32
         or dt_bias.dtype != torch.float32
@@ -257,6 +257,7 @@ def _try_fast_dense_decode(
         K,
         V,
         initial_state_source.shape[0],
+        initial_state_source.dtype,
         use_small_batch,
         False,
         scale=scale,
@@ -335,7 +336,7 @@ def _try_fast_dense_packed_decode(
         return None
 
     if (
-        initial_state_source.dtype != torch.float32
+        initial_state_source.dtype not in (torch.float32, torch.float16, torch.bfloat16)
         or initial_state_indices.dtype != torch.int32
         or initial_state_indices.shape != (N,)
         or A_log.dtype != torch.float32
@@ -450,6 +451,7 @@ def _try_fast_dense_packed_decode(
         V,
         mixed_qkv.stride(0),
         initial_state_source.shape[0],
+        initial_state_source.dtype,
         use_small_batch,
         is_varlen_decode,
         scale=scale,
@@ -741,9 +743,13 @@ def _define_kernels():
                         v_global_write = v_global_base + v_write
                         if v_global_write < v.shape[3]:
                             if state_layout_is_kv:
-                                h0_source[(pool_idx, i_hv, k_write, v_global_write)] = sData[(k_write, v_write, stage)]
+                                h0_source[(pool_idx, i_hv, k_write, v_global_write)] = h0_source.element_type(
+                                    sData[(k_write, v_write, stage)]
+                                )
                             else:
-                                h0_source[(pool_idx, i_hv, v_global_write, k_write)] = sData[(k_write, v_write, stage)]
+                                h0_source[(pool_idx, i_hv, v_global_write, k_write)] = h0_source.element_type(
+                                    sData[(k_write, v_write, stage)]
+                                )
 
                     cute.arch.barrier()
 
@@ -980,9 +986,13 @@ def _define_kernels():
                     v_global_write = v_global_base + v_write
                     if v_global_write < v.shape[3]:
                         if state_layout_is_kv:
-                            h0_source[(pool_idx, i_hv, k_write, v_global_write)] = sData[(k_write, v_write, stage)]
+                            h0_source[(pool_idx, i_hv, k_write, v_global_write)] = h0_source.element_type(
+                                sData[(k_write, v_write, stage)]
+                            )
                         else:
-                            h0_source[(pool_idx, i_hv, v_global_write, k_write)] = sData[(k_write, v_write, stage)]
+                            h0_source[(pool_idx, i_hv, v_global_write, k_write)] = h0_source.element_type(
+                                sData[(k_write, v_write, stage)]
+                            )
 
                 cute.arch.barrier()
 
@@ -1197,9 +1207,13 @@ def _define_kernels():
                 v_global_write = v_tile * TILE_V + v_write
                 if v_global_write < v.shape[3]:
                     if state_layout_is_kv:
-                        h0_source[(pool_idx, i_hv, k_write, v_global_write)] = sData[(k_write, v_write, stage)]
+                        h0_source[(pool_idx, i_hv, k_write, v_global_write)] = h0_source.element_type(
+                            sData[(k_write, v_write, stage)]
+                        )
                     else:
-                        h0_source[(pool_idx, i_hv, v_global_write, k_write)] = sData[(k_write, v_write, stage)]
+                        h0_source[(pool_idx, i_hv, v_global_write, k_write)] = h0_source.element_type(
+                            sData[(k_write, v_write, stage)]
+                        )
 
     @cute.kernel
     def kda_kernel_large_batch_varlen(
@@ -1412,9 +1426,13 @@ def _define_kernels():
                 v_global_write = v_tile * TILE_V + v_write
                 if v_global_write < v.shape[3]:
                     if state_layout_is_kv:
-                        h0_source[(pool_idx, i_hv, k_write, v_global_write)] = sData[(k_write, v_write, stage)]
+                        h0_source[(pool_idx, i_hv, k_write, v_global_write)] = h0_source.element_type(
+                            sData[(k_write, v_write, stage)]
+                        )
                     else:
-                        h0_source[(pool_idx, i_hv, v_global_write, k_write)] = sData[(k_write, v_write, stage)]
+                        h0_source[(pool_idx, i_hv, v_global_write, k_write)] = h0_source.element_type(
+                            sData[(k_write, v_write, stage)]
+                        )
 
     return (
         kda_kernel_small_batch,
@@ -1735,6 +1753,7 @@ def _get_compiled_kernel(
     K,
     V,
     pool_size,
+    state_dtype,
     use_small_batch,
     is_varlen_decode,
     scale,
@@ -1761,6 +1780,7 @@ def _get_compiled_kernel(
         K,
         V,
         pool_size,
+        state_dtype,
         use_small_batch,
         is_varlen_decode,
         scale,
@@ -1795,9 +1815,9 @@ def _get_compiled_kernel(
     A_log = torch.zeros(HV, dtype=torch.float32, device="cuda")
     dt_bias = torch.zeros(HV, K, dtype=torch.float32, device="cuda")
     if state_layout_is_kv:
-        h0_source = torch.zeros(pool_size, HV, K, V, dtype=torch.float32, device="cuda")
+        h0_source = torch.zeros(pool_size, HV, K, V, dtype=state_dtype, device="cuda")
     else:
-        h0_source = torch.zeros(pool_size, HV, V, K, dtype=torch.float32, device="cuda")
+        h0_source = torch.zeros(pool_size, HV, V, K, dtype=state_dtype, device="cuda")
     h0_indices = torch.zeros(N, dtype=torch.int32, device="cuda")
 
     cu_seqlens_tensor = from_dlpack(cu_seqlens, assumed_align=16)
@@ -1869,6 +1889,7 @@ def _get_compiled_packed_kernel(
     V,
     row_stride,
     pool_size,
+    state_dtype,
     use_small_batch,
     is_varlen_decode,
     scale,
@@ -1900,6 +1921,7 @@ def _get_compiled_packed_kernel(
         qkv_dim,
         row_stride,
         pool_size,
+        state_dtype,
         use_small_batch,
         is_varlen_decode,
         scale,
@@ -1938,9 +1960,9 @@ def _get_compiled_packed_kernel(
     A_log = torch.zeros(HV, dtype=torch.float32, device="cuda")
     dt_bias = torch.zeros(HV, K, dtype=torch.float32, device="cuda")
     if state_layout_is_kv:
-        h0_source = torch.zeros(pool_size, HV, K, V, dtype=torch.float32, device="cuda")
+        h0_source = torch.zeros(pool_size, HV, K, V, dtype=state_dtype, device="cuda")
     else:
-        h0_source = torch.zeros(pool_size, HV, V, K, dtype=torch.float32, device="cuda")
+        h0_source = torch.zeros(pool_size, HV, V, K, dtype=state_dtype, device="cuda")
     h0_indices = torch.zeros(N, dtype=torch.int32, device="cuda")
 
     cu_seqlens_tensor = from_dlpack(cu_seqlens, assumed_align=16)
@@ -2202,6 +2224,14 @@ def kda_decode(
         - "vk": (pool_size, HV, V, K), default
         - "kv": (pool_size, HV, K, V)
 
+    State dtype contract:
+        - initial_state_source may be float32, float16, or bfloat16; it is
+          updated in place. Kernels load state to fp32 and do all math in fp32,
+          rounding once back to the state dtype on store.
+        - 16-bit state roughly halves state traffic but adds ~1e-3 per-step
+          error vs fp32 that can accumulate over long decodes; prefer fp32
+          when output quality outweighs bandwidth.
+
     Dense decode:
         q/k: (N, 1, H, K)
         v:   (N, 1, HV, V)
@@ -2400,6 +2430,7 @@ def kda_decode(
         K,
         V,
         pool_size,
+        h0_source.dtype,
         use_small_batch,
         is_varlen_decode,
         scale=scale,
@@ -2470,7 +2501,8 @@ def kda_packed_decode(
         A_log: ``(HV,)`` fp32.
         dt_bias: ``(HV,K)`` fp32.
         state: ``(num_slots, HV, V, K)`` for ``state_layout='vk'`` or
-            ``(num_slots, HV, K, V)`` for ``'kv'``, fp32.
+            ``(num_slots, HV, K, V)`` for ``'kv'``, fp32/fp16/bf16 (16-bit
+            state is stored rounded, all math stays fp32).
         state_indices: ``(N,)`` int32, ``-1`` marks dummy slots.
         out: optional preallocated output, dense ``(N,1,HV,V)`` or varlen
             ``(1,N,HV,V)``, bf16, contiguous.
@@ -2628,6 +2660,7 @@ def kda_packed_decode(
         V,
         row_stride,
         pool_size,
+        h0_source.dtype,
         use_small_batch,
         is_varlen_decode,
         scale=scale,
