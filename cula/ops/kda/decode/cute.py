@@ -10,8 +10,9 @@ state loads/stores therefore explicitly map:
 Notes:
 - This is a correctness-first implementation for decode.
 - It keeps the original small-batch / large-batch split.
-- It preserves the previous PAD semantics: if pool_idx < 0 the block does not
-  load / update / write output or state, consistent with the earlier CuTe path.
+- It preserves the previous PAD semantics: if pool_idx < 0 (or out of range
+  for the state pool) the block does not load / update / write output or
+  state, consistent with the earlier CuTe path.
 """
 
 import logging
@@ -552,7 +553,7 @@ def _define_kernels():
 
         pool_idx = h0_indices[i_n]
 
-        if pool_idx >= 0:
+        if pool_idx >= 0 and pool_idx < h0_source.layout.shape[0]:
             k_local = in_warp_tid // V_PER_WARP_SMALL
             v_local = in_warp_tid % V_PER_WARP_SMALL
             v_base = warp_idx * V_PER_WARP_SMALL
@@ -797,7 +798,7 @@ def _define_kernels():
 
         pool_idx = h0_indices[i_n]
 
-        if pool_idx >= 0:
+        if pool_idx >= 0 and pool_idx < h0_source.layout.shape[0]:
             k_local = in_warp_tid // V_PER_WARP_SMALL
             v_local = in_warp_tid % V_PER_WARP_SMALL
             v_base = warp_idx * V_PER_WARP_SMALL
@@ -1035,7 +1036,7 @@ def _define_kernels():
 
         pool_idx = h0_indices[i_n]
 
-        if pool_idx >= 0:
+        if pool_idx >= 0 and pool_idx < h0_source.layout.shape[0]:
             k_local = in_warp_tid // V_PER_WARP
             v_local = in_warp_tid % V_PER_WARP
             v_base = warp_idx * V_PER_WARP
@@ -1254,7 +1255,7 @@ def _define_kernels():
 
         pool_idx = h0_indices[i_n]
 
-        if pool_idx >= 0:
+        if pool_idx >= 0 and pool_idx < h0_source.layout.shape[0]:
             k_local = in_warp_tid // V_PER_WARP
             v_local = in_warp_tid % V_PER_WARP
             v_base = warp_idx * V_PER_WARP
