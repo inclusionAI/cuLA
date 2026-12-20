@@ -24,6 +24,7 @@ two-kernel (K1 Prepare + K2 Recurrence), CHUNK=16, D=128.
 
 from __future__ import annotations
 
+import threading
 import weakref
 from dataclasses import dataclass
 
@@ -81,6 +82,9 @@ def _validate_inputs(
             raise TypeError(f"{name} must be a CUDA bfloat16 tensor, got dtype={tensor.dtype}, device={tensor.device}")
     if any(not tensor.is_contiguous() for tensor in (q, k, v, g, beta)):
         raise ValueError("q, k, v, g and beta must be contiguous")
+    for name, tensor in (("q", q), ("k", k), ("v", v), ("g", g), ("beta", beta)):
+        if tensor.data_ptr() % 16 != 0:
+            raise ValueError(f"{name} data pointer must be 16-byte aligned")
     if q.shape != k.shape or q.shape != g.shape:
         raise ValueError(f"q/k/g shapes must match, got q={tuple(q.shape)}, k={tuple(k.shape)}, g={tuple(g.shape)}")
     if v.shape != q.shape:
@@ -199,6 +203,8 @@ _WS_ARENA_ALIGN = 256
 _WS_ARENA: dict = {}  # (device, stream_ptr) -> [arena uint8 tensor, {sizes_key: views}]
 _WS_ARENA_MAXSIZE = 8
 _WS_VIEWS_MAXSIZE = 32
+# Serialize workspace lookup + K1/K2 submission pairs from concurrent host threads.
+_WS_LAUNCH_LOCK = threading.Lock()
 
 
 def _get_or_alloc_workspaces(n_qk: int, n_cc: int, n_gt: int, n_beta: int, device, dtype):
@@ -281,21 +287,26 @@ def _get_or_build_varlen_layout(seq_lens: tuple[int, ...], device, cu_dtype):
 
 def _get_or_build_varlen_metadata(cu_seqlens: torch.Tensor, cu_seqlens_cpu: torch.Tensor | None = None) -> _VarlenMetadata:
     """Cache varlen metadata (seq_lens, tile offsets, padding flags) for cu_seqlens."""
-    cache_key = (id(cu_seqlens), _stream_key(cu_seqlens.device))
-    version = 0 if torch.is_inference(cu_seqlens) else int(cu_seqlens._version)
-    attrs = (
-        cu_seqlens.data_ptr(),
-        tuple(cu_seqlens.shape),
-        str(cu_seqlens.device),
-        cu_seqlens.dtype,
-        version,
-    )
-    cached = _VARLEN_METADATA_CACHE.get(cache_key)
-    if cached is not None:
-        tensor_ref, cached_attrs, meta = cached
-        if tensor_ref() is cu_seqlens and cached_attrs == attrs:
-            return meta
-        _VARLEN_METADATA_CACHE.pop(cache_key, None)
+    # Inference-mode tensors do not advance _version on in-place writes, so their
+    # cache entry can never detect a changed cu_seqlens layout; always rebuild.
+    is_inference = torch.is_inference(cu_seqlens)
+    cache_key = None
+    attrs = None
+    if not is_inference:
+        cache_key = (id(cu_seqlens), _stream_key(cu_seqlens.device))
+        attrs = (
+            cu_seqlens.data_ptr(),
+            tuple(cu_seqlens.shape),
+            str(cu_seqlens.device),
+            cu_seqlens.dtype,
+            int(cu_seqlens._version),
+        )
+        cached = _VARLEN_METADATA_CACHE.get(cache_key)
+        if cached is not None:
+            tensor_ref, cached_attrs, meta = cached
+            if tensor_ref() is cu_seqlens and cached_attrs == attrs:
+                return meta
+            _VARLEN_METADATA_CACHE.pop(cache_key, None)
 
     src_cpu = cu_seqlens_cpu if cu_seqlens_cpu is not None else cu_seqlens.detach().to("cpu")
     cu_values = tuple(int(v) for v in src_cpu.tolist())
@@ -330,13 +341,14 @@ def _get_or_build_varlen_metadata(cu_seqlens: torch.Tensor, cu_seqlens_cpu: torc
         tile_starts=tile_starts,
         tile_actual_lens=tile_actual_lens,
     )
-    if len(_VARLEN_METADATA_CACHE) >= _VARLEN_LAYOUT_CACHE_MAXSIZE:
-        for k, (ref, _a, _m) in list(_VARLEN_METADATA_CACHE.items()):
-            if ref() is None:
-                _VARLEN_METADATA_CACHE.pop(k, None)
-    if len(_VARLEN_METADATA_CACHE) >= _VARLEN_LAYOUT_CACHE_MAXSIZE:
-        _VARLEN_METADATA_CACHE.pop(next(iter(_VARLEN_METADATA_CACHE)))
-    _VARLEN_METADATA_CACHE[cache_key] = (weakref.ref(cu_seqlens), attrs, meta)
+    if not is_inference:
+        if len(_VARLEN_METADATA_CACHE) >= _VARLEN_LAYOUT_CACHE_MAXSIZE:
+            for k, (ref, _a, _m) in list(_VARLEN_METADATA_CACHE.items()):
+                if ref() is None:
+                    _VARLEN_METADATA_CACHE.pop(k, None)
+        if len(_VARLEN_METADATA_CACHE) >= _VARLEN_LAYOUT_CACHE_MAXSIZE:
+            _VARLEN_METADATA_CACHE.pop(next(iter(_VARLEN_METADATA_CACHE)))
+        _VARLEN_METADATA_CACHE[cache_key] = (weakref.ref(cu_seqlens), attrs, meta)
     return meta
 
 
@@ -522,51 +534,54 @@ def _dispatch_cute(
 
     n_qk = total_tiles * H * K1_CHUNK * K1_D
     n_cc = total_tiles * H * K1_CHUNK * K1_CHUNK
-    ws_qd, ws_kd, ws_kr, ws_gt, ws_inv, ws_mqk, ws_beta = _get_or_alloc_workspaces(
-        n_qk, n_cc, total_tiles * H * K1_D, T_total * H, q.device, beta.dtype
-    )
+    # Serialize workspace ownership + the K1->K2 launch pair so concurrent host
+    # threads on the same stream cannot interleave their submissions.
+    with _WS_LAUNCH_LOCK:
+        ws_qd, ws_kd, ws_kr, ws_gt, ws_inv, ws_mqk, ws_beta = _get_or_alloc_workspaces(
+            n_qk, n_cc, total_tiles * H * K1_D, T_total * H, q.device, beta.dtype
+        )
 
-    # K1 reads beta from its original packed [T, H] layout and emits raw beta
-    # into ws_beta (tail rows = -80); K2 reads ws_beta directly, so no
-    # host-side transpose/padding/gather of beta is needed.
-    launch_k1(
-        k1_q,
-        k1_k,
-        k1_g,
-        A_log,
-        dt_bias,
-        k1_beta.reshape(-1),
-        scale,
-        lower_bound,
-        ws_qd,
-        ws_kd,
-        ws_kr,
-        ws_gt,
-        ws_inv,
-        ws_mqk,
-        ws_beta,
-        tile_starts=k1_tile_starts,
-        tile_actual_lens=k1_tile_actual_lens,
-        total_tiles=k1_total_tiles,
-        is_varlen=k1_is_varlen,
-    )
-    _launch_k2(
-        v,
-        ws_beta,
-        ws_qd,
-        ws_kd,
-        ws_kr,
-        ws_gt,
-        ws_inv,
-        ws_mqk,
-        out,
-        k2_cu_seqlens_tiles,
-        initial_state=initial_state,
-        final_state=final_state,
-        state_transposed=state_transposed,
-        v_tile_starts=k2_v_tile_starts,
-        v_tile_actual_lens=k2_v_tile_actual_lens,
-    )
+        # K1 reads beta from its original packed [T, H] layout and emits raw beta
+        # into ws_beta (tail rows = -80); K2 reads ws_beta directly, so no
+        # host-side transpose/padding/gather of beta is needed.
+        launch_k1(
+            k1_q,
+            k1_k,
+            k1_g,
+            A_log,
+            dt_bias,
+            k1_beta.reshape(-1),
+            scale,
+            lower_bound,
+            ws_qd,
+            ws_kd,
+            ws_kr,
+            ws_gt,
+            ws_inv,
+            ws_mqk,
+            ws_beta,
+            tile_starts=k1_tile_starts,
+            tile_actual_lens=k1_tile_actual_lens,
+            total_tiles=k1_total_tiles,
+            is_varlen=k1_is_varlen,
+        )
+        _launch_k2(
+            v,
+            ws_beta,
+            ws_qd,
+            ws_kd,
+            ws_kr,
+            ws_gt,
+            ws_inv,
+            ws_mqk,
+            out,
+            k2_cu_seqlens_tiles,
+            initial_state=initial_state,
+            final_state=final_state,
+            state_transposed=state_transposed,
+            v_tile_starts=k2_v_tile_starts,
+            v_tile_actual_lens=k2_v_tile_actual_lens,
+        )
 
     if need_t_pad:
         out_orig.copy_(out[:, :T_orig])

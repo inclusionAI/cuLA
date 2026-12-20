@@ -223,3 +223,47 @@ def test_reference_single_token_matches_manual():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "--tb=short"])
+
+
+def test_varlen_inference_tensor_metadata_is_not_stale():
+    B, T, H = 1, 32, 1
+    q, k, v, g, beta, A_log, dt_bias, _ = _make_inputs(B, T, H, with_state=False, seed=101)
+    kwargs = dict(
+        initial_state=None,
+        output_final_state=True,
+        use_beta_sigmoid_in_kernel=True,
+        safe_gate=True,
+        lower_bound=-5.0,
+    )
+    with torch.inference_mode():
+        cu = torch.tensor([0, 16, T], dtype=torch.int32, device="cuda")
+        o1, ht1 = kda_prefill(
+            q, k, v, g, beta, A_log=A_log, dt_bias=dt_bias,
+            cu_seqlens=cu, cu_seqlens_cpu=cu.cpu(), **kwargs,
+        )
+        cu.copy_(torch.tensor([0, 24, T], dtype=torch.int32, device="cuda"))
+        o2, ht2 = kda_prefill(
+            q, k, v, g, beta, A_log=A_log, dt_bias=dt_bias,
+            cu_seqlens=cu, cu_seqlens_cpu=cu.cpu(), **kwargs,
+        )
+        fresh = torch.tensor([0, 24, T], dtype=torch.int32, device="cuda")
+        o3, ht3 = kda_prefill(
+            q, k, v, g, beta, A_log=A_log, dt_bias=dt_bias,
+            cu_seqlens=fresh, cu_seqlens_cpu=fresh.cpu(), **kwargs,
+        )
+        torch.cuda.synchronize()
+    _assert_close("mutated inference o", o3, o2)
+    _assert_close("mutated inference ht", ht3, ht2)
+
+
+def test_rejects_misaligned_input_views():
+    B, T, H = 1, 16, 1
+    q, k, v, g, beta, A_log, dt_bias, _ = _make_inputs(B, T, H, with_state=False, seed=102)
+    flat = torch.empty(q.numel() + 1, dtype=q.dtype, device=q.device)
+    q_misaligned = flat[1:].view_as(q)
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        kda_prefill(
+            q_misaligned, k, v, g, beta, A_log=A_log, dt_bias=dt_bias,
+            initial_state=None, output_final_state=False,
+            use_beta_sigmoid_in_kernel=True, safe_gate=True, lower_bound=-5.0,
+        )

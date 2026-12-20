@@ -552,11 +552,13 @@ def _compile_k2(H, has_initial_state, has_final_state, state_transposed, v_is_va
     )
 
 
-def _get_compiled_k2(H, has_initial_state, has_final_state, state_transposed, v_is_varlen):
-    key = (H, has_initial_state, has_final_state, state_transposed, v_is_varlen)
+def _get_compiled_k2(H, has_initial_state, has_final_state, state_transposed, v_is_varlen, device):
+    arch = torch.cuda.get_device_capability(device)
+    key = (H, has_initial_state, has_final_state, state_transposed, v_is_varlen, arch)
     cached = _k2_kernel_cache.get(key)
     if cached is None:
-        cached = _compile_k2(H, has_initial_state, has_final_state, state_transposed, v_is_varlen)
+        with torch.cuda.device(device):
+            cached = _compile_k2(H, has_initial_state, has_final_state, state_transposed, v_is_varlen)
         _k2_kernel_cache[key] = cached
     return cached
 
@@ -694,6 +696,7 @@ def launch_k2(
         has_final_state_flag,
         state_transposed,
         v_is_varlen,
+        v.device,
     )
     stream = _get_current_custream()
     compiled_fn(

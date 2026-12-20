@@ -631,13 +631,15 @@ def _compile_k1(H, scale, gate_scale, is_varlen):
     )
 
 
-def _get_compiled_k1(H, scale, gate_scale, is_varlen):
-    key = (H, scale, gate_scale, is_varlen)
+def _get_compiled_k1(H, scale, gate_scale, is_varlen, device):
+    arch = torch.cuda.get_device_capability(device)
+    key = (H, scale, gate_scale, is_varlen, arch)
     cached = _k1_kernel_cache.get(key)
     if cached is None:
         if len(_k1_kernel_cache) >= _K1_KERNEL_CACHE_MAXSIZE:
             _k1_kernel_cache.pop(next(iter(_k1_kernel_cache)))
-        cached = _compile_k1(H, scale, gate_scale, is_varlen)
+        with torch.cuda.device(device):
+            cached = _compile_k1(H, scale, gate_scale, is_varlen)
         _k1_kernel_cache[key] = cached
     return cached
 
@@ -697,7 +699,7 @@ def launch_k1(
         tile_starts = dummy
         tile_actual_lens = dummy
 
-    compiled_fn = _get_compiled_k1(H, scale, gate_scale, is_varlen)
+    compiled_fn = _get_compiled_k1(H, scale, gate_scale, is_varlen, q.device)
     stream = _get_current_custream()
     # TMA descriptors are (re)built inside run_k1 from the dynamic Int32 dims
     # every launch, so one compiled kernel serves all shapes.

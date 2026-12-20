@@ -55,9 +55,9 @@ Sanitizer on A100-40GB: compute-sanitizer memcheck 0 errors; racecheck reports 6
 
 Intracard CP comparison is not included: no SM80 CP kernel is shipped (the chunk-parallel prototype in `sm80-kda-c2` was correct but slower than the serial K2 path).
 
-To reproduce:
+To reproduce on an A100-40GB (requires `flash-linear-attention==0.5.0` for the FLA baseline):
 
 ```bash
-modal run modal_h200_parallel.py   # fixed_h64, varlen10, varlen20 + sanitizer
+python benchmarks/bench_kda_sm90_prefill.py --mode both --heads 64
 ```
 
