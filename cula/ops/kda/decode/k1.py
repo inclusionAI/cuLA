@@ -267,6 +267,7 @@ def _get_compiled_k1(
     use_qk_l2norm,
     softplus_beta,
     softplus_threshold,
+    state,
 ):
     key = (
         N,
@@ -294,7 +295,9 @@ def _get_compiled_k1(
     b = torch.zeros(N, HV, dtype=torch.bfloat16, device="cuda")
     A_log = torch.zeros(HV, dtype=torch.float32, device="cuda")
     dt_bias = torch.zeros(HV, K, dtype=torch.float32, device="cuda")
-    h0_source = torch.zeros(pool_size, HV, V, K, dtype=state_dtype, device="cuda")
+    # Compile against the caller's live state pool: allocating a second full
+    # pool here (e.g. 8 GiB for pool=1024, HV=128, V=K=128 FP32) can OOM.
+    h0_source = state
     h0_indices = torch.zeros(N, dtype=torch.int32, device="cuda")
     o = torch.zeros(N, 1, HV, V, dtype=torch.bfloat16, device="cuda")
 
@@ -420,6 +423,7 @@ def kda_decode_k1(
         bool(use_qk_l2norm),
         softplus_beta,
         softplus_threshold,
+        state,
     )
     compiled(
         q,

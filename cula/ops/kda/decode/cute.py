@@ -124,10 +124,17 @@ def _select_small_blocks_per_state(N: int, H: int, HV: int, V: int) -> int:
     if N <= 4:
         # For N=4, the path is launch-overhead dominated. Splitting all the way
         # to 8 CTAs per state over-fragments the work and hurts latency.
-        return min(N4_NUM_BLOCKS_PER_STATE_SMALL, num_v_tiles_small)
-    if N * H <= MICRO_BATCH_NH_THRESHOLD:
-        return min(4, num_v_tiles_small)
-    return NUM_BLOCKS_PER_STATE_SMALL
+        limit = min(N4_NUM_BLOCKS_PER_STATE_SMALL, num_v_tiles_small)
+    elif N * H <= MICRO_BATCH_NH_THRESHOLD:
+        limit = min(4, num_v_tiles_small)
+    else:
+        limit = NUM_BLOCKS_PER_STATE_SMALL
+    # The kernel splits tiles evenly with integer division; a non-divisor CTA
+    # count silently drops remainder tiles (e.g. V=96 with 4 CTAs / 6 tiles).
+    for blocks in range(min(limit, num_v_tiles_small), 0, -1):
+        if num_v_tiles_small % blocks == 0:
+            return blocks
+    return 1
 
 
 def _try_fast_dense_decode(

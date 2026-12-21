@@ -487,3 +487,46 @@ def test_kda_decode_layout_mismatch_raises():
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "--tb=short"])
+
+
+def test_sm80_decode_v96_uneven_v_tiles():
+    """V=96 has 6 small tiles; CTA split must cover all rows (valid + PAD)."""
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 8:
+        pytest.skip("SM80-family CUDA device required")
+    N, H, HV, Kd, V = 3, 8, 16, 128, 96
+    scale = Kd**-0.5
+    q, k, v, a, b, A_log, dt_bias, state = make_inputs(N, H, HV, Kd, V, seed=51)
+    pool_size = 2
+    state_pool = torch.zeros(pool_size, HV, V, Kd, dtype=torch.float32, device="cuda")
+    state_pool[0] = state[0]
+    state_pool[1] = state[2]
+    state_before = state_pool.clone()
+    indices = torch.tensor([0, 5, 1], dtype=torch.int32, device="cuda")
+    out = torch.full((N, 1, HV, V), 123.0, dtype=torch.bfloat16, device="cuda")
+    o = kda_decode(
+        A_log=A_log,
+        dt_bias=dt_bias,
+        q=q.unsqueeze(1).contiguous(),
+        k=k.unsqueeze(1).contiguous(),
+        v=v.unsqueeze(1).contiguous(),
+        a=a.unsqueeze(1).contiguous(),
+        b=b.unsqueeze(1).contiguous(),
+        initial_state_source=state_pool,
+        initial_state_indices=indices,
+        scale=scale,
+        use_qk_l2norm_in_kernel=True,
+        out=out,
+    )
+    torch.cuda.synchronize()
+    assert torch.all(o[1, 0] == 0), "PAD row must be zero across all V=96 rows"
+    assert not torch.all(o[0, 0] == 123.0)
+    assert not torch.all(o[2, 0] == 123.0)
+    o_ref, s_ref = torch_kda_decode_ref(
+        q[[0, 2]].float(), k[[0, 2]].float(), v[[0, 2]].float(),
+        a[[0, 2]], b[[0, 2]].float(), A_log, dt_bias,
+        state_before[[0, 1]].clone(), scale,
+    )
+    _assert_close("v96 output row0", o_ref[0:1], o[0, 0:1].float())
+    _assert_close("v96 output row2", o_ref[1:2], o[2, 0:1].float())
+    _assert_close("v96 state slot0", s_ref[0:1], state_pool[0:1])
+    _assert_close("v96 state slot1", s_ref[1:2], state_pool[1:2])

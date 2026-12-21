@@ -808,3 +808,45 @@ def test_packed_padded_batch(is_varlen):
         )
     g.replay()
     assert out_g2 is not None
+
+
+@pytest.mark.parametrize("varlen", [False, True])
+def test_packed_v96_uneven_v_tiles(varlen):
+    N, H, HV, Kd, V = 3, 8, 16, 128, 96
+    scale = Kd**-0.5
+    q, k, v, a, b, A_log, dt_bias, state = make_inputs(N, H, HV, Kd, V, seed=52)
+    mixed = torch.cat([q.view(N, -1), k.view(N, -1), v.view(N, -1)], dim=-1)
+    pool_size = 2
+    state_pool = torch.zeros(pool_size, HV, V, Kd, dtype=torch.float32, device="cuda")
+    state_pool[0] = state[0]
+    state_pool[1] = state[2]
+    state_before = state_pool.clone()
+    state_indices = torch.tensor([0, 5, 1], dtype=torch.int32, device="cuda")
+    out_shape = (1, N, HV, V) if varlen else (N, 1, HV, V)
+    out = torch.full(out_shape, 123.0, dtype=torch.bfloat16, device="cuda")
+    if varlen:
+        aa, bb = a.contiguous(), b.contiguous()
+        kwargs = {"cu_seqlens": torch.arange(N + 1, dtype=torch.int32, device="cuda")}
+    else:
+        aa, bb = a.unsqueeze(1).contiguous(), b.unsqueeze(1).contiguous()
+        kwargs = {}
+    o = kda_packed_decode(
+        mixed, aa, bb, A_log=A_log, dt_bias=dt_bias,
+        state=state_pool, state_indices=state_indices,
+        scale=scale, use_qk_l2norm_in_kernel=True, out=out, **kwargs,
+    )
+    torch.cuda.synchronize()
+    o_rows = o[0] if varlen else o[:, 0]
+    assert torch.all(o_rows[1] == 0), "PAD row must be zero across all V=96 rows"
+    assert not torch.all(o_rows[0] == 123.0)
+    assert not torch.all(o_rows[2] == 123.0)
+    from tests.test_kda_decode import torch_kda_decode_ref
+    o_ref, s_ref = torch_kda_decode_ref(
+        q[[0, 2]].float(), k[[0, 2]].float(), v[[0, 2]].float(),
+        a[[0, 2]], b[[0, 2]].float(), A_log, dt_bias,
+        state_before[[0, 1]].clone(), scale,
+    )
+    _assert_close("packed v96 output row0", o_ref[0:1], o_rows[0:1].float())
+    _assert_close("packed v96 output row2", o_ref[1:2], o_rows[2:3].float())
+    _assert_close("packed v96 state slot0", s_ref[0:1], state_pool[0:1])
+    _assert_close("packed v96 state slot1", s_ref[1:2], state_pool[1:2])
