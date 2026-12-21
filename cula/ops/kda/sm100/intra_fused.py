@@ -892,7 +892,7 @@ def intra_kernel(
     tiled_copy_Gcum_gate,
     qk_smem_layout,
     g_cumsum_layout,
-    num_chunks: int,
+    num_chunks: cutlass.Int32,
     num_heads: int,
     num_qk_heads: int,
     batch_size: int,
@@ -1861,12 +1861,19 @@ def make_host_function(
     fp32_akk_workspace=False,
     beta_fp32=False,
 ):
-    """Build the exact FP32-gk intra host used by the public SM100 path."""
+    """Build the exact FP32-gk intra host used by the public SM100 path.
+
+    When ``NT is None`` (dynamic mode), ``host_fn`` accepts runtime
+    ``(nt: cutlass.Int32, t_val: cutlass.Int32)`` after ``mChunkIndices`` so a
+    single compiled kernel handles arbitrary chunk counts and sequence lengths
+    without recompilation.
+    """
     if H_v is None:
         H_v = H_qk
     if H_qk <= 0 or H_v <= 0 or H_v % H_qk != 0:
         raise ValueError(f"H_v ({H_v}) must be a positive multiple of H_qk ({H_qk})")
-    _B, _NT, _H_QK, _H_V = B, NT, H_qk, H_v
+    _B, _NT_STATIC, _H_QK, _H_V = B, NT, H_qk, H_v
+    _DYNAMIC_NT = _NT_STATIC is None
     _IS_VARLEN = 1 if is_varlen else 0
     _FUSE_AKK_INV = 1 if fuse_akk_inv else 0
     _FP32_AKK_WORKSPACE = 1 if fp32_akk_workspace else 0
@@ -1875,23 +1882,12 @@ def make_host_function(
         raise ValueError("fuse_akk_inv and fp32_akk_workspace are mutually exclusive")
     if is_varlen:
         assert _B == 1, "Varlen requires B=1"
-        assert T_padded is not None, "T_padded required for varlen"
-        _T = T_padded
-    else:
-        _T = _NT * BT
-
-    if is_varlen:
-        _total_cgs_val = ((_NT + CHUNKS_PER_BLOCK - 1) // CHUNKS_PER_BLOCK) * _H_V
-    else:
-        _total_cgs_val = (_NT // CHUNKS_PER_BLOCK) * _H_V * _B
-
-    # Q/K live in QK-head space; G and every output live in V-head space.
-    _T_total = _B * _T
+        if not _DYNAMIC_NT:
+            assert T_padded is not None, "T_padded required for static varlen"
     s_col = 1
     s_h = K_DIM
 
-    @cute.jit
-    def host_fn(
+    def _emit_body(
         mQ,
         mK,
         mG,
@@ -1901,8 +1897,12 @@ def make_host_function(
         mAkk,
         mCuSeqlens,
         mChunkIndices,
-        stream=None,
+        _NT,
+        _T,
+        stream,
     ):
+        # Q/K live in QK-head space; G and every output live in V-head space.
+        _T_total = _B * _T
         # 3D TMA view: (B*T, K_DIM, H). domain_offset in kernel shifts to
         # arbitrary chunk_start — no BT alignment required for varlen.
         qk_view_layout_3d = cute.make_layout(
@@ -1977,7 +1977,16 @@ def make_host_function(
             + 5 * NUM_STAGES * 8  # Barriers: 80 B
         )
 
-        _grid_x = min(NUM_SMS, _total_cgs_val)
+        if cutlass.const_expr(_IS_VARLEN):
+            _total_cgs_val = ((_NT + CHUNKS_PER_BLOCK - 1) // CHUNKS_PER_BLOCK) * _H_V
+        else:
+            _total_cgs_val = (_NT // CHUNKS_PER_BLOCK) * _H_V * _B
+
+        if cutlass.const_expr(_DYNAMIC_NT):
+            # Persistent kernel: blocks with block_id >= total_cgs do 0 iterations.
+            _grid_x = NUM_SMS
+        else:
+            _grid_x = min(NUM_SMS, _total_cgs_val)
 
         kernel = intra_kernel(
             tma_atom_Q,
@@ -1999,7 +2008,7 @@ def make_host_function(
             tiled_copy_Gcum_gate,
             qk_smem_3d,
             g_cumsum_layout,
-            _NT,
+            cutlass.Int32(_NT),
             _H_V,
             _H_QK,
             _B,
@@ -2027,6 +2036,70 @@ def make_host_function(
                 smem=smem_size,
                 stream=stream,
             )
+
+    if _DYNAMIC_NT:
+
+        @cute.jit
+        def host_fn_dynamic(
+            mQ,
+            mK,
+            mG,
+            mBeta,
+            scale,
+            mAqk,
+            mAkk,
+            mCuSeqlens,
+            mChunkIndices,
+            nt: cutlass.Int32,
+            t_val: cutlass.Int32,
+            stream=None,
+        ):
+            _emit_body(
+                mQ,
+                mK,
+                mG,
+                mBeta,
+                scale,
+                mAqk,
+                mAkk,
+                mCuSeqlens,
+                mChunkIndices,
+                nt,
+                t_val,
+                stream,
+            )
+
+        return host_fn_dynamic
+
+    _T_STATIC = T_padded if is_varlen else _NT_STATIC * BT
+
+    @cute.jit
+    def host_fn(
+        mQ,
+        mK,
+        mG,
+        mBeta,
+        scale,
+        mAqk,
+        mAkk,
+        mCuSeqlens,
+        mChunkIndices,
+        stream=None,
+    ):
+        _emit_body(
+            mQ,
+            mK,
+            mG,
+            mBeta,
+            scale,
+            mAqk,
+            mAkk,
+            mCuSeqlens,
+            mChunkIndices,
+            _NT_STATIC,
+            _T_STATIC,
+            stream,
+        )
 
     return host_fn
 
@@ -2180,7 +2253,9 @@ def _run_akk_inv_fp32_physical(
     wrap = _ct_cached if cache_wrappers else _ct_uncached
     phys_ct = wrap(A_phys, cutlass.Float32)
     out_ct = wrap(A_out, cutlass.BFloat16)
-    cache_key = ("akk_inv_fp32_physical", dev, B, NT, H, bool(is_varlen), T_val)
+    nt_i32 = cutlass.Int32(NT)
+    t_i32 = cutlass.Int32(T_val)
+    cache_key = ("akk_inv_fp32_physical", dev, B, H, bool(is_varlen))
     kernel = _INTRA_CACHE.get(cache_key)
     if kernel is None:
         kernel = cute.compile(
@@ -2188,15 +2263,15 @@ def _run_akk_inv_fp32_physical(
             phys_ct,
             out_ct,
             B,
-            NT,
+            nt_i32,
             H,
             cu_ct,
             ci_ct,
             1 if is_varlen else 0,
-            T_val,
+            t_i32,
         )
         _INTRA_CACHE[cache_key] = kernel
-    kernel(phys_ct, out_ct, cu_ct, ci_ct)
+    kernel(phys_ct, out_ct, nt_i32, cu_ct, ci_ct, t_i32)
 
 
 def chunk_kda_fwd_intra_sm100_from_gk(
@@ -2283,7 +2358,7 @@ def chunk_kda_fwd_intra_sm100_from_gk(
 
         NT = chunk_indices.shape[0]
         dev = q.device.index if q.device.index is not None else 0
-        cache_key = ("exact_port_varlen", dev, T_padded, NT, H_qk, H_v, beta.dtype, fp32_akk_inv)
+        cache_key = ("exact_port_varlen", dev, H_qk, H_v, beta.dtype, fp32_akk_inv)
         output_entry, (A_qk, A_kk, A_kk_workspace) = _acquire_exact_port_outputs(q.device, 1, T_padded, H_v)
         try:
             q_ct = _ct_uncached(q_pad, cutlass.BFloat16)
@@ -2305,16 +2380,18 @@ def chunk_kda_fwd_intra_sm100_from_gk(
                 akk_ct,
                 cu_ct,
                 ci_ct,
+                cutlass.Int32(NT),
+                cutlass.Int32(T_padded),
             )
             kernel = _INTRA_CACHE.get(("kernel", cache_key))
             if kernel is None:
                 host_fn = make_host_function(
                     1,
-                    NT,
+                    None,
                     H_qk,
                     H_v,
                     is_varlen=True,
-                    T_padded=T_padded,
+                    T_padded=None,
                     fp32_akk_workspace=True,
                     beta_fp32=beta.dtype == torch.float32,
                 )
@@ -2345,7 +2422,7 @@ def chunk_kda_fwd_intra_sm100_from_gk(
 
     NT = T_total // BT
     dev = q.device.index if q.device.index is not None else 0
-    cache_key = ("exact_port", dev, B, NT, H_qk, H_v, beta.dtype, fp32_akk_inv)
+    cache_key = ("exact_port", dev, B, H_qk, H_v, beta.dtype, fp32_akk_inv)
     output_entry, (A_qk, A_kk, A_kk_workspace) = _acquire_exact_port_outputs(q.device, B, T_total, H_v)
     try:
         q_ct = _ct_uncached(q, cutlass.BFloat16)
@@ -2367,12 +2444,14 @@ def chunk_kda_fwd_intra_sm100_from_gk(
             akk_ct,
             cu_ct,
             ci_ct,
+            cutlass.Int32(NT),
+            cutlass.Int32(T_total),
         )
         kernel = _INTRA_CACHE.get(("kernel", cache_key))
         if kernel is None:
             host_fn = make_host_function(
                 B,
-                NT,
+                None,
                 H_qk,
                 H_v,
                 is_varlen=False,

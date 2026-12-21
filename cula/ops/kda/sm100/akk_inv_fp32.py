@@ -50,7 +50,7 @@ def akk_inv_fp32_physical_kernel(
     mA_out: cute.Tensor,
     smat_layout: cute.Layout,
     stmp_layout: cute.Layout,
-    NT: int,
+    NT: cutlass.Int32,
     H: int,
     mCuSeqlens: cute.Tensor,
     mChunkIndices: cute.Tensor,
@@ -235,12 +235,12 @@ def akk_inv_fp32_physical_host(
     A_phys: cute.Tensor,
     A_out: cute.Tensor,
     B: cutlass.Constexpr[int],
-    NT: cutlass.Constexpr[int],
+    NT: cutlass.Int32,
     H: cutlass.Constexpr[int],
     mCuSeqlens: cute.Tensor,
     mChunkIndices: cute.Tensor,
     IS_VARLEN: cutlass.Constexpr[int],
-    T_VAL: cutlass.Constexpr[int],
+    T_VAL: cutlass.Int32,
     stream=None,
 ):
     in_layout = cute.make_layout((B, T_VAL, H, BS), stride=(T_VAL * H * BS, H * BS, BS, 1))
