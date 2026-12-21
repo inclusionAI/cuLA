@@ -12,7 +12,7 @@
 
 Linear attention mechanisms reformulate standard attention to use linear-time state updates instead of quadratic pairwise interactions, making them well suited for long-context LLM workloads. Recent variants such as [GLA](https://arxiv.org/abs/2312.06635), [KDA](http://arxiv.org/abs/2510.26692), [GDN](https://arxiv.org/abs/2412.06464), and [Lightning Attention](https://arxiv.org/abs/2405.17381) further improve expressiveness with gating, delta-style updates, and chunkwise decomposition.
 
-**cuLA** provides hand-tuned CuTeDSL implementations of these linear attention variants, targeting NVIDIA Blackwell (SM10X) and Hopper (SM90) GPUs. The runtime is a standalone kernel library: it does not import or vendor FLA, Triton, or a C++/CUDA extension. Complete operators and deliberately exposed atomic kernels are available through `cula.kernels`.
+**cuLA** provides hand-tuned CuTeDSL implementations of these linear attention variants, targeting NVIDIA Blackwell (SM10X) and Hopper (SM90) GPUs. The standalone kernels run without FLA, Triton, or a C++/CUDA extension. Complete operators and deliberately exposed atomic kernels are available through `cula.kernels`.
 
 > **⚠️ Early Stage:** cuLA is in its early development phase. Many kernels still have significant room for optimization, and the API may evolve. We warmly welcome contributions from the community — whether it's performance tuning, new algorithm support, bug fixes, or architectural improvements. Every contribution helps push the boundaries of linear attention on modern GPUs!
 
@@ -62,6 +62,30 @@ pip install 'nvidia-cutlass-dsl[cu13]>=4.6.2,<4.9'
 # Install cuLA
 pip install -e . --no-build-isolation
 ```
+
+**Optional chunk KDA training**
+
+For applications that call forward and backward separately, install the training
+extra in an environment with CUDA-enabled PyTorch. From the repository root, run
+
+```bash
+python -m pip install -e '.[kda-training]'  # use '.[cu13,kda-training]' for CUDA 13
+python -c "from cula.kda.chunk_fwd import chunk_kda_fwd; from cula.kda.chunk_bwd import chunk_kda_bwd"
+```
+
+These entry points use the Triton training kernels from `fla-core==0.6.2`.
+The pin keeps the saved tensors and gradient tuple compatible. Use a clean
+environment if another FLA checkout is on your Python path. The default install
+and CuTeDSL kernel registry remain independent of FLA.
+
+- `cula.kda.chunk_fwd.chunk_kda_fwd` returns the output at index 0, the saved
+  `Aqk` and `Akk` tensors at indices 3 and 4, and the initial state at index -1.
+- `cula.kda.chunk_bwd.chunk_kda_bwd` takes the saved tensors and returns
+  `dq, dk, dv, db, dg, dh0, dA, dbias`.
+- `cula.kda.cp` provides `build_cp_context`, `expand_h0`, and `prepare_chunk_indices`.
+
+See the [packed training example](tests/test_kda_training_api.py) for a complete
+forward and backward pass checked against a recurrent reference.
 
 **Build the platform-independent wheel:**
 
@@ -156,7 +180,7 @@ planning, query routing and result restoration for downstream frameworks.
 
 Benchmarks run on a single **NVIDIA GB200/H200** GPU with **PyTorch 2.9.1**, **Triton 3.5.1**.
 
-Historical result files use FLA as an external baseline. FLA is not a runtime or source-tree dependency.
+Historical result files use FLA as an external baseline. The standalone kernels do not require FLA.
 
 **Blackwell (SM10X)**
 
@@ -179,7 +203,7 @@ the historical full-KDA headline numbers above, which used different shapes
 and included the complete operator pipeline.
 
 The comparison commands below require FLA to be installed separately; FLA is
-not imported by the cuLA runtime package.
+also available through the optional training extra.
 
 ```bash
 # Blackwell (SM10X)

@@ -18,6 +18,8 @@ dependencies = [
 license = "Apache-2.0"
 
 [project.optional-dependencies]
+# The low-level forward/backward tuple layouts are version-specific.
+kda-training = ["fla-core==0.6.2", "torch>=2.7", "triton>=3.3"]
 cudnn-hybrid = [
     "nvidia-cutlass-dsl[cu13]>=4.8.0,<4.9",
     "nvidia-cudnn-frontend>=1.33.0",
@@ -36,7 +38,7 @@ cu13 = ["nvidia-cutlass-dsl[cu13]>=4.6.2,<4.9"]
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["cula", "cula.*"]
+include = ["cula", "cula.*", "cula_training"]
 
 [tool.ruff]
 target-version = "py312"
