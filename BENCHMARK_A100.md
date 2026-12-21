@@ -51,7 +51,7 @@ Across all 28 fixed-length and variable-length configs, the arithmetic mean of t
 
 Parity vs FLA on the same inputs: max |o diff| = 9.77e-04, max |ht diff| = 2.27e-02 (ht compared after cuLA VK→FLA KV transpose).
 
-Sanitizer on A100-40GB: compute-sanitizer memcheck 0 errors; racecheck reports 6 shared-memory race warnings in the K1 kernel (1240 hazards each) — open follow-up.
+Sanitizer on A100-40GB: compute-sanitizer memcheck 0 errors; racecheck 0 hazards in K1 on full dense, dense tail (`T=15`), and packed varlen tail (`cu_seqlens=[0,15,32,63]`) cases. The two warp-level WAR hazards on `sM_bf16` in `_inv_fwd_subst_16` were fixed with `cute.arch.sync_warp()` after each ldmatrix read before the buffer is overwritten.
 
 Intracard CP comparison is not included: no SM80 CP kernel is shipped (the chunk-parallel prototype in `sm80-kda-c2` was correct but slower than the serial K2 path).
 
@@ -61,3 +61,4 @@ To reproduce on an A100-40GB (requires `flash-linear-attention==0.5.0` for the F
 python benchmarks/bench_kda_sm90_prefill.py --mode both --heads 64
 ```
 
+This command reproduces the timing tables only: it discards final states and does not run compute-sanitizer. The `ht` parity figures were measured separately with final states enabled, and sanitizer was run on the full dense, dense tail, and packed varlen tail cases listed above.
