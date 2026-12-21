@@ -6,6 +6,7 @@ Public entry points for KDA. For full examples (varlen, intracard CP, per-backen
 
 | Symbol | Description | Arch | Direction |
 |--------|-------------|------|-----------|
+| `chunk_kda` | Chunked KDA with autograd and optional context parallelism | SM90/SM100/SM103 | Forward + backward |
 | `chunk_kda_fwd_intra` | Atomic intra + W/U composition from cumulative gates | SM100 (Blackwell) | Forward primitives |
 | `flashkda_prefill` | KDA prefill (CuTeDSL K1+K2, intracard-CP capable) | SM90 (Hopper) | Forward only |
 | `kda_prefill` | Public FlashKDA prefill entry point | SM90/SM100 | Forward only |
@@ -15,10 +16,8 @@ Public entry points for KDA. For full examples (varlen, intracard CP, per-backen
 `chunk_kda_fwd_intra` and `flashkda_prefill` each call owned CuTeDSL implementations.
 `kda_prefill` calls FlashKDA directly; there is no C++/CUDA extension fallback.
 FlashKDA currently requires matching Q/K/V head counts (MHA rather than GVA).
-The standalone package does not provide the former FLA-backed `chunk_kda`
-autograd composition.
 
-## Minimal example
+## Prefill example
 
 ```python
 import torch
@@ -34,3 +33,36 @@ dt_bias = torch.randn(H * D, dtype=torch.float32, device="cuda")
 with torch.inference_mode():
     o, ht = kda_prefill(q, k, v, g, beta, A_log=A_log, dt_bias=dt_bias)
 ```
+
+## Training
+
+Install with `python -m pip install '.[training]'` from the repository root.
+Use `'.[training,cu13]'` on CUDA 13. Training loads Triton and a
+[private subset of FLA](../_vendor/fla/README.md) on demand. No separate FLA
+installation is required.
+
+Use BF16 queries, keys and values with head dimension 128 and chunk size 64.
+Pass `safe_gate=True` for log decays in the supported range of approximately
+[-5, 0). For raw gate inputs, also pass `use_gate_in_kernel=True`, `A_log`
+and a `lower_bound` in that range.
+
+```python
+import torch
+from cula.kda import chunk_kda
+
+q, k, v = [
+    torch.randn(1, 128, 2, 128, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    for _ in range(3)
+]
+g = -0.01 * torch.rand(q.shape, device="cuda")
+beta = torch.rand(q.shape[:-1], device="cuda")
+out, _ = chunk_kda(q, k, v, g, beta, safe_gate=True, use_qk_l2norm_in_kernel=True)
+out.float().mean().backward()
+```
+
+For packed context parallelism, split the flattened sequence into equal contiguous
+token ranges across the process group. Build the context on each rank with
+`cula.kda.cp.build_cp_context(global_cu_seqlens, group, cu_seqlens_cpu=cpu_offsets)`.
+Use the same global int32 offsets on CUDA and CPU. Pass local inputs and
+`cp_context=context` to `chunk_kda`. The group exchanges boundary states internally.
+See [the distributed recurrence test](../../tests/test_kda_standalone.py) for a complete example.

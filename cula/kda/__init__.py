@@ -15,6 +15,7 @@
 """Public standalone KDA APIs."""
 
 __all__ = [
+    "chunk_kda",
     "chunk_kda_fwd_intra",
     "kda_decode",
     "kda_decode_mtp",
@@ -36,6 +37,7 @@ __all__ = [
 ]
 
 _LAZY = {
+    "chunk_kda": ("cula.kda.chunk", "chunk_kda"),
     "chunk_kda_fwd_intra": ("cula.kda.chunk_intra", "chunk_kda_fwd_intra"),
     "flashkda_prefill": ("cula.kda.flashkda", "cula_kda_prefill"),
     "kda_prefill": ("cula.kda.prefill", "kda_prefill"),

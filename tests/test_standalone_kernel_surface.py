@@ -4,6 +4,8 @@
 from __future__ import annotations
 
 import ast
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -15,10 +17,15 @@ from cula.kernels import get_kernel, list_kernels
 from cula.ops.kda.index import prepare_chunk_indices, prepare_lens
 
 
-def test_runtime_package_has_no_fla_or_triton_imports():
+def test_fla_is_external_only_in_tests_and_triton_is_isolated_to_training():
     package_root = Path(__file__).parents[1] / "cula"
     forbidden: list[tuple[Path, int, str]] = []
     for path in package_root.rglob("*.py"):
+        relative = path.relative_to(package_root)
+        training = relative.is_relative_to("_vendor/fla") or relative.as_posix() in {
+            "kda/_training_intra.py",
+            "kda/chunk_bwd.py",
+        }
         tree = ast.parse(path.read_text(), filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.Import):
@@ -28,9 +35,29 @@ def test_runtime_package_has_no_fla_or_triton_imports():
             else:
                 continue
             for name in names:
-                if name == "fla" or name.startswith("fla.") or name == "triton" or name.startswith("triton."):
+                dependency = name.partition(".")[0]
+                if dependency == "fla" or (dependency == "triton" and not training):
                     forbidden.append((path.relative_to(package_root), node.lineno, name))
     assert forbidden == []
+
+
+def test_standalone_imports_leave_training_unloaded():
+    subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            """
+import sys
+from cula.kda import chunk_kda_fwd_intra, kda_prefill
+from cula.kernels import list_kernels
+
+assert list_kernels()
+assert "cula.kda.chunk" not in sys.modules
+assert not any(name.startswith("cula._vendor.fla") for name in sys.modules)
+""",
+        ],
+        check=True,
+    )
 
 
 def test_registry_names_are_exported():

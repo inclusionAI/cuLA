@@ -1,0 +1,160 @@
+# Copyright 2025-2026 Ant Group Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+import inspect
+
+import pytest
+import torch
+
+pytest.importorskip("triton")
+
+import cula.kda.chunk as chunk
+
+
+def _inputs():
+    q = torch.zeros(1, 2, 1, 128, dtype=torch.bfloat16)
+    beta = torch.zeros(1, 2, 1, dtype=torch.bfloat16)
+    return q, q.clone(), q.clone(), torch.zeros_like(q, dtype=torch.float32), beta
+
+
+def test_fla_05_keywords_are_explicit_in_public_signature():
+    parameters = inspect.signature(chunk.chunk_kda).parameters
+    for name in ("use_beta_sigmoid_in_kernel", "allow_neg_eigval", "state_v_first"):
+        assert name in parameters
+
+
+def test_fla_05_beta_keywords_reach_autograd_wrapper(monkeypatch):
+    captured = None
+
+    def fake_apply(*args):
+        nonlocal captured
+        captured = args
+        return args[2], None
+
+    monkeypatch.setattr(chunk.ChunkKDAFunction, "apply", fake_apply)
+    q, k, v, g, beta = _inputs()
+    out, final_state = chunk.chunk_kda(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        use_beta_sigmoid_in_kernel=True,
+        allow_neg_eigval=True,
+    )
+
+    assert out is v
+    assert final_state is None
+    assert captured is not None
+    assert captured[12:14] == (True, True)
+
+
+def test_legacy_positional_arguments_keep_their_order(monkeypatch):
+    captured = None
+
+    def fake_apply(*args):
+        nonlocal captured
+        captured = args
+        return args[2], None
+
+    monkeypatch.setattr(chunk.ChunkKDAFunction, "apply", fake_apply)
+    q, k, v, g, beta = _inputs()
+    cu_seqlens = torch.tensor([0, 2], dtype=torch.int32)
+    chunk.chunk_kda(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        None,
+        None,
+        False,
+        False,
+        False,
+        cu_seqlens,
+        cu_seqlens,
+        True,
+        -5.0,
+        True,
+        False,
+        None,
+        False,
+    )
+
+    assert captured is not None
+    assert captured[10:12] == (False, False)
+    assert captured[14] is cu_seqlens
+    assert captured[15] is cu_seqlens
+    assert captured[16:18] == (True, -5.0)
+    assert captured[18] is True
+
+
+def test_state_v_first_is_normalized_at_api_boundary(monkeypatch):
+    captured_state = None
+
+    def fake_apply(*args):
+        nonlocal captured_state
+        captured_state = args[8]
+        return args[2], captured_state
+
+    monkeypatch.setattr(chunk.ChunkKDAFunction, "apply", fake_apply)
+    q, k, v, g, beta = _inputs()
+    state_v_first = torch.arange(128 * 128, dtype=torch.float32).reshape(1, 1, 128, 128)
+    _, final_state = chunk.chunk_kda(
+        q,
+        k,
+        v,
+        g,
+        beta,
+        initial_state=state_v_first,
+        output_final_state=True,
+        state_v_first=True,
+    )
+
+    assert captured_state is not None
+    assert torch.equal(captured_state, state_v_first.transpose(-2, -1))
+    assert torch.equal(final_state, state_v_first)
+    assert final_state.is_contiguous()
+
+
+def test_deprecated_state_layout_name_is_supported(monkeypatch):
+    monkeypatch.setattr(chunk.ChunkKDAFunction, "apply", lambda *args: (args[2], args[8]))
+    q, k, v, g, beta = _inputs()
+    state = torch.zeros(1, 1, 128, 128, dtype=torch.float32)
+
+    with pytest.deprecated_call(match="renamed to `state_v_first`"):
+        _, final_state = chunk.chunk_kda(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state=state,
+            output_final_state=True,
+            transpose_state_layout=True,
+        )
+    assert torch.equal(final_state, state)
+
+
+def test_allow_neg_eigval_requires_beta_activation():
+    q, k, v, g, beta = _inputs()
+    with pytest.raises(ValueError, match="requires `use_beta_sigmoid_in_kernel=True`"):
+        chunk.chunk_kda(q, k, v, g, beta, allow_neg_eigval=True)
+
+
+@pytest.mark.parametrize("chunk_size", [32, 128])
+def test_unsupported_chunk_size_has_actionable_error(chunk_size):
+    q, k, v, g, beta = _inputs()
+    with pytest.raises(ValueError, match="require chunk_size=64"):
+        chunk.chunk_kda(q, k, v, g, beta, chunk_size=chunk_size)
+
+
+def test_beta_activation_and_gradient():
+    from cula.kda._beta import beta_sigmoid_bwd, beta_sigmoid_fwd
+
+    beta = torch.tensor([-2.0, 0.0, 2.0], requires_grad=True)
+    grad = torch.tensor([0.5, -1.0, 2.0])
+    expected = beta.sigmoid() * 2.0
+    expected.backward(grad)
+    torch.testing.assert_close(beta_sigmoid_fwd(beta.detach(), scale=2.0), expected)
+    torch.testing.assert_close(beta_sigmoid_bwd(beta.detach(), grad, scale=2.0), beta.grad)
