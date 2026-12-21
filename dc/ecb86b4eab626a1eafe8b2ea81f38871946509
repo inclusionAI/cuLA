@@ -1,0 +1,125 @@
+cula/_vendor/fla/ops/utils/__init__.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-9
+cula/_vendor/fla/ops/utils/op.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-71
+cula/kda/chunk_bwd.py
+  s_ef4dc6068ef079::t_0b63d87a4fc802 40
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-39,41-711
+cula/_vendor/fla/LICENSE
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-21
+cula/kda/_beta.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-13
+cula/_vendor/fla/modules/l2norm.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-222
+cula/_vendor/fla/ops/gla/chunk.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-162
+cula/kda/chunk.py
+  s_ef4dc6068ef079::t_ddeeb0b7420795 314,323-326,348,351-356
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-313,315-322,327-347,349-350,357-482
+README.md
+  s_ef4dc6068ef079::t_ddeeb0b7420795 15,139,159,181
+cula/_vendor/fla/ops/utils/cumsum.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-247
+cula/kda/__init__.py
+  s_ef4dc6068ef079::t_0b63d87a4fc802 18,40
+cula/_vendor/fla/ops/cp/chunk_delta_h.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-997
+cula/kda/_training_intra.py
+  s_ef4dc6068ef079::t_ddeeb0b7420795 365-366
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-364,367-381,398-680
+  s_ef4dc6068ef079::t_0b63d87a4fc802 382-384
+  s_ef4dc6068ef079::t_e03facd4d7b134 385-397
+tests/test_kda_standalone.py
+  s_ef4dc6068ef079::t_0b63d87a4fc802 12
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-11,13,15-47,49,52-75,79-117
+  s_ef4dc6068ef079::t_e03facd4d7b134 14,50-51,76-78
+  s_ef4dc6068ef079::t_c6d041295a2e2f 48
+tests/test_kda_sm100_chunk_vs_fla.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-25,29-338
+  s_ef4dc6068ef079::t_0b63d87a4fc802 26-28
+tests/test_kda_chunk_fla05.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-18,21-35,44-48,50-53,55-77
+  s_ef4dc6068ef079::t_e03facd4d7b134 19-20,36-43,49,54
+cula/_vendor/fla/ops/cp/comm.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-38
+cula/_vendor/fla/ops/kda/chunk_intra.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-899
+tests/test_kda_fixed_launch.py
+  s_ef4dc6068ef079::t_0b63d87a4fc802 5-7
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-4,8-226
+cula/_vendor/fla/ops/utils/constant.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-8
+cula/_vendor/fla/ops/kda/chunk_intra_token_parallel.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-171
+cula/ops/kda/sm90/bwd_intra.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-1530
+cula/kda/chunk_fwd.py
+  s_ef4dc6068ef079::t_e03facd4d7b134 146
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-30,32-145,147-239
+  s_ef4dc6068ef079::t_0b63d87a4fc802 31
+cula/_vendor/fla/ops/utils/index.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-11,13,15-16,18-22
+  s_ef4dc6068ef079::t_0b63d87a4fc802 12,14,17
+cula/_vendor/fla/ops/cp/context.py
+  s_ef4dc6068ef079::t_0b63d87a4fc802 16,61
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-15,17-60,62-171
+tests/test_kda_bwd_intra_cutedsl.py
+  s_ef4dc6068ef079::t_0b63d87a4fc802 6-8,12
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-5,9-11,13-91
+cula/_vendor/fla/utils.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-176
+cula/ops/kda/sm100/bwd_intra.py
+  s_ef4dc6068ef079::t_c6d041295a2e2f 114-117,1529-1530,1533,2634,2671,2879-2880,3350-3354
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-113,118-1528,1531-1532,1534-2633,2635-2670,2672-2878,2881-3349,3355-3832
+cula/_vendor/fla/ops/common/chunk_delta_h.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-800
+tests/test_standalone_kernel_surface.py
+  s_ef4dc6068ef079::t_e03facd4d7b134 7-8,44-60
+  s_ef4dc6068ef079::t_0b63d87a4fc802 20,24-28,38-39
+  s_ef4dc6068ef079::t_c6b8030f483bfb 61-62
+cula/kda/cp.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-10
+cula/_vendor/fla/ops/kda/wy_fast.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-169
+tests/test_kda_chunk_api_compat.py
+  s_ef4dc6068ef079::t_0b63d87a4fc802 9-10
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-8,11-160
+cula/_vendor/fla/README.md
+  s_ef4dc6068ef079::t_0b63d87a4fc802 10-11
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-9,12-15
+cula/kda/README.md
+  s_ef4dc6068ef079::t_ddeeb0b7420795 9,20,36-68
+tests/test_kda_bwd_intra_mma.py
+  s_ef4dc6068ef079::t_0b63d87a4fc802 17-19,23
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-16,20-22,24-286
+pyproject.toml
+  s_ef4dc6068ef079::t_0b63d87a4fc802 21,42-43
+  s_ef4dc6068ef079::t_307b6b3d48c173 44
+tests/test_kda_sm100_chunk_vs_naive.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-25,29-337
+  s_ef4dc6068ef079::t_0b63d87a4fc802 26-28
+cula/_vendor/fla/ops/cp/__init__.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-8
+cula/_vendor/fla/ops/utils/softplus.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-112
+docs/KERNEL_VALUE.md
+  s_ef4dc6068ef079::t_ddeeb0b7420795 17
+cula/_vendor/fla/ops/kda/gate.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-259
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "dcecb86b4eab626a1eafe8b2ea81f38871946509",
+  "prompts": {},
+  "sessions": {
+    "s_ef4dc6068ef079": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1871f-c24d-7e83-966f-992b6ee08b77",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "shuyan.ycf <shuyan.ycf@antgroup.com>"
+    }
+  }
+}

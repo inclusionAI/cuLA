@@ -1,0 +1,32 @@
+cula/kda/_flashkda_arch.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 10-12,22,29-31
+cula/ops/kda/decode/mtp.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 28,1042
+tests/test_kda_flashkda_arch.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 9,13-19,31
+cula/_device.py
+  s_ef4dc6068ef079::t_b8cd963009fda0 1-21
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.0",
+  "base_commit_sha": "d1313afb7eea7fba8f39dfbcb8f356d2a77f8812",
+  "prompts": {},
+  "sessions": {
+    "s_ef4dc6068ef079": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1871f-c24d-7e83-966f-992b6ee08b77",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "shuyan.ycf <shuyan.ycf@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_0b63d87a4fc802": 60,
+    "t_b8cd963009fda0": 60,
+    "t_c6d041295a2e2f": 60,
+    "t_ddeeb0b7420795": 60,
+    "t_e03facd4d7b134": 60
+  }
+}

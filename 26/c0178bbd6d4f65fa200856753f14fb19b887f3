@@ -1,0 +1,68 @@
+cula/ops/kda/sm90/bwd_wy_dqkg.py
+  h_4fcb07cc3ccaae 199-219,2254-2259,2264,2360-2362,2364-2366,2382,2398-2401,2412-2413,2436,3528,3530-3531,3629-3656
+cula/kda/chunk_intra.py
+  h_4fcb07cc3ccaae 67,69-74,85-93,429-442,579
+cula/ops/kda/decode/cute.py
+  h_4fcb07cc3ccaae 124-131,256-260,453-457,2636-2640
+cula/ops/kda/sm100/fwd_o.py
+  h_4fcb07cc3ccaae 712-729,1273,1307
+tests/test_cutedsl_sync_invariants.py
+  h_4fcb07cc3ccaae 1-178
+  h_4fcb07cc3ccaae 179-204
+cula/lightning/la_decode_mtp.py
+  h_4fcb07cc3ccaae 518-519,553,586
+cula/lightning/la_verify_kvbuffer.py
+  h_4fcb07cc3ccaae 341-342,708,1115
+cula/ops/lightning/decode.py
+  h_4fcb07cc3ccaae 628-629,634-650,672-673,686,732
+cula/ops/kda/sm100/delta_h.py
+  h_4fcb07cc3ccaae 1289,1339,1409-1412,2096-2098
+cula/ops/kda/decode/mtp.py
+  h_4fcb07cc3ccaae 1053-1055
+cula/ops/kda/sm100/cp/merge.py
+  h_4fcb07cc3ccaae 249-250,261,286,322,366,372,378,402-403,421,435,441-456
+cula/ops/lightning/prefill_sm100.py
+  h_4fcb07cc3ccaae 838,844-845,1690-1693,1728-1747,1749-1783,1801-1804,1822-1827,1835-1839,1848-1853,1858,1936-1941,1943-1978,1980-1985
+cula/ops/kda/sm90/k1.py
+  h_4fcb07cc3ccaae 706-707,717-718,772-798
+cula/ops/kda/sm100/full_port.py
+  h_4fcb07cc3ccaae 206-210,213-247
+cula/lightning/la_state_update_kvbuffer.py
+  h_4fcb07cc3ccaae 320,345,631
+cula/ops/kda/sm100/cp/pre_scan.py
+  h_4fcb07cc3ccaae 1039,1041,1109-1122
+  h_4fcb07cc3ccaae 882,928-931,981
+cula/ops/kda/sm100/bwd_wy_dqkg.py
+  h_4fcb07cc3ccaae 1734,1824,1853,1922,1964,2069,2077,2082,2122,2147,2155,2459,2478,2515,2560,2600,2694,2784-2795,2971,2974,2976-2989,3082-3120
+cula/ops/kda/sm100/akk_inv_tf32.py
+  h_4fcb07cc3ccaae 27,394-401,403,498,508,521-533,570-573,579,588-605
+cula/ops/kda/decode/mtp_conv.py
+  h_4fcb07cc3ccaae 60-62,66,68,145,275,299,337-340,741,823,926-929,1230-1233,1302-1310,1354-1356,1358,1393
+cula/ops/kda/decode/mtp_kvbuffer.py
+  h_4fcb07cc3ccaae 232-240,423-436
+cula/ops/kda/sm90/cp/merge.py
+  h_4fcb07cc3ccaae 371-372,424-439
+cula/ops/kda/decode/mtp_conv_kvbuffer.py
+  h_4fcb07cc3ccaae 141,270
+cula/ops/kda/sm90/k2.py
+  h_4fcb07cc3ccaae 568,824-825,833-834,960-997
+cula/ops/kda/sm100/intra_fused.py
+  h_4fcb07cc3ccaae 69,994,2190,2220,2222-2239,2338,2351,2353-2368,2405,2418,2420-2435
+cula/ops/kda/sm100/bwd_intra.py
+  h_4fcb07cc3ccaae 1529-1530,1533,2628,2635,2672,3360-3364
+cula/ops/kda/sm100/recompute_wu.py
+  h_4fcb07cc3ccaae 81-83,217-218,929,995,1047,1049-1053,1149-1153,1158-1168,1320,1330,1338-1339,1345-1346,1352,1356-1361,1425,1427,1457
+cula/ops/kda/sm90/cp/pre_scan.py
+  h_4fcb07cc3ccaae 452,656-657,689-713
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "26c0178bbd6d4f65fa200856753f14fb19b887f3",
+  "prompts": {},
+  "humans": {
+    "h_4fcb07cc3ccaae": {
+      "author": "shuyan.ycf <shuyan.ycf@antgroup.com>"
+    }
+  }
+}
