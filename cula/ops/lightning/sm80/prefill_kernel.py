@@ -260,11 +260,33 @@ class LightningSm80PrefillKernel:
         state_idx = batch_idx
         sequence_bos = cutlass.Int32(0)
         sequence_length_use = sequence_length
+        active_i = cutlass.Int32(1)
         if cutlass.const_expr(self.is_varlen):
             tensor_batch_idx = cutlass.Int32(0)
-            sequence_bos = cu_seqlens[batch_idx]
-            sequence_length_use = cu_seqlens[batch_idx + cutlass.Int32(1)] - sequence_bos
-            state_idx = initial_state_indices[batch_idx]
+            raw_bos = cu_seqlens[batch_idx]
+            raw_eos = cu_seqlens[batch_idx + cutlass.Int32(1)]
+            raw_state_idx = initial_state_indices[batch_idx]
+            duplicate = cutlass.Int32(0)
+            for prev in cutlass.range(batch_idx, unroll=1):
+                if initial_state_indices[prev] == raw_state_idx:
+                    duplicate = cutlass.Int32(1)
+            valid_i = cutlass.Int32(0)
+            if raw_bos >= cutlass.Int32(0):
+                if raw_eos > raw_bos:
+                    if raw_eos <= sequence_length:
+                        if raw_state_idx >= cutlass.Int32(0):
+                            if raw_state_idx < cutlass.Int32(self.state_pool_size):
+                                if duplicate == cutlass.Int32(0):
+                                    valid_i = cutlass.Int32(1)
+            active_i = valid_i
+            if valid_i != cutlass.Int32(0):
+                sequence_bos = raw_bos
+                sequence_length_use = raw_eos - raw_bos
+                state_idx = raw_state_idx
+            else:
+                sequence_bos = cutlass.Int32(0)
+                sequence_length_use = cutlass.Int32(0)
+                state_idx = cutlass.Int32(0)
 
         smem = SmemAllocator()
         storage = smem.allocate(self.shared_storage)
@@ -303,7 +325,8 @@ class LightningSm80PrefillKernel:
             value_row = cutlass.Int32(value_base + row)
             loaded = cutlass.Float32(0.0)
             if cutlass.const_expr(self.needs_initial_state):
-                loaded = initial_head[value_row, tidx]
+                if active_i != cutlass.Int32(0):
+                    loaded = initial_head[value_row, tidx]
             s_state[row, tidx] = loaded
         cute.arch.sync_threads()
         for row in cutlass.range(VALUE_TILE):
@@ -482,5 +505,6 @@ class LightningSm80PrefillKernel:
             cute.arch.sync_threads()
 
         if cutlass.const_expr(self.needs_final_state):
-            for row in cutlass.range(VALUE_TILE):
-                final_head[cutlass.Int32(value_base + row), tidx] = s_state[row, tidx]
+            if active_i != cutlass.Int32(0):
+                for row in cutlass.range(VALUE_TILE):
+                    final_head[cutlass.Int32(value_base + row), tidx] = s_state[row, tidx]

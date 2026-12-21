@@ -80,6 +80,8 @@ def _validate_common(
             raise ValueError(f"{name} must use torch.bfloat16")
         if not tensor.is_cuda or not tensor.is_contiguous():
             raise ValueError(f"{name} must be a contiguous CUDA tensor")
+        if tensor.data_ptr() % 16 != 0:
+            raise ValueError(f"{name} data pointer must be 16-byte aligned")
     if decay_s.dtype != torch.float32 or decay_s.shape not in {(H,), (HV,)}:
         raise ValueError(f"decay_s must have FP32 shape ({H},) or ({HV},)")
     if not decay_s.is_cuda or not decay_s.is_contiguous():
@@ -222,6 +224,14 @@ def lightning_attn_fwd_varlen(
 
     ``persistent`` is accepted for API parity; the SM80 scheduler is always
     one CTA per (sequence, value-head, value-tile).
+
+    Device-side guards require ``0 <= begin < end <= T`` and
+    ``0 <= state_idx < state_pool.shape[0]`` before any token/state access.
+    ``initial_state_indices`` must be unique across sequences because the
+    state pool is updated in place; to keep that update race-free, a sequence
+    whose slot was already referenced by an earlier sequence index is skipped.
+    Sequences rejected by these guards do not write output and do not modify
+    the state pool.
     """
 
     _require_chunk_size(chunk_size)
