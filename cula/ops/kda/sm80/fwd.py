@@ -140,7 +140,7 @@ def _validate_inputs(
                 f"cu_seqlens ({cu_seqlens.numel()}), got device={cu_seqlens_cpu.device}, "
                 f"shape={tuple(cu_seqlens_cpu.shape)}"
             )
-        varlen_meta = _get_or_build_varlen_metadata(cu_seqlens, cu_seqlens_cpu)
+        varlen_meta = _get_or_build_varlen_metadata(cu_seqlens, cu_seqlens_cpu, expected_total=T)
         N = len(varlen_meta.seq_lens)
         if varlen_meta.cu_values[0] != 0:
             raise ValueError("cu_seqlens must start at 0")
@@ -285,7 +285,11 @@ def _get_or_build_varlen_layout(seq_lens: tuple[int, ...], device, cu_dtype):
     return cached
 
 
-def _get_or_build_varlen_metadata(cu_seqlens: torch.Tensor, cu_seqlens_cpu: torch.Tensor | None = None) -> _VarlenMetadata:
+def _get_or_build_varlen_metadata(
+    cu_seqlens: torch.Tensor,
+    cu_seqlens_cpu: torch.Tensor | None = None,
+    expected_total: int | None = None,
+) -> _VarlenMetadata:
     """Cache varlen metadata (seq_lens, tile offsets, padding flags) for cu_seqlens."""
     # Inference-mode tensors do not advance _version on in-place writes, so their
     # cache entry can never detect a changed cu_seqlens layout; always rebuild.
@@ -310,7 +314,19 @@ def _get_or_build_varlen_metadata(cu_seqlens: torch.Tensor, cu_seqlens_cpu: torc
 
     src_cpu = cu_seqlens_cpu if cu_seqlens_cpu is not None else cu_seqlens.detach().to("cpu")
     cu_values = tuple(int(v) for v in src_cpu.tolist())
+    # Validate offsets before expanding per-tile host/CUDA metadata; malformed
+    # endpoints (e.g. a huge synthetic length) must not allocate huge lists.
+    if len(cu_values) < 2:
+        raise ValueError("cu_seqlens must contain at least two entries")
+    if cu_values[0] != 0:
+        raise ValueError("cu_seqlens must start at 0")
+    if expected_total is not None and cu_values[-1] != expected_total:
+        raise ValueError(
+            f"cu_seqlens[-1] must equal packed T={expected_total}, got {cu_values[-1]}"
+        )
     seq_lens = tuple(cu_values[i + 1] - cu_values[i] for i in range(len(cu_values) - 1))
+    if any(sl <= 0 for sl in seq_lens):
+        raise ValueError(f"all variable-length sequences must be non-empty, got seq_lens={seq_lens}")
     total_tiles = _compute_total_tiles(seq_lens)
     needs_padding = any((sl % CHUNK) != 0 for sl in seq_lens)
     aligned_lens = tuple(((sl + CHUNK - 1) // CHUNK) * CHUNK for sl in seq_lens)
@@ -564,6 +580,7 @@ def _dispatch_cute(
             tile_actual_lens=k1_tile_actual_lens,
             total_tiles=k1_total_tiles,
             is_varlen=k1_is_varlen,
+            dense_seq_len=T_orig if need_t_pad else None,
         )
         _launch_k2(
             v,

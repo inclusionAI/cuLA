@@ -267,3 +267,63 @@ def test_rejects_misaligned_input_views():
             initial_state=None, output_final_state=False,
             use_beta_sigmoid_in_kernel=True, safe_gate=True, lower_bound=-5.0,
         )
+
+
+def test_dense_tail_padding_excludes_padded_rows_from_gate():
+    """icavan P1: T=1 dense must match packed [0,1] final state (exp(-2.5))."""
+    B, T, H = 1, 1, 1
+    q = torch.zeros(B, T, H, D, dtype=torch.bfloat16, device="cuda")
+    k = torch.zeros(B, T, H, D, dtype=torch.bfloat16, device="cuda")
+    v = torch.zeros(B, T, H, D, dtype=torch.bfloat16, device="cuda")
+    g = torch.zeros(B, T, H, D, dtype=torch.bfloat16, device="cuda")
+    beta = torch.zeros(B, T, H, dtype=torch.bfloat16, device="cuda")
+    A_log = torch.full((H,), -16.0, dtype=torch.float32, device="cuda")
+    dt_bias = torch.zeros(H, D, dtype=torch.float32, device="cuda")
+    h0 = torch.ones(1, H, D, D, dtype=torch.float32, device="cuda")
+
+    _, h_dense = _run(q, k, v, g, beta, A_log, dt_bias, h0, output_final_state=True)
+    cu = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+    _, h_packed = _run(
+        q, k, v, g, beta, A_log, dt_bias, h0, output_final_state=True, cu_seqlens=cu
+    )
+    expected = torch.full_like(h0, 0.0820849986238988)
+    _assert_close("dense tail vs packed state", h_packed, h_dense, atol=1e-4, rtol=1e-4)
+    _assert_close("dense tail state vs exp(-2.5)", expected, h_dense, atol=1e-4, rtol=1e-4)
+
+
+def test_long_context_fp32_state_accumulator_preserves_decay():
+    """icavan P1: per-chunk BF16 state rounding erased tiny decay over T=8192."""
+    T = 8192
+    q = torch.zeros(1, T, 1, D, dtype=torch.bfloat16, device="cuda")
+    k = torch.zeros(1, T, 1, D, dtype=torch.bfloat16, device="cuda")
+    v = torch.zeros(1, T, 1, D, dtype=torch.bfloat16, device="cuda")
+    g = torch.full((1, T, 1, D), -11.0, dtype=torch.bfloat16, device="cuda")
+    beta = torch.zeros(1, T, 1, dtype=torch.bfloat16, device="cuda")
+    A_log = torch.zeros(1, dtype=torch.float32, device="cuda")
+    dt_bias = torch.zeros(1, D, dtype=torch.float32, device="cuda")
+    h0 = torch.ones(1, 1, D, D, dtype=torch.float32, device="cuda")
+
+    _, h = _run(q, k, v, g, beta, A_log, dt_bias, h0, output_final_state=True)
+    sig = 1.0 / (1.0 + torch.exp(torch.tensor(11.0, dtype=torch.float64)))
+    expected_value = torch.exp(torch.tensor(-5.0 * float(sig) * T, dtype=torch.float64))
+    expected = torch.full_like(h0, float(expected_value))
+    _assert_close("long-context decayed state", expected, h, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.parametrize(
+    ("cu", "match"),
+    [
+        ([0, 1073741824], "packed T=16"),
+        ([0, 8, 8, 16], "non-empty"),
+        ([4, 16], "start at 0"),
+    ],
+)
+def test_rejects_invalid_varlen_offsets_before_expansion(cu, match):
+    B, T, H = 1, 16, 1
+    q, k, v, g, beta, A_log, dt_bias, _ = _make_inputs(B, T, H, with_state=False, seed=103)
+    cu_t = torch.tensor(cu, dtype=torch.int32, device="cuda")
+    with pytest.raises(ValueError, match=match):
+        _run(
+            q, k, v, g, beta, A_log, dt_bias, None,
+            output_final_state=False, cu_seqlens=cu_t,
+        )

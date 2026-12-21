@@ -110,6 +110,9 @@ def _inv_fwd_subst_16(sL_fp32: cute.Tensor, sM_bf16: cute.Tensor, sINV_bf16: cut
     tCrM_A = thr_mma.make_fragment_A(thr_mma.partition_A(sM_bf16))
     tCrM_A_cv = thr_copy_A.retile(tCrM_A)
     cute.copy(tiled_copy_A, thr_copy_A.partition_S(sM_bf16), tCrM_A_cv)
+    # All lanes must finish reading sM_bf16 before any lane overwrites it
+    # with the negated dc block below (WAR hazard across the warp).
+    cute.arch.sync_warp()
     tCrM_B = thr_mma.make_fragment_B(thr_mma.partition_B(sM_bf16))
     tCrM_A_u32 = cute.recast_tensor(tCrM_A, dtype=cutlass.Int32)
     tCrM_B_u32 = cute.recast_tensor(tCrM_B, dtype=cutlass.Int32)
@@ -131,6 +134,8 @@ def _inv_fwd_subst_16(sL_fp32: cute.Tensor, sM_bf16: cute.Tensor, sINV_bf16: cut
     tCrNegDC_A = thr_mma.make_fragment_A(thr_mma.partition_A(sM_bf16))
     tCrNegDC_A_cv = thr_copy_A.retile(tCrNegDC_A)
     cute.copy(tiled_copy_A, thr_copy_A.partition_S(sM_bf16), tCrNegDC_A_cv)
+    # Prevent the subsequent sM_bf16 overwrite (O block) racing the read above.
+    cute.arch.sync_warp()
     tCrP_B = thr_mma.make_fragment_B(thr_mma.partition_B(sINV_bf16))
     tCrP_A_u32 = cute.recast_tensor(tCrP_A, dtype=cutlass.Int32)
     tCrP_B_u32 = cute.recast_tensor(tCrP_B, dtype=cutlass.Int32)
@@ -178,9 +183,12 @@ def k1_kernel(
     H: cutlass.Constexpr[int],
     total_tiles: cutlass.Int32,
     T_total: cutlass.Int32,
+    dense_tail_len: cutlass.Int32,
+    dense_tiles_per_seq: cutlass.Int32,
     scale: cutlass.Constexpr[float],
     gate_scale: cutlass.Constexpr[float],
     is_varlen: cutlass.Constexpr[bool],
+    has_dense_tail: cutlass.Constexpr[bool],
 ):
     tile_idx, head_idx, _ = cute.arch.block_idx()
     tidx, _, _ = cute.arch.thread_idx()
@@ -217,6 +225,10 @@ def k1_kernel(
     if cutlass.const_expr(is_varlen):
         token_start = tile_starts[tile_idx]
         actual_len = tile_actual_lens[tile_idx]
+    elif cutlass.const_expr(has_dense_tail):
+        tile_in_seq = tile_idx % dense_tiles_per_seq
+        if tile_in_seq == dense_tiles_per_seq - cutlass.Int32(1):
+            actual_len = dense_tail_len
 
     # SM80 cp.async tile loads: 16x128 bf16, 256 threads x 16 B per tensor.
     cp_atom = cute.make_copy_atom(
@@ -524,9 +536,12 @@ def run_k1(
     H: cutlass.Constexpr[int],
     total_tiles: cutlass.Int32,
     T_total: cutlass.Int32,
+    dense_tail_len: cutlass.Int32,
+    dense_tiles_per_seq: cutlass.Int32,
     scale: cutlass.Constexpr[float],
     gate_scale: cutlass.Constexpr[float],
     is_varlen: cutlass.Constexpr[bool],
+    has_dense_tail: cutlass.Constexpr[bool],
     stream: cuda_drv.CUstream,
 ):
     q_view = cute.make_tensor(q.iterator, cute.make_layout((T_total, D, H), stride=(H * D, 1, D)))
@@ -553,9 +568,12 @@ def run_k1(
         H,
         total_tiles,
         T_total,
+        dense_tail_len,
+        dense_tiles_per_seq,
         scale,
         gate_scale,
         is_varlen,
+        has_dense_tail,
     ).launch(
         grid=(total_tiles, H, 1),
         block=[THREADS_PER_CTA, 1, 1],
@@ -575,7 +593,7 @@ _CU_STREAM_CACHE_MAXSIZE = 64
 _DUMMY_INT32_CACHE_MAXSIZE = 64
 
 
-def _compile_k1(H, scale, gate_scale, is_varlen):
+def _compile_k1(H, scale, gate_scale, is_varlen, has_dense_tail=False):
     sym_t = cute.sym_int()  # T_total (q/k/g token extent)
     sym_al = cute.sym_int()  # a_log
     sym_bt = cute.sym_int()  # beta, original packed [T_total, H] flattened (T_total*H)
@@ -623,23 +641,26 @@ def _compile_k1(H, scale, gate_scale, is_varlen):
         H,  # Constexpr -> baked
         cutlass.Int32(1),  # total_tiles -> runtime (placeholder)
         cutlass.Int32(1),  # T_total -> runtime
+        cutlass.Int32(1),  # dense_tail_len -> runtime
+        cutlass.Int32(1),  # dense_tiles_per_seq -> runtime
         scale,  # Constexpr
         gate_scale,  # Constexpr
         is_varlen,  # Constexpr
+        has_dense_tail,  # Constexpr
         stream_fake,
         options="--enable-tvm-ffi --opt-level=3",
     )
 
 
-def _get_compiled_k1(H, scale, gate_scale, is_varlen, device):
+def _get_compiled_k1(H, scale, gate_scale, is_varlen, device, has_dense_tail=False):
     arch = torch.cuda.get_device_capability(device)
-    key = (H, scale, gate_scale, is_varlen, arch)
+    key = (H, scale, gate_scale, is_varlen, has_dense_tail, arch)
     cached = _k1_kernel_cache.get(key)
     if cached is None:
         if len(_k1_kernel_cache) >= _K1_KERNEL_CACHE_MAXSIZE:
             _k1_kernel_cache.pop(next(iter(_k1_kernel_cache)))
         with torch.cuda.device(device):
-            cached = _compile_k1(H, scale, gate_scale, is_varlen)
+            cached = _compile_k1(H, scale, gate_scale, is_varlen, has_dense_tail)
         _k1_kernel_cache[key] = cached
     return cached
 
@@ -689,17 +710,25 @@ def launch_k1(
     tile_actual_lens: torch.Tensor | None = None,
     total_tiles: int | None = None,
     is_varlen: bool = False,
+    dense_seq_len: int | None = None,
 ) -> None:
     """Run K1 pipeline; produces all 6 K2-ready workspace tensors."""
     B, T, H, _ = q.shape
     T_total = B * T
+    has_dense_tail = False
+    dense_tail_len = 1
+    dense_tiles_per_seq = 1
     if not is_varlen:
         total_tiles = (B * T) // CHUNK
         dummy = _get_dummy_int32(q.device)
         tile_starts = dummy
         tile_actual_lens = dummy
+        if dense_seq_len is not None and dense_seq_len % CHUNK != 0:
+            dense_tiles_per_seq = T // CHUNK
+            dense_tail_len = dense_seq_len - (dense_tiles_per_seq - 1) * CHUNK
+            has_dense_tail = True
 
-    compiled_fn = _get_compiled_k1(H, scale, gate_scale, is_varlen, q.device)
+    compiled_fn = _get_compiled_k1(H, scale, gate_scale, is_varlen, q.device, has_dense_tail)
     stream = _get_current_custream()
     # TMA descriptors are (re)built inside run_k1 from the dynamic Int32 dims
     # every launch, so one compiled kernel serves all shapes.
@@ -721,5 +750,7 @@ def launch_k1(
         tile_actual_lens,
         total_tiles,
         T_total,
+        dense_tail_len,
+        dense_tiles_per_seq,
         stream,
     )
