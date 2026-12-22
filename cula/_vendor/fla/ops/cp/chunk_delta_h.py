@@ -445,9 +445,10 @@ def merge_fwd_bwd_kernel(
                 cur_rank = rank - num_ranks + idx
             else:
                 cur_rank = rank + num_ranks - idx
-            p_ag_h = tl.make_block_ptr(ag_hm + cur_rank * stride, (K, V), (K + V, 1), (0, i_v * BV), (BK, BV), (1, 0))
+            rank_base = ag_hm + cur_rank.to(tl.int64) * stride
+            p_ag_h = tl.make_block_ptr(rank_base, (K, V), (K + V, 1), (0, i_v * BV), (BK, BV), (1, 0))
             b_ag_h = tl.load(p_ag_h, boundary_check=(0, 1))
-            p_ag_m = tl.make_block_ptr(ag_hm + cur_rank * stride + V, (K, K), (K + V, 1), (0, 0), (BK, BK), (1, 0))
+            p_ag_m = tl.make_block_ptr(rank_base + V, (K, K), (K + V, 1), (0, 0), (BK, BK), (1, 0))
             b_ag_m = tl.load(p_ag_m, boundary_check=(0, 1))
             if TRANSPOSE_STATE:
                 b_h = tl.dot(b_h.to(tl.float32), tl.trans(b_ag_m).to(tl.float32)) + tl.trans(b_ag_h).to(tl.float32)

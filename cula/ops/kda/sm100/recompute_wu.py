@@ -1030,68 +1030,7 @@ _recompute_wu_cache = {}
 _qg_cache = {}
 _dummy_cu_seqlens = None
 _dummy_chunk_indices = None
-_output_pools = {}
-
-_MAX_POOLED_OUTPUT_BYTES = 128 * 1024 * 1024
-
 _QG_THREADS = 256
-
-
-class _OutputPoolEntry:
-    def __init__(self, specs, device):
-        self.specs = specs
-        self.buffers = tuple(torch.empty(shape, dtype=dtype, device=device) for shape, dtype in specs)
-        self.busy = False
-
-    def is_free(self):
-        if self.busy:
-            return False
-        # StorageImpl counts cover aliases such as detach() that do not keep
-        # the exported Tensor wrapper alive. Two references are internal: the
-        # pooled tensor and this call's temporary UntypedStorage wrapper.
-        return all(torch._C._storage_Use_Count(buffer.untyped_storage()._cdata) == 2 for buffer in self.buffers)
-
-    def acquire(self):
-        if self.busy:
-            raise RuntimeError("attempted to acquire a busy KDA output buffer")
-        self.busy = True
-        return self.buffers
-
-    def attach(self):
-        self.busy = False
-
-    def release_after_error(self):
-        self.busy = False
-
-
-def _output_specs_nbytes(specs):
-    return sum(dtype.itemsize * torch.Size(shape).numel() for shape, dtype in specs)
-
-
-def _acquire_output_buffers(device, specs):
-    """Acquire call-owned outputs, pooling only fixed-overhead-sized cases."""
-    specs = tuple((tuple(shape), dtype) for shape, dtype in specs)
-    if _output_specs_nbytes(specs) > _MAX_POOLED_OUTPUT_BYTES:
-        return None, tuple(torch.empty(shape, dtype=dtype, device=device) for shape, dtype in specs)
-
-    stream_ptr = int(torch.cuda.current_stream(device).cuda_stream)
-    pool = _output_pools.setdefault((device.index, stream_ptr, torch.is_inference_mode_enabled()), [])
-    for entry in pool:
-        if entry.is_free() and entry.specs == specs:
-            return entry, entry.acquire()
-
-    pool[:] = [entry for entry in pool if not entry.is_free()]
-    entry = _OutputPoolEntry(specs, device)
-    pool.append(entry)
-    return entry, entry.acquire()
-
-
-def _export_output_buffers(entry, outputs):
-    if entry is None:
-        return outputs
-    exported = tuple(output.view_as(output) for output in outputs)
-    entry.attach()
-    return exported
 
 
 @cute.kernel
@@ -1417,24 +1356,16 @@ def recompute_w_u_fwd(k, v, beta, A, gk, cu_seqlens=None, chunk_indices=None, bl
         beta_dtype=cutlass.Float32 if beta.dtype == torch.float32 else cutlass.BFloat16,
     )
     w_shape = (T_total, H_v, K) if is_varlen else (B, T, H_v, K)
-    output_entry, (w, u, kg) = _acquire_output_buffers(
-        k.device,
-        ((w_shape, k.dtype), (tuple(v.shape), v.dtype), (w_shape, k.dtype)),
-    )
-
-    try:
-        compiled_fn(k, v, beta, A, gk, w, u, kg, cu_s, ci_s, ps, Int32(total_nt))
-    except Exception:
-        if output_entry is not None:
-            output_entry.release_after_error()
-        raise
+    w = k.new_empty(w_shape)
+    u = v.new_empty(v.shape)
+    kg = k.new_empty(w_shape)
+    compiled_fn(k, v, beta, A, gk, w, u, kg, cu_s, ci_s, ps, Int32(total_nt))
 
     if restore_flat_packed:
         w, u, kg = (x.flatten(0, 1).unsqueeze(0) for x in (w, u, kg))
     elif packed_4d:
         input_B, input_T = restore_shape
         w, u, kg = (x.view(input_B, input_T, *x.shape[1:]) for x in (w, u, kg))
-    w, u, kg = _export_output_buffers(output_entry, (w, u, kg))
     qg = _compute_qg(q_for_qg, gk_for_qg) if q_for_qg is not None else None
     return w, u, qg, kg
 
@@ -1509,23 +1440,14 @@ def recompute_w_u_from_preprocessed(
         beta_dtype=cutlass.Float32 if beta.dtype == torch.float32 else cutlass.BFloat16,
         preprocessed_k=True,
     )
-    output_entry, (w, u) = _acquire_output_buffers(
-        k_scaled.device,
-        ((tuple(k_scaled.shape), k_scaled.dtype), (tuple(v.shape), v.dtype)),
-    )
+    w = k_scaled.new_empty(k_scaled.shape)
+    u = v.new_empty(v.shape)
 
     # gk and kg are unused compile-signature placeholders for this
     # specialization. Reusing existing bf16 buffers avoids extra allocations.
-    try:
-        compiled_fn(k_scaled, v, beta, A, k_scaled, w, u, w, cu_s, ci_s, ps, Int32(total_nt))
-    except Exception:
-        if output_entry is not None:
-            output_entry.release_after_error()
-        raise
-
+    compiled_fn(k_scaled, v, beta, A, k_scaled, w, u, w, cu_s, ci_s, ps, Int32(total_nt))
     if restore_packed:
         w, u = (x.flatten(0, 1).unsqueeze(0) for x in (w, u))
     elif packed_4d:
         w, u = (x.unsqueeze(0) for x in (w, u))
-    w, u = _export_output_buffers(output_entry, (w, u))
     return w, u

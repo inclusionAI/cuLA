@@ -13,15 +13,10 @@ from cula.ops.kda.sm100.akk_inv_fp32 import akk_inv_fp32_physical_host
 from cula.ops.kda.sm100.intra_fused import (
     BT,
     K_DIM,
-    _acquire_exact_port_outputs,
-    _export_exact_port_outputs,
+    _allocate_intra_outputs,
     make_host_function,
 )
-from cula.ops.kda.sm100.recompute_wu import (
-    KDARecomputeWU,
-    _acquire_output_buffers,
-    _export_output_buffers,
-)
+from cula.ops.kda.sm100.recompute_wu import KDARecomputeWU
 from cula.utils import USE_FAST_MATH
 
 _FULL_PORT_CACHE = {}
@@ -206,40 +201,9 @@ def chunk_kda_fwd_full_sm100_from_gk(q, k, v, gk, beta, scale):
 
     cu_seqlens, chunk_indices = _get_full_metadata(q.device)
     compiled = _compile_full_port(q.device, batch, length, h_qk, h_v, beta.dtype, scale)
-    intra_entry = None
-    wu_entry = None
-    try:
-        intra_entry, (Aqk, Akk, Akk_workspace) = _acquire_exact_port_outputs(q.device, batch, length, h_v)
-        wu_entry, (w, u, kg) = _acquire_output_buffers(
-            q.device,
-            (
-                ((batch, length, h_v, K_DIM), q.dtype),
-                (tuple(v.shape), v.dtype),
-                ((batch, length, h_v, K_DIM), q.dtype),
-            ),
-        )
-        compiled(
-            q,
-            k,
-            v,
-            gk,
-            beta,
-            Aqk,
-            Akk_workspace,
-            Akk,
-            w,
-            u,
-            kg,
-            cu_seqlens,
-            chunk_indices,
-        )
-    except Exception:
-        if intra_entry is not None:
-            intra_entry.release_after_error()
-        if wu_entry is not None:
-            wu_entry.release_after_error()
-        raise
-
-    Aqk, Akk = _export_exact_port_outputs(intra_entry, Aqk, Akk)
-    w, u, kg = _export_output_buffers(wu_entry, (w, u, kg))
+    Aqk, Akk, Akk_workspace = _allocate_intra_outputs(q.device, batch, length, h_v)
+    w = q.new_empty((batch, length, h_v, K_DIM))
+    u = v.new_empty(v.shape)
+    kg = torch.empty_like(w)
+    compiled(q, k, v, gk, beta, Aqk, Akk_workspace, Akk, w, u, kg, cu_seqlens, chunk_indices)
     return w, u, None, kg, Aqk, Akk

@@ -66,6 +66,7 @@ Outputs:
 
 import weakref
 
+import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import torch
@@ -2019,10 +2020,8 @@ def make_host_function(
             _FP32_AKK_WORKSPACE,
             _BETA_FP32,
         )
-        # Standalone callers compile this host with the default stream and
-        # therefore pass Python None.  A composed host passes a real DSL
-        # stream value.  Omitting the keyword in the former case is required:
-        # MLIR launch operands cannot contain None.
+        # Hosts compiled without an explicit stream must omit the MLIR
+        # launch operand. PyTorch callers pass their current stream.
         if cutlass.const_expr(stream is None):
             kernel.launch(
                 grid=(_grid_x, 1, 1),
@@ -2109,8 +2108,6 @@ def make_host_function(
 # ============================================================================
 
 _INTRA_CACHE = {}
-_EXACT_PORT_OUTPUT_POOLS = {}
-_MAX_EXACT_PORT_POOLED_BYTES = 128 * 1024 * 1024
 
 
 def _tensor_version(t: torch.Tensor) -> int:
@@ -2177,57 +2174,15 @@ def _get_eqlen_dummies(device):
     return entry[2], entry[3]
 
 
-class _ExactPortOutputEntry:
-    def __init__(self, specs, device):
-        self.specs = specs
-        self.buffers = tuple(torch.empty(shape, dtype=dtype, device=device) for shape, dtype in specs)
-        self.busy = False
-
-    def is_free(self):
-        if self.busy:
-            return False
-        # The temporary UntypedStorage wrapper contributes one reference and
-        # the pooled tensor contributes the other. Any returned view, slice,
-        # or detached alias adds another StorageImpl reference.
-        return all(torch._C._storage_Use_Count(buffer.untyped_storage()._cdata) == 2 for buffer in self.buffers)
-
-    def acquire(self):
-        if self.busy:
-            raise RuntimeError("attempted to acquire busy KDA intra outputs")
-        self.busy = True
-        return self.buffers
-
-    def attach(self):
-        self.busy = False
-
-    def release_after_error(self):
-        self.busy = False
-
-
-def _acquire_exact_port_outputs(device, B, T, H):
+def _allocate_intra_outputs(device, B, T, H):
+    # Return call-owned tensors. PyTorch's allocator tracks aliases and
+    # recycles the underlying memory when the last user releases it.
     shape = (B, T, H, BT)
-    specs = ((shape, torch.bfloat16), (shape, torch.bfloat16), (shape, torch.float32))
-    nbytes = sum(dtype.itemsize * torch.Size(tensor_shape).numel() for tensor_shape, dtype in specs)
-    if nbytes > _MAX_EXACT_PORT_POOLED_BYTES:
-        return None, tuple(torch.empty(tensor_shape, dtype=dtype, device=device) for tensor_shape, dtype in specs)
-
-    stream_ptr = int(torch.cuda.current_stream(device).cuda_stream)
-    pool = _EXACT_PORT_OUTPUT_POOLS.setdefault((device.index, stream_ptr, torch.is_inference_mode_enabled()), [])
-    for entry in pool:
-        if entry.is_free() and entry.specs == specs:
-            return entry, entry.acquire()
-    pool[:] = [entry for entry in pool if not entry.is_free()]
-    entry = _ExactPortOutputEntry(specs, device)
-    pool.append(entry)
-    return entry, entry.acquire()
-
-
-def _export_exact_port_outputs(entry, A_qk, A_kk):
-    if entry is None:
-        return A_qk, A_kk
-    outputs = (A_qk.view_as(A_qk), A_kk.view_as(A_kk))
-    entry.attach()
-    return outputs
+    return (
+        torch.empty(shape, dtype=torch.bfloat16, device=device),
+        torch.empty(shape, dtype=torch.bfloat16, device=device),
+        torch.empty(shape, dtype=torch.float32, device=device),
+    )
 
 
 def _run_akk_inv_fp32_physical(
@@ -2241,6 +2196,7 @@ def _run_akk_inv_fp32_physical(
     *,
     is_varlen: bool,
     T_val: int,
+    stream: cuda.CUstream,
     cache_wrappers: bool = True,
 ):
     dev = A_phys.device.index if A_phys.device.index is not None else 0
@@ -2263,9 +2219,10 @@ def _run_akk_inv_fp32_physical(
             ci_ct,
             1 if is_varlen else 0,
             t_i32,
+            stream,
         )
         _INTRA_CACHE[cache_key] = kernel
-    kernel(phys_ct, out_ct, nt_i32, cu_ct, ci_ct, t_i32)
+    kernel(phys_ct, out_ct, nt_i32, cu_ct, ci_ct, t_i32, stream)
 
 
 def chunk_kda_fwd_intra_sm100_from_gk(
@@ -2326,6 +2283,7 @@ def chunk_kda_fwd_intra_sm100_from_gk(
     if scale is None:
         scale = K_DIM**-0.5
 
+    stream = cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
     # The equal-length specialization groups four chunks per CTA and avoids
     # scheduler decoding. Any explicit packed layout, or an equal-length tail
     # smaller than four chunks, uses the same arithmetic kernel through its
@@ -2353,81 +2311,16 @@ def chunk_kda_fwd_intra_sm100_from_gk(
         NT = chunk_indices.shape[0]
         dev = q.device.index if q.device.index is not None else 0
         cache_key = ("exact_port_varlen", dev, H_qk, H_v, beta.dtype, fp32_akk_inv)
-        output_entry, (A_qk, A_kk, A_kk_workspace) = _acquire_exact_port_outputs(q.device, 1, T_padded, H_v)
-        try:
-            q_ct = _ct_uncached(q_pad, cutlass.BFloat16)
-            k_ct = _ct_uncached(k_pad, cutlass.BFloat16)
-            gk_in_ct = _ct_uncached(gk_pad, cutlass.Float32)
-            beta_type = cutlass.Float32 if beta.dtype == torch.float32 else cutlass.BFloat16
-            beta_ct = _ct_uncached(beta_pad, beta_type)
-            aqk_ct = _ct_uncached(A_qk, cutlass.BFloat16)
-            akk_ct = _ct_uncached(A_kk_workspace, cutlass.Float32)
-            cu_ct = _ct_uncached(cu_seqlens, cutlass.Int32)
-            ci_ct = _ct_uncached(chunk_indices, cutlass.Int32)
-            ct_args = (
-                q_ct,
-                k_ct,
-                gk_in_ct,
-                beta_ct,
-                float(scale),
-                aqk_ct,
-                akk_ct,
-                cu_ct,
-                ci_ct,
-                cutlass.Int32(NT),
-                cutlass.Int32(T_padded),
-            )
-            kernel = _INTRA_CACHE.get(("kernel", cache_key))
-            if kernel is None:
-                host_fn = make_host_function(
-                    1,
-                    None,
-                    H_qk,
-                    H_v,
-                    is_varlen=True,
-                    T_padded=None,
-                    fp32_akk_workspace=True,
-                    beta_fp32=beta.dtype == torch.float32,
-                )
-                kernel = cute.compile(host_fn, *ct_args)
-                _INTRA_CACHE[("kernel", cache_key)] = kernel
-            kernel(*ct_args)
-            _run_akk_inv_fp32_physical(
-                A_kk_workspace,
-                A_kk,
-                1,
-                NT,
-                H_v,
-                cu_ct,
-                ci_ct,
-                is_varlen=True,
-                T_val=T_padded,
-                cache_wrappers=False,
-            )
-        except Exception:
-            if output_entry is not None:
-                output_entry.release_after_error()
-            raise
-        return _export_exact_port_outputs(
-            output_entry,
-            A_qk[:, :T_flat].view(B, T_total, H_v, BT),
-            A_kk[:, :T_flat].view(B, T_total, H_v, BT),
-        )
-
-    NT = T_total // BT
-    dev = q.device.index if q.device.index is not None else 0
-    cache_key = ("exact_port", dev, B, H_qk, H_v, beta.dtype, fp32_akk_inv)
-    output_entry, (A_qk, A_kk, A_kk_workspace) = _acquire_exact_port_outputs(q.device, B, T_total, H_v)
-    try:
-        q_ct = _ct_uncached(q, cutlass.BFloat16)
-        k_ct = _ct_uncached(k, cutlass.BFloat16)
-        gk_in_ct = _ct_uncached(gk, cutlass.Float32)
+        A_qk, A_kk, A_kk_workspace = _allocate_intra_outputs(q.device, 1, T_padded, H_v)
+        q_ct = _ct_uncached(q_pad, cutlass.BFloat16)
+        k_ct = _ct_uncached(k_pad, cutlass.BFloat16)
+        gk_in_ct = _ct_uncached(gk_pad, cutlass.Float32)
         beta_type = cutlass.Float32 if beta.dtype == torch.float32 else cutlass.BFloat16
-        beta_ct = _ct_uncached(beta, beta_type)
+        beta_ct = _ct_uncached(beta_pad, beta_type)
         aqk_ct = _ct_uncached(A_qk, cutlass.BFloat16)
-        akk_storage = A_kk_workspace if fp32_akk_inv else A_kk
-        akk_ct = _ct_uncached(akk_storage, cutlass.Float32 if fp32_akk_inv else cutlass.BFloat16)
-        cu_ct, ci_ct = _get_eqlen_dummies(q.device)
+        akk_ct = _ct_uncached(A_kk_workspace, cutlass.Float32)
+        cu_ct = _ct_uncached(cu_seqlens, cutlass.Int32)
+        ci_ct = _ct_uncached(chunk_indices, cutlass.Int32)
         ct_args = (
             q_ct,
             k_ct,
@@ -2439,38 +2332,96 @@ def chunk_kda_fwd_intra_sm100_from_gk(
             cu_ct,
             ci_ct,
             cutlass.Int32(NT),
-            cutlass.Int32(T_total),
+            cutlass.Int32(T_padded),
+            stream,
         )
         kernel = _INTRA_CACHE.get(("kernel", cache_key))
         if kernel is None:
             host_fn = make_host_function(
-                B,
+                1,
                 None,
                 H_qk,
                 H_v,
-                is_varlen=False,
-                fuse_akk_inv=not fp32_akk_inv,
-                fp32_akk_workspace=fp32_akk_inv,
+                is_varlen=True,
+                T_padded=None,
+                fp32_akk_workspace=True,
                 beta_fp32=beta.dtype == torch.float32,
             )
             kernel = cute.compile(host_fn, *ct_args)
             _INTRA_CACHE[("kernel", cache_key)] = kernel
         kernel(*ct_args)
-        if fp32_akk_inv:
-            _run_akk_inv_fp32_physical(
-                A_kk_workspace,
-                A_kk,
-                B,
-                NT,
-                H_v,
-                cu_ct,
-                ci_ct,
-                is_varlen=False,
-                T_val=T_total,
-                cache_wrappers=False,
-            )
-    except Exception:
-        if output_entry is not None:
-            output_entry.release_after_error()
-        raise
-    return _export_exact_port_outputs(output_entry, A_qk, A_kk)
+        _run_akk_inv_fp32_physical(
+            A_kk_workspace,
+            A_kk,
+            1,
+            NT,
+            H_v,
+            cu_ct,
+            ci_ct,
+            is_varlen=True,
+            T_val=T_padded,
+            stream=stream,
+            cache_wrappers=False,
+        )
+        return (
+            A_qk[:, :T_flat].view(B, T_total, H_v, BT),
+            A_kk[:, :T_flat].view(B, T_total, H_v, BT),
+        )
+
+    NT = T_total // BT
+    dev = q.device.index if q.device.index is not None else 0
+    cache_key = ("exact_port", dev, B, H_qk, H_v, beta.dtype, fp32_akk_inv)
+    A_qk, A_kk, A_kk_workspace = _allocate_intra_outputs(q.device, B, T_total, H_v)
+    q_ct = _ct_uncached(q, cutlass.BFloat16)
+    k_ct = _ct_uncached(k, cutlass.BFloat16)
+    gk_in_ct = _ct_uncached(gk, cutlass.Float32)
+    beta_type = cutlass.Float32 if beta.dtype == torch.float32 else cutlass.BFloat16
+    beta_ct = _ct_uncached(beta, beta_type)
+    aqk_ct = _ct_uncached(A_qk, cutlass.BFloat16)
+    akk_storage = A_kk_workspace if fp32_akk_inv else A_kk
+    akk_ct = _ct_uncached(akk_storage, cutlass.Float32 if fp32_akk_inv else cutlass.BFloat16)
+    cu_ct, ci_ct = _get_eqlen_dummies(q.device)
+    ct_args = (
+        q_ct,
+        k_ct,
+        gk_in_ct,
+        beta_ct,
+        float(scale),
+        aqk_ct,
+        akk_ct,
+        cu_ct,
+        ci_ct,
+        cutlass.Int32(NT),
+        cutlass.Int32(T_total),
+        stream,
+    )
+    kernel = _INTRA_CACHE.get(("kernel", cache_key))
+    if kernel is None:
+        host_fn = make_host_function(
+            B,
+            None,
+            H_qk,
+            H_v,
+            is_varlen=False,
+            fuse_akk_inv=not fp32_akk_inv,
+            fp32_akk_workspace=fp32_akk_inv,
+            beta_fp32=beta.dtype == torch.float32,
+        )
+        kernel = cute.compile(host_fn, *ct_args)
+        _INTRA_CACHE[("kernel", cache_key)] = kernel
+    kernel(*ct_args)
+    if fp32_akk_inv:
+        _run_akk_inv_fp32_physical(
+            A_kk_workspace,
+            A_kk,
+            B,
+            NT,
+            H_v,
+            cu_ct,
+            ci_ct,
+            is_varlen=False,
+            T_val=T_total,
+            stream=stream,
+            cache_wrappers=False,
+        )
+    return A_qk, A_kk

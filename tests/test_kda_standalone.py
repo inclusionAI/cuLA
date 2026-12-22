@@ -204,10 +204,9 @@ def test_recompute_last_gate_beyond_int32():
     torch.testing.assert_close(kg[:, start:], expected, rtol=0, atol=0)
 
 
-@pytest.mark.sm100_only
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
-@pytest.mark.parametrize("tokens", [63, 256])
-def test_inference_then_training(tokens):
+@pytest.mark.parametrize(("tokens", "packed"), [(63, False), (256, False), (63, True)])
+def test_inference_then_training(tokens, packed):
     from cula.kda import chunk_kda
 
     torch.manual_seed(2026)
@@ -216,12 +215,13 @@ def test_inference_then_training(tokens):
     k = torch.nn.functional.normalize(k.float(), dim=-1).to(k.dtype)
     g = torch.rand(shape, device="cuda") * -0.04
     beta = torch.rand(shape[:-1], device="cuda")
+    cu = torch.tensor([0, 31, tokens], device="cuda", dtype=torch.int32) if packed else None
     with torch.inference_mode():
-        expected, _, states = chunk_kda(q, k, v, g, beta, safe_gate=True, return_intermediate_states=True)
+        expected, _, states = chunk_kda(q, k, v, g, beta, cu_seqlens=cu, safe_gate=True, return_intermediate_states=True)
         del states
 
     inputs = [x.requires_grad_() for x in (q, k, v, g, beta)]
-    out, _ = chunk_kda(*inputs, safe_gate=True, disable_recompute=True)
+    out, _ = chunk_kda(*inputs, cu_seqlens=cu, safe_gate=True, disable_recompute=True)
     torch.testing.assert_close(out, expected)
     out.backward(torch.randn_like(out))
     for x in inputs:

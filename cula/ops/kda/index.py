@@ -26,7 +26,7 @@ def single_entry_tensor_cache(fn: Callable[..., Any]) -> Callable[..., Any]:
     CUDA tensor merely to build a key.
     """
 
-    entry: tuple[tuple[Any, ...], dict[str, Any], tuple[int | None, ...], Any] | None = None
+    entry: tuple[bool, tuple[Any, ...], dict[str, Any], tuple[int | None, ...], Any] | None = None
 
     def tensor_versions(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[int | None, ...]:
         versions = []
@@ -45,9 +45,12 @@ def single_entry_tensor_cache(fn: Callable[..., Any]) -> Callable[..., Any]:
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         nonlocal entry
+        # Even normal inputs produce inference tensors in inference mode.
+        # Autograd cannot save those tensors for a later training pass.
+        inference = torch.is_inference_mode_enabled()
         cached = entry
-        if cached is not None:
-            cached_args, cached_kwargs, cached_versions, cached_result = cached
+        if cached is not None and cached[0] == inference:
+            _, cached_args, cached_kwargs, cached_versions, cached_result = cached
             same_args = len(args) == len(cached_args) and all(
                 arg is cached_arg for arg, cached_arg in zip(args, cached_args, strict=True)
             )
@@ -64,7 +67,7 @@ def single_entry_tensor_cache(fn: Callable[..., Any]) -> Callable[..., Any]:
                 return cached_result
 
         result = fn(*args, **kwargs)
-        entry = (args, kwargs, tensor_versions(args, kwargs), result)
+        entry = (inference, args, kwargs, tensor_versions(args, kwargs), result)
         return result
 
     return wrapper
