@@ -1,0 +1,48 @@
+cula/ops/kda/index.py
+  s_ef4dc6068ef079::t_760a7b516e3a30 74-88
+  s_ef4dc6068ef079::t_be35eb0ef9b75c 73
+tests/test_kda_chunk_api_compat.py
+  s_ef4dc6068ef079::t_72e2dfc0bbac83 222-231
+  s_ef4dc6068ef079::t_be35eb0ef9b75c 214,217,220,233-260
+  s_ef4dc6068ef079::t_399446327e1fdd 212-213,215-216,218-219,221,232
+cula/_vendor/fla/ops/cp/context.py
+  s_ef4dc6068ef079::t_760a7b516e3a30 16,79
+cula/kda/chunk.py
+  s_ef4dc6068ef079::t_760a7b516e3a30 33,67-73,296-299,395,402-403,405,440-445
+  s_ef4dc6068ef079::t_1bfb13bdecdc57 448-452
+cula/ops/kda/sm100/recompute_wu.py
+  s_ef4dc6068ef079::t_45e40a96b41a1e 45,1078,1107,1111,1133,1180,1183-1185
+tests/test_kda_standalone.py
+  s_ef4dc6068ef079::t_45e40a96b41a1e 180,202-228
+  s_ef4dc6068ef079::t_ee6fe65844ca15 177-179,181-201
+tests/test_kda_sm100_chunk_vs_fla.py
+  s_ef4dc6068ef079::t_760a7b516e3a30 240
+cula/kda/README.md
+  s_ef4dc6068ef079::t_760a7b516e3a30 49-52
+cula/ops/kda/sm100/intra_fused.py
+  s_ef4dc6068ef079::t_45e40a96b41a1e 2154-2161,2163,2215
+cula/_vendor/fla/ops/kda/wy_fast.py
+  s_ef4dc6068ef079::t_e6aa567cbb7989 104
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "921225b2161cbf55e08ff1dadfa296e62222d0a8",
+  "prompts": {},
+  "sessions": {
+    "s_ef4dc6068ef079": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1871f-c24d-7e83-966f-992b6ee08b77",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "shuyan.ycf <shuyan.ycf@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_45e40a96b41a1e": 64,
+    "t_72e2dfc0bbac83": 64,
+    "t_760a7b516e3a30": 64,
+    "t_be35eb0ef9b75c": 64
+  }
+}
