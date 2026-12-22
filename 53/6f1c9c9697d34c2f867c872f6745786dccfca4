@@ -1,0 +1,39 @@
+tests/test_kda_sm100_full_port_cutedsl.py
+  s_ef4dc6068ef079::t_1413da210921e2 138-154,156-163
+  s_ef4dc6068ef079::t_9caccdf752403d 69,94-95,155
+  s_ef4dc6068ef079::t_1bf27fc8d6ef7a 13,19-20
+cula/ops/kda/sm100/recompute_wu.py
+  s_ef4dc6068ef079::t_9caccdf752403d 1359-1362,1443-1444,1448
+cula/ops/kda/sm100/full_port.py
+  s_ef4dc6068ef079::t_9caccdf752403d 16,19,204-208
+cula/ops/kda/sm100/intra_fused.py
+  s_ef4dc6068ef079::t_9caccdf752403d 2177-2179,2181-2185,2314-2317,2319,2321-2323,2335,2341,2345-2347,2353-2427
+  s_ef4dc6068ef079::t_1413da210921e2 69,2023-2024,2199,2222,2225,2286,2336
+cula/_vendor/fla/ops/cp/chunk_delta_h.py
+  s_ef4dc6068ef079::t_9e0f97718ccca6 448-449,451
+cula/ops/kda/index.py
+  s_ef4dc6068ef079::t_eb332cbcf9bff2 29,48-50,52-53,70
+tests/test_kda_standalone.py
+  s_ef4dc6068ef079::t_00787f4b474e22 208-209,218,220,224
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "536f1c9c9697d34c2f867c872f6745786dccfca4",
+  "prompts": {},
+  "sessions": {
+    "s_ef4dc6068ef079": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1871f-c24d-7e83-966f-992b6ee08b77",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "shuyan.ycf <shuyan.ycf@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_1413da210921e2": 64,
+    "t_9caccdf752403d": 64,
+    "t_cb3eebe17f08af": 64
+  }
+}
