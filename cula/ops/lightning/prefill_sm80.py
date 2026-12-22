@@ -146,12 +146,8 @@ def _compile_variant(
     state_fake = _fake_compact(cutlass.Float32, (state_batches, HV, VALUE_DIM, HEAD_DIM))
     initial_fake = state_fake if has_initial_state else decay_fake
     final_fake = state_fake if output_final_state else decay_fake
-    cu_seqlens_fake = (
-        _fake_compact(cutlass.Int32, (num_sequences + 1,)) if is_varlen else decay_fake
-    )
-    indices_fake = (
-        _fake_compact(cutlass.Int32, (num_sequences,)) if is_varlen else decay_fake
-    )
+    cu_seqlens_fake = _fake_compact(cutlass.Int32, (num_sequences + 1,)) if is_varlen else decay_fake
+    indices_fake = _fake_compact(cutlass.Int32, (num_sequences,)) if is_varlen else decay_fake
     stream_fake = make_fake_stream(use_tvm_ffi_env_stream=True)
     return cute.compile[(cute.GPUArch(TARGET_ARCH), cute.EnableTVMFFI(True))](
         schedule,
@@ -201,7 +197,9 @@ def lightning_attn_fwd(
     final_state = (
         torch.empty((B, HV, VALUE_DIM, HEAD_DIM), dtype=torch.float32, device=Q.device) if output_final_state else None
     )
-    compiled = _get_compiled_variant(B, T, H, HV, decay_heads, initial_state is not None, output_final_state, False, None, None)
+    compiled = _get_compiled_variant(
+        B, T, H, HV, decay_heads, initial_state is not None, output_final_state, False, None, None
+    )
     initial_arg = initial_state if initial_state is not None else decay
     final_arg = final_state if final_state is not None else decay
     compiled(Q, K, V, decay, initial_arg, final_arg, decay, decay, cutlass.Float32(float(scale)), cutlass.Int32(T), output)

@@ -40,9 +40,7 @@ def _inputs(batch: int, length: int, qk_heads: int, value_heads: int, seed: int 
 def test_sm80_fixed_matches_chunkwise_reference(batch, length, qk_heads, value_heads, with_state, final_state) -> None:
     q, k, v, decay = _inputs(batch, length, qk_heads, value_heads)
     init = (
-        torch.randn(batch, value_heads, HEAD_DIM, HEAD_DIM, dtype=torch.float32, device="cuda") * 0.1
-        if with_state
-        else None
+        torch.randn(batch, value_heads, HEAD_DIM, HEAD_DIM, dtype=torch.float32, device="cuda") * 0.1 if with_state else None
     )
     out, state = lightning_attn_fwd(q, k, v, decay, scale=0.7, initial_state=init, output_final_state=final_state)
     ref_out, ref_state = chunkwise_lightning_reference(
@@ -102,8 +100,13 @@ def test_sm80_packed_skips_invalid_token_range() -> None:
     indices = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
     out, updated = lightning_attn_fwd_varlen(q, k, v, decay, cu, state_pool=pool, initial_state_indices=indices)
     ref_out, ref_pool = packed_tokenwise_lightning_reference(
-        q[:, :8], k[:, :8], v[:, :8], decay, [0, 8],
-        state_pool=initial_pool, initial_state_indices=[0],
+        q[:, :8],
+        k[:, :8],
+        v[:, :8],
+        decay,
+        [0, 8],
+        state_pool=initial_pool,
+        initial_state_indices=[0],
     )
     assert torch.allclose(out[:, :8].float(), ref_out.float(), atol=2e-2, rtol=2e-2)
     assert (updated[0] - ref_pool[0]).abs().max().item() < 0.02 * ref_pool[0].abs().max().item() + 1e-6
@@ -120,8 +123,13 @@ def test_sm80_packed_skips_negative_begin_and_out_of_range_slot() -> None:
     indices = torch.tensor([0, 2], dtype=torch.int32, device="cuda")
     out, updated = lightning_attn_fwd_varlen(q, k, v, decay, cu, state_pool=pool, initial_state_indices=indices)
     ref_out, ref_pool = packed_tokenwise_lightning_reference(
-        q[:, :8], k[:, :8], v[:, :8], decay, [0, 8],
-        state_pool=initial_pool, initial_state_indices=[0],
+        q[:, :8],
+        k[:, :8],
+        v[:, :8],
+        decay,
+        [0, 8],
+        state_pool=initial_pool,
+        initial_state_indices=[0],
     )
     assert torch.allclose(out[:, :8].float(), ref_out.float(), atol=2e-2, rtol=2e-2)
     assert (updated[0] - ref_pool[0]).abs().max().item() < 0.02 * ref_pool[0].abs().max().item() + 1e-6
@@ -144,7 +152,13 @@ def test_sm80_packed_state_pool_none_rejects_out_of_range_index_without_oob() ->
     out, pool = lightning_attn_fwd_varlen(q, k, v, decay, cu, state_pool=None, initial_state_indices=indices)
     assert pool.shape == (2, HV, HEAD_DIM, HEAD_DIM)
     ref_out, ref_pool = packed_tokenwise_lightning_reference(
-        q[:, :8], k[:, :8], v[:, :8], decay, [0, 8], state_pool=None, initial_state_indices=None,
+        q[:, :8],
+        k[:, :8],
+        v[:, :8],
+        decay,
+        [0, 8],
+        state_pool=None,
+        initial_state_indices=None,
     )
     assert torch.allclose(out[:, :8].float(), ref_out.float(), atol=2e-2, rtol=2e-2)
     assert (pool[0] - ref_pool[0]).abs().max().item() < 0.02 * ref_pool[0].abs().max().item() + 1e-6
@@ -160,8 +174,13 @@ def test_sm80_packed_duplicate_slot_processes_first_sequence_only() -> None:
     indices = torch.tensor([0, 0], dtype=torch.int32, device="cuda")
     out, updated = lightning_attn_fwd_varlen(q, k, v, decay, cu, state_pool=pool, initial_state_indices=indices)
     ref_out, ref_pool = packed_tokenwise_lightning_reference(
-        q[:, :8], k[:, :8], v[:, :8], decay, [0, 8],
-        state_pool=initial_pool, initial_state_indices=[0],
+        q[:, :8],
+        k[:, :8],
+        v[:, :8],
+        decay,
+        [0, 8],
+        state_pool=initial_pool,
+        initial_state_indices=[0],
     )
     assert torch.allclose(out[:, :8].float(), ref_out.float(), atol=2e-2, rtol=2e-2)
     assert (updated[0] - ref_pool[0]).abs().max().item() < 0.02 * ref_pool[0].abs().max().item() + 1e-6
