@@ -522,9 +522,15 @@ def test_sm80_decode_v96_uneven_v_tiles():
     assert not torch.all(o[0, 0] == 123.0)
     assert not torch.all(o[2, 0] == 123.0)
     o_ref, s_ref = torch_kda_decode_ref(
-        q[[0, 2]].float(), k[[0, 2]].float(), v[[0, 2]].float(),
-        a[[0, 2]], b[[0, 2]].float(), A_log, dt_bias,
-        state_before[[0, 1]].clone(), scale,
+        q[[0, 2]].float(),
+        k[[0, 2]].float(),
+        v[[0, 2]].float(),
+        a[[0, 2]],
+        b[[0, 2]].float(),
+        A_log,
+        dt_bias,
+        state_before[[0, 1]].clone(),
+        scale,
     )
     _assert_close("v96 output row0", o_ref[0:1], o[0, 0:1].float())
     _assert_close("v96 output row2", o_ref[1:2], o[2, 0:1].float())

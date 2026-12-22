@@ -8,11 +8,11 @@ recomputed per warp and all K reductions are warp shuffles. No shared memory,
 no CTA barriers.
 """
 
-import torch
-from cutlass.cute.runtime import from_dlpack
 import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
+import torch
+from cutlass.cute.runtime import from_dlpack
 
 K1_K = 128
 K1_VEC = 4
@@ -67,9 +67,7 @@ def kda_k1_kernel(
         r_k = cute.make_rmem_tensor(cute.make_layout((K1_VEC,), stride=(1,)), cutlass.Float32)
         r_g = cute.make_rmem_tensor(cute.make_layout((K1_VEC,), stride=(1,)), cutlass.Float32)
         r_gk = cute.make_rmem_tensor(cute.make_layout((K1_VEC,), stride=(1,)), cutlass.Float32)
-        r_h = cute.make_rmem_tensor(
-            cute.make_layout((K1_ROWS_PER_WARP, K1_VEC), stride=(K1_VEC, 1)), cutlass.Float32
-        )
+        r_h = cute.make_rmem_tensor(cute.make_layout((K1_ROWS_PER_WARP, K1_VEC), stride=(K1_VEC, 1)), cutlass.Float32)
         r_qk_io = cute.make_rmem_tensor(cute.make_layout((K1_VEC,), stride=(1,)), cutlass.BFloat16)
         r_io = cute.make_rmem_tensor(
             cute.make_layout((K1_ROWS_PER_WARP // 2, K1_VEC), stride=(K1_VEC, 1)), h0_source.element_type

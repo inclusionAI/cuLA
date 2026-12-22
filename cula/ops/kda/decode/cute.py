@@ -565,9 +565,7 @@ def _define_kernels():
         state_layout_is_kv: cutlass.Constexpr[bool],
     ):
         # 128-bit for kv and FP32 state, 64-bit for vk 16-bit (K-contiguous staging).
-        r_state = cute.make_rmem_tensor(
-            cute.make_layout((state_vec,), stride=(1,)), h0_source.element_type
-        )
+        r_state = cute.make_rmem_tensor(cute.make_layout((state_vec,), stride=(1,)), h0_source.element_type)
         vecs_per_col = tile_v // state_vec
         num_vec_iters = (TILE_K * tile_v) // (num_threads * state_vec)
         for vec_iter in cutlass.range_constexpr(num_vec_iters):
@@ -592,9 +590,7 @@ def _define_kernels():
                 chunk_coord = k_load // state_vec
             v_global_load = v_global_base + v_load
             if v_global_load < v_limit:
-                h_tile = cute.local_tile(
-                    h0_source, (1, 1, 1, state_vec), (pool_idx, i_hv, row_coord, chunk_coord)
-                )
+                h_tile = cute.local_tile(h0_source, (1, 1, 1, state_vec), (pool_idx, i_hv, row_coord, chunk_coord))
                 cute.autovec_copy(h_tile, r_state)
                 for c in cutlass.range_constexpr(state_vec):
                     if state_layout_is_kv:
@@ -623,9 +619,7 @@ def _define_kernels():
         state_vec: cutlass.Constexpr[int],
         state_layout_is_kv: cutlass.Constexpr[bool],
     ):
-        r_state = cute.make_rmem_tensor(
-            cute.make_layout((state_vec,), stride=(1,)), h0_source.element_type
-        )
+        r_state = cute.make_rmem_tensor(cute.make_layout((state_vec,), stride=(1,)), h0_source.element_type)
         vecs_per_col = tile_v // state_vec
         num_vec_iters = (TILE_K * tile_v) // (num_threads * state_vec)
         for vec_iter in cutlass.range_constexpr(num_vec_iters):
@@ -655,9 +649,7 @@ def _define_kernels():
                         r_state[c] = h0_source.element_type(sData[(k_load, v_load + c, stage)])
                     else:
                         r_state[c] = h0_source.element_type(sData[(k_load + c, v_load, stage)])
-                h_tile = cute.local_tile(
-                    h0_source, (1, 1, 1, state_vec), (pool_idx, i_hv, row_coord, chunk_coord)
-                )
+                h_tile = cute.local_tile(h0_source, (1, 1, 1, state_vec), (pool_idx, i_hv, row_coord, chunk_coord))
                 cute.autovec_copy(r_state, h_tile)
 
     @cute.kernel
@@ -915,7 +907,6 @@ def _define_kernels():
                         if v_global < v.shape[3]:
                             o[(i_n, 0, i_hv, v_global)] = cutlass.BFloat16(0.0)
 
-
     @cute.kernel
     def kda_kernel_small_batch_varlen(
         tiled_copy_load: cute.TiledCopy,
@@ -1147,7 +1138,6 @@ def _define_kernels():
                     if v_global < v.shape[3]:
                         o[(0, i_n, i_hv, v_global)] = cutlass.BFloat16(0.0)
 
-
     @cute.kernel
     def kda_kernel_large_batch(
         tiled_copy_load: cute.TiledCopy,
@@ -1366,7 +1356,6 @@ def _define_kernels():
                 if v_global < v.shape[3]:
                     o[(i_n, 0, i_hv, v_global)] = cutlass.BFloat16(0.0)
 
-
     @cute.kernel
     def kda_kernel_large_batch_varlen(
         tiled_copy_load: cute.TiledCopy,
@@ -1584,7 +1573,6 @@ def _define_kernels():
                 v_global = v_tile * TILE_V + v_idx
                 if v_global < v.shape[3]:
                     o[(0, i_n, i_hv, v_global)] = cutlass.BFloat16(0.0)
-
 
     return (
         kda_kernel_small_batch,

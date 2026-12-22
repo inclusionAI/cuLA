@@ -84,8 +84,15 @@ def test_k1_out_of_range_pool_index_skips():
     assert torch.all(o[1] == 0) and torch.all(o[2] == 0)
 
     o_ref, s_ref = torch_kda_decode_ref(
-        q.float(), k.float(), v.float(), a, b.float(), A_log, dt_bias,
-        state_before[0:1].clone(), K**-0.5,
+        q.float(),
+        k.float(),
+        v.float(),
+        a,
+        b.float(),
+        A_log,
+        dt_bias,
+        state_before[0:1].clone(),
+        K**-0.5,
     )
     assert (o[0, 0].float() - o_ref[0]).abs().max().item() <= 3e-2
     assert (state_pool[0] - s_ref[0]).abs().max().item() <= 3e-2

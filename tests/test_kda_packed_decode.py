@@ -831,9 +831,17 @@ def test_packed_v96_uneven_v_tiles(varlen):
         aa, bb = a.unsqueeze(1).contiguous(), b.unsqueeze(1).contiguous()
         kwargs = {}
     o = kda_packed_decode(
-        mixed, aa, bb, A_log=A_log, dt_bias=dt_bias,
-        state=state_pool, state_indices=state_indices,
-        scale=scale, use_qk_l2norm_in_kernel=True, out=out, **kwargs,
+        mixed,
+        aa,
+        bb,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        state=state_pool,
+        state_indices=state_indices,
+        scale=scale,
+        use_qk_l2norm_in_kernel=True,
+        out=out,
+        **kwargs,
     )
     torch.cuda.synchronize()
     o_rows = o[0] if varlen else o[:, 0]
@@ -841,10 +849,17 @@ def test_packed_v96_uneven_v_tiles(varlen):
     assert not torch.all(o_rows[0] == 123.0)
     assert not torch.all(o_rows[2] == 123.0)
     from tests.test_kda_decode import torch_kda_decode_ref
+
     o_ref, s_ref = torch_kda_decode_ref(
-        q[[0, 2]].float(), k[[0, 2]].float(), v[[0, 2]].float(),
-        a[[0, 2]], b[[0, 2]].float(), A_log, dt_bias,
-        state_before[[0, 1]].clone(), scale,
+        q[[0, 2]].float(),
+        k[[0, 2]].float(),
+        v[[0, 2]].float(),
+        a[[0, 2]],
+        b[[0, 2]].float(),
+        A_log,
+        dt_bias,
+        state_before[[0, 1]].clone(),
+        scale,
     )
     _assert_close("packed v96 output row0", o_ref[0:1], o_rows[0:1].float())
     _assert_close("packed v96 output row2", o_ref[1:2], o_rows[2:3].float())
