@@ -270,20 +270,20 @@ def chunk_kda(
         k (torch.Tensor):
             keys of shape `[B, T, H, K]`.
         v (torch.Tensor):
-            values of shape `[B, T, H, V]`.
+            values of shape `[B, T, HV, V]`. HV must be a positive multiple of H.
         g (torch.Tensor):
-            (forget) gating tensor (in log space!) of shape `[B, T, H, K]`.
+            (forget) gating tensor (in log space!) of shape `[B, T, HV, K]`.
         beta (torch.Tensor):
-            betas of shape `[B, T, H]`.
+            betas of shape `[B, T, HV]`.
         scale (Optional[float]):
             Scale factor for the KDA attention scores.
             If not provided, it will default to `1 / sqrt(K)`. Default: `None`.
         initial_state (Optional[torch.Tensor]):
-            Initial state of shape `[N, H, K, V]` for `N` input sequences.
+            Initial state of shape `[N, HV, K, V]` for `N` input sequences.
             For equal-length input sequences, `N` equals the batch size `B`.
             Default: `None`.
         output_final_state (Optional[bool]):
-            Whether to output the final state of shape `[N, H, K, V]`. Default: `False`.
+            Whether to output the final state of shape `[N, HV, K, V]`. Default: `False`.
         use_qk_l2norm_in_kernel (bool):
             Whether to apply L2norm to the q,k tensor internally. Default: `False`.
         use_gate_in_kernel (bool):
@@ -332,16 +332,16 @@ def chunk_kda(
     Returns:
         - Normal mode (return_intermediate_states=False): A tuple (o, final_state)
             o (torch.Tensor):
-                Outputs of shape `[B, T, H, V]`.
+                Outputs of shape `[B, T, HV, V]`.
             final_state (torch.Tensor):
-                Final state of shape `[N, H, K, V]` if `output_final_state=True` else `None`.
+                Final state of shape `[N, HV, K, V]` if `output_final_state=True` else `None`.
         - Inference mode (return_intermediate_states=True): A tuple (o, final_state, h)
             o (torch.Tensor):
-                Outputs of shape `[B, T, H, V]`.
+                Outputs of shape `[B, T, HV, V]`.
             final_state (torch.Tensor):
-                Final state of shape `[N, H, K, V]` if `output_final_state=True` else `None`.
+                Final state of shape `[N, HV, K, V]` if `output_final_state=True` else `None`.
             h (torch.Tensor):
-                Intermediate states of shape `[B, NT, H, K, V]` and dtype `bfloat16` for caching or further processing.
+                Intermediate states of shape `[B, NT, HV, K, V]` and dtype `bfloat16` for caching or further processing.
                 - For equal-length sequences: `NT = #chunks_per_sequence` (typically `ceil(T / chunk_size)`)
                 - For variable-length sequences (cu_seqlens): B is always 1 (flattened), NT is the total number of chunks across all sequences, determined by `prepare_chunk_indices(cu_seqlens, chunk_size)`
 
@@ -401,14 +401,8 @@ def chunk_kda(
                 f"The batch size is expected to be 1 rather than {q.shape[0]} when using `cu_seqlens`."
                 f"Please flatten variable-length inputs before processing.",
             )
-        if initial_state is not None and initial_state.shape[0] != len(cu_seqlens) - 1:
-            raise ValueError(
-                f"The number of initial states is expected to be equal to the number of input sequences, "
-                f"i.e., {len(cu_seqlens) - 1} rather than {initial_state.shape[0]}.",
-            )
-        assert cu_seqlens.dtype == torch.int32, "cu_seqlens must be in int32"
-    if initial_state is not None:
-        assert initial_state.dtype == torch.float32, "initial_state must be in float32."
+        if cu_seqlens.dtype != torch.int32:
+            raise TypeError("cu_seqlens must be int32")
 
     A_log, dt_bias = kwargs.pop("A_log", None), kwargs.pop("dt_bias", None)
     chunk_size = kwargs.pop("chunk_size", 64)
@@ -427,17 +421,29 @@ def chunk_kda(
         if not (-5 <= lower_bound < 0):
             raise ValueError(f"`lower_bound` must be in the safe range [-5, 0), got {lower_bound}.")
 
-    # Validate head dimensions for GVA
-    B, T, H, K, HV = *q.shape, v.shape[2]
-    assert q.shape == k.shape, f"q and k must have the same shape, got q={q.shape} vs k={k.shape}"
-    assert q.dtype == k.dtype == v.dtype == torch.bfloat16, "q, k, v must be in bfloat16."
-    assert beta.dtype == torch.bfloat16 or beta.dtype == torch.float32, "beta must be in bfloat16 or float32."
-    assert q.shape[-1] == k.shape[-1] == v.shape[-1] == 128, "Currently we only support head dim of 128 for KDA"
-    assert HV % H == 0, (
-        f"For GVA, num_v_heads (HV={HV}) must be evenly divisible by num_qk_heads (H={H}), but got HV % H = {HV % H}"
-    )
-    assert g.shape == (B, T, HV, K), f"g must have shape [B, T, HV, K]={[B, T, HV, K]}, got {list(g.shape)}"
-    assert beta.shape == (B, T, HV), f"beta must have shape [B, T, HV]={[B, T, HV]}, got {list(beta.shape)}"
+    if q.ndim != 4 or q.shape != k.shape:
+        raise ValueError(f"Expected matching 4D q and k, got {q.shape} and {k.shape}")
+    if v.ndim != 4 or v.shape[:2] != q.shape[:2]:
+        raise ValueError(f"Expected 4D v with the same batch and token dimensions as q, got {v.shape} and {q.shape}")
+    B, T, H, K = q.shape
+    HV, V = v.shape[2:]
+    if q.dtype != torch.bfloat16 or k.dtype != q.dtype or v.dtype != q.dtype:
+        raise TypeError("q, k, v must be bfloat16")
+    if beta.dtype not in (torch.bfloat16, torch.float32):
+        raise TypeError("beta must be bfloat16 or float32")
+    if K != 128 or V != 128:
+        raise ValueError("KDA requires key and value head dimensions of 128")
+    if H <= 0 or HV <= 0 or HV % H:
+        raise ValueError(f"Value heads ({HV}) must be a positive multiple of Q/K heads ({H})")
+    if g.shape != (B, T, HV, K) or beta.shape != (B, T, HV):
+        raise ValueError(f"Expected g shape {(B, T, HV, K)} and beta shape {(B, T, HV)}, got {g.shape} and {beta.shape}")
+    if initial_state is not None:
+        num_sequences = B if cu_seqlens is None else len(cu_seqlens) - 1
+        expected = (num_sequences, HV, V, K) if state_v_first else (num_sequences, HV, K, V)
+        if initial_state.shape != expected:
+            raise ValueError(f"Expected initial_state shape {expected}, got {initial_state.shape}")
+        if initial_state.dtype != torch.float32:
+            raise TypeError("initial_state must be float32")
 
     if scale is None:
         scale = k.shape[-1] ** -0.5

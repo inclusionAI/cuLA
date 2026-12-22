@@ -29,6 +29,7 @@ from cula._vendor.fla.ops.kda.gate import kda_gate_chunk_cumsum
 from cula._vendor.fla.ops.utils import chunk_local_cumsum
 from cula._vendor.fla.ops.utils.constant import RCP_LN2
 from cula.kda._training_intra import chunk_kda_fwd_intra
+from cula.ops.kda.cp_mode import CPMode, NotSplittableError
 from cula.utils import get_device_sm_version
 
 
@@ -50,7 +51,9 @@ def _sm90_triton_chunk_gated_delta_rule_fwd_h(
     use_intracard_cp=None,
 ):
     """FLA Triton delta-H adapter for the SM90 forward path."""
-    del persistent, _no_cp, use_intracard_cp
+    del persistent, _no_cp
+    if CPMode.parse(use_intracard_cp) is CPMode.FORCE:
+        raise NotSplittableError("SM90 chunk training does not support forced intracard CP.")
     return _triton_chunk_gated_delta_rule_fwd_h(
         k=k,
         w=w,

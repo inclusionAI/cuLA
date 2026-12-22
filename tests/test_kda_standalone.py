@@ -115,3 +115,62 @@ def test_public_helpers_without_external_fla():
         assert torch.equal(expanded, torch.cat([state, torch.zeros_like(state)]))
     """)
     subprocess.run([sys.executable, "-c", program], check=True)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_gate_bias_reduction_preserves_fp32_cancellation():
+    from cula._vendor.fla.ops.kda.gate import kda_gate_bwd
+
+    g = torch.zeros(1, 2, 1, 128, dtype=torch.bfloat16, device="cuda")
+    bias = torch.zeros(128, device=g.device)
+    dy = torch.full_like(g, -2, dtype=torch.float32)
+    dy[:, 1] = 2.006
+    dg, dA, dbias = kda_gate_bwd(g, bias[:1], bias, dy)
+    # At g = A_log = bias = 0, the derivative is -sigmoid(0) = -0.5.
+    expected = -0.5 * dy
+    torch.testing.assert_close(dA, -torch.log(torch.tensor([2.0], device=g.device)) * dy.sum(), atol=2e-5, rtol=1e-5)
+    torch.testing.assert_close(dg, expected.bfloat16())
+    torch.testing.assert_close(dbias, expected.sum((0, 1, 2)), rtol=1e-4, atol=1e-7)
+
+
+@pytest.mark.kda_slow
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("head_first", [True, False])
+def test_packed_cumsum_beyond_int32(head_first):
+    from cula._vendor.fla.ops.utils.cumsum import chunk_local_cumsum_vector
+
+    if torch.cuda.mem_get_info()[0] < 10 * 1024**3:
+        pytest.skip("requires space for two 4 GiB tensors")
+    # Target just the first chunk of the second sequence, whose base is 2**31 elements.
+    start, heads, width, chunk_size = 262144, 64, 128, 64
+    shape = (1, heads, start + chunk_size, width) if head_first else (1, start + chunk_size, heads, width)
+    gates = torch.empty(shape, dtype=torch.bfloat16, device="cuda")
+    offsets = torch.tensor([0, start, start + chunk_size], device=gates.device, dtype=torch.int32)
+    indices = torch.tensor([[1, 0]], device=gates.device, dtype=torch.int32)
+    tail = (heads, chunk_size, width) if head_first else (chunk_size, heads, width)
+    gates.flatten()[2**31 :].fill_(1)
+    result = chunk_local_cumsum_vector(
+        gates, chunk_size, cu_seqlens=offsets, chunk_indices=indices, head_first=head_first, output_dtype=gates.dtype
+    )
+    actual = result.flatten()[2**31 :].view(tail)
+    expected = torch.ones_like(actual).cumsum(1 if head_first else 0)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.kda_slow
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_recurrent_state_beyond_int32():
+    from cula._vendor.fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_bwd_dhu, chunk_gated_delta_rule_fwd_h
+
+    if torch.cuda.mem_get_info()[0] < 26 * 1024**3:
+        pytest.skip("large state test requires 26 GiB free")
+    # The last sequence starts at element 2**31. With zero inputs the
+    # recurrence and its state gradient must both be the identity.
+    x = torch.zeros(2049, 1, 64, 128, device="cuda", dtype=torch.bfloat16)
+    state = torch.zeros(2049, 64, 128, 128, device=x.device, dtype=torch.float32)
+    state[-1].fill_(1.0)
+    h, v, ht = chunk_gated_delta_rule_fwd_h(x, x, x, initial_state=state, output_final_state=True)
+    torch.testing.assert_close(ht[-1], state[-1], rtol=0, atol=0)
+    del h, v, ht
+    _, dh0, _ = chunk_gated_delta_rule_bwd_dhu(x, x, x, x, x, h0=state, dht=state, scale=1.0)
+    torch.testing.assert_close(dh0[-1], state[-1], rtol=0, atol=0)

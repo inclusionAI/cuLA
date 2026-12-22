@@ -27,7 +27,7 @@ import torch.nn.functional as F
 pytest.importorskip("fla")
 
 from fla.ops.kda.chunk import chunk_kda as fla_chunk_kda
-from fla.utils import assert_close, device
+from fla.utils import assert_close, device, get_err_ratio
 
 from cula.kda import chunk_kda as cula_chunk_kda
 
@@ -236,7 +236,8 @@ def test_safe_gate_chunk(
     assert_close("dg", ref_dg, tri_dg, 0.02)
     assert_close("db", ref_db, tri_db, 0.02)
     if use_gate_in_kernel:
-        assert_close("dA", ref_dA, tri_dA, 0.003, warning=True)
+        # Keep this a hard check even when FLA's CI mode downgrades failures to warnings.
+        assert get_err_ratio(ref_dA, tri_dA) < 0.003
         assert_close("dbias", ref_dbias, tri_dbias, 0.008)
     assert_close("dh0", ref_dh0, tri_dh0, 0.008)
 

@@ -2127,11 +2127,7 @@ def _ct_cached(t: torch.Tensor, dtype) -> torch.Tensor:
     key = ("ct", id(t), dtype)
     entry = _INTRA_CACHE.get(key)
     if entry is None or entry[0]() is not t or entry[1] != version:
-        from cutlass.cute.runtime import from_dlpack
-
-        # Use assumed_align and mark_layout_dynamic for optimal performance
-        wrapper = from_dlpack(t, assumed_align=16).mark_layout_dynamic()
-        wrapper.element_type = dtype
+        wrapper = _ct_uncached(t, dtype)
         entry = (weakref.ref(t), version, wrapper)
         _INTRA_CACHE[key] = entry
     return entry[2]
@@ -2141,6 +2137,10 @@ def _ct_uncached(t: torch.Tensor, dtype) -> torch.Tensor:
     """Wrap a call-owned tensor without retaining its allocation globally."""
     from cutlass.cute.runtime import from_dlpack
 
+    # PyTorch rejects DLPack export of grad-tracked tensors. The custom
+    # autograd function owns backward, so export a view of the same storage.
+    if t.requires_grad:
+        t = t.detach()
     wrapper = from_dlpack(t, assumed_align=16).mark_layout_dynamic()
     wrapper.element_type = dtype
     return wrapper

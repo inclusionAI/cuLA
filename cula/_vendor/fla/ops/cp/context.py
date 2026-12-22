@@ -81,6 +81,10 @@ def get_cp_cu_seqlens(
     # Get total tokens and current rank's responsible range
     # Assume cu_seqlens is [0, s1, s1+s2, ..., total]
     total_tokens = cu_seqlens_cpu[-1].item()
+    if world_size <= 0 or rank is None or not 0 <= rank < world_size:
+        raise ValueError(f"Invalid CP rank {rank} for world_size={world_size}")
+    if total_tokens <= 0 or total_tokens % world_size:
+        raise ValueError(f"Packed total {total_tokens} must be positive and divisible by world_size={world_size}")
     part_len = total_tokens // world_size
     rank_start = part_len * rank
     rank_end = rank_start + part_len

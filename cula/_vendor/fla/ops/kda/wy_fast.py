@@ -56,6 +56,7 @@ def recompute_w_u_fwd_kda_kernel(
         T = eos - bos
     else:
         bos, eos = i_b * T, i_b * T + T
+    bos = bos.to(tl.int64)
 
     k += (bos * H + i_h) * K
     v += (bos * HV + i_hv) * V

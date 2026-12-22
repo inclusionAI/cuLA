@@ -48,10 +48,13 @@ def test_standalone_imports_leave_training_unloaded():
             "-c",
             """
 import sys
-from cula.kda import chunk_kda_fwd_intra, kda_prefill
+import cula.kda
+from cula.kda import *
 from cula.kernels import list_kernels
 
 assert list_kernels()
+assert callable(chunk_kda_fwd_intra) and callable(kda_prefill)
+assert "chunk_kda" in dir(cula.kda) and "chunk_kda" not in globals()
 assert "cula.kda.chunk" not in sys.modules
 assert not any(name.startswith("cula._vendor.fla") for name in sys.modules)
 """,

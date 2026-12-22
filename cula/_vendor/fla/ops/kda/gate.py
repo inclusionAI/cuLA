@@ -129,11 +129,10 @@ def kda_gate_bwd(
         num_stages=num_stages,
     )
 
-    dg = dg.view_as(g).type_as(g)
     dA = dA.sum(0).view_as(A_log).type_as(A_log)
     dbias = dg.view(-1, H * K).sum(0).to(dt_bias) if dt_bias is not None else None
 
-    return dg, dA, dbias
+    return dg.to(g.dtype), dA, dbias
 
 
 @triton.heuristics(
@@ -173,6 +172,7 @@ def kda_gate_chunk_cumsum_vector_kernel(
         T = eos - bos
     else:
         bos, eos = i_b * T, i_b * T + T
+    bos = bos.to(tl.int64)
 
     p_s = tl.make_block_ptr(s + (bos * H + i_h) * S, (T, S), (H * S, 1), (i_t * BT, i_s * BS), (BT, BS), (1, 0))
     p_o = tl.make_block_ptr(o + (bos * H + i_h) * S, (T, S), (H * S, 1), (i_t * BT, i_s * BS), (BT, BS), (1, 0))

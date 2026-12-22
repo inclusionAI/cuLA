@@ -158,3 +158,54 @@ def test_beta_activation_and_gradient():
     expected.backward(grad)
     torch.testing.assert_close(beta_sigmoid_fwd(beta.detach(), scale=2.0), expected)
     torch.testing.assert_close(beta_sigmoid_bwd(beta.detach(), grad, scale=2.0), beta.grad)
+
+
+@pytest.mark.parametrize("shape", [(1, 1, 1, 128), (2, 2, 1, 128), (1, 2, 128)])
+def test_reject_mismatched_values(shape):
+    q, k, _, g, beta = _inputs()
+    with pytest.raises(ValueError, match="batch and token dimensions"):
+        chunk.chunk_kda(q, k, q.new_empty(shape), g, beta)
+
+
+@pytest.mark.parametrize("state_v_first", [False, True])
+@pytest.mark.parametrize("shape", [(1, 1, 128, 128), (1, 2, 64, 128), (1, 2, 128, 64), (2, 2, 128, 128), (1, 2, 128)])
+def test_reject_incomplete_gva_state(shape, state_v_first):
+    q, k, v, g, beta = _inputs()
+    with pytest.raises(ValueError, match="initial_state shape"):
+        chunk.chunk_kda(
+            q,
+            k,
+            v.repeat(1, 1, 2, 1),
+            g.repeat(1, 1, 2, 1),
+            beta.repeat(1, 1, 2),
+            initial_state=torch.empty(shape),
+            state_v_first=state_v_first,
+        )
+
+
+def test_packed_state_count_follows_sequences():
+    offsets = torch.tensor([0, 1, 2], dtype=torch.int32)
+    with pytest.raises(ValueError, match="initial_state shape"):
+        chunk.chunk_kda(*_inputs(), initial_state=torch.zeros(1, 1, 128, 128), cu_seqlens=offsets)
+
+
+@pytest.mark.parametrize("tokens", [0, 1, 129])
+def test_reject_unshardable_packed_cp(tokens):
+    from cula._vendor.fla.ops.cp.context import get_cp_cu_seqlens
+
+    offsets = torch.tensor([0, tokens], dtype=torch.int32)
+    with pytest.raises(ValueError, match="positive and divisible"):
+        get_cp_cu_seqlens(offsets, cu_seqlens_cpu=offsets, world_size=2, rank=1)
+
+
+def test_sm90_forced_intracard_cp_raises(monkeypatch):
+    from cula.kda import chunk_fwd
+    from cula.ops.kda.cp_mode import CPMode, NotSplittableError
+
+    monkeypatch.setattr(chunk_fwd, "_triton_chunk_gated_delta_rule_fwd_h", lambda **kwargs: "serial")
+    q, k, v, *_ = _inputs()
+    run = chunk_fwd._sm90_triton_chunk_gated_delta_rule_fwd_h
+    for mode in (None, CPMode.OFF, CPMode.AUTO):
+        assert run(q, k, v, use_intracard_cp=mode) == "serial"
+    with pytest.raises(NotSplittableError):
+        run(q, k, v, use_intracard_cp=CPMode.FORCE)

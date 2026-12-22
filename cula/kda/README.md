@@ -41,6 +41,10 @@ Use `'.[training,cu13]'` on CUDA 13. Training loads Triton and a
 [private subset of FLA](../_vendor/fla/README.md) on demand. No separate FLA
 installation is required.
 
+On SM103, use a Triton assembler that supports `sm_103a`. If the bundled
+assembler rejects that target, set `TRITON_PTXAS_PATH` to the path of a
+compatible `ptxas` executable (tested with CUDA 12.9).
+
 Use BF16 queries, keys and values with head dimension 128 and chunk size 64.
 Pass `safe_gate=True` for log decays in the supported range of approximately
 [-5, 0). For raw gate inputs, also pass `use_gate_in_kernel=True`, `A_log`

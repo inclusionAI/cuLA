@@ -65,6 +65,8 @@ def chunk_kda_fwd_kernel_intra_token_parallel(
     if i_t >= T:
         return
 
+    bos = bos.to(tl.int64)
+    i_t = i_t.to(tl.int64)
     i_c = i_t // BT
     i_s = (i_t % BT) // BC
     i_tc = i_c * BT

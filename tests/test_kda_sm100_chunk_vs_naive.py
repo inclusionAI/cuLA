@@ -28,7 +28,7 @@ pytest.importorskip("fla")
 
 from fla.ops.kda.gate import naive_kda_gate, naive_kda_lowerbound_gate
 from fla.ops.kda.naive import naive_recurrent_kda
-from fla.utils import assert_close, device
+from fla.utils import assert_close, device, get_err_ratio
 
 from cula.kda import chunk_kda
 
@@ -232,7 +232,9 @@ def test_safe_gate_chunk(
     assert_close("dg", ref_dg, tri_dg, 0.02)
     assert_close("db", ref_db, tri_db, 0.02)
     if use_gate_in_kernel:
-        assert_close("dA", ref_dA, tri_dA, 0.003, warning=True)
+        # The recurrent reference accumulates in FP32. On SM103 with BF16 beta,
+        # the 1500-token case reaches 0.77% relative RMS error in this reduction.
+        assert get_err_ratio(ref_dA, tri_dA) < 0.008
         assert_close("dbias", ref_dbias, tri_dbias, 0.008)
     assert_close("dh0", ref_dh0, tri_dh0, 0.008)
 

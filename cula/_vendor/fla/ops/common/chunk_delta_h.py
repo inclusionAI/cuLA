@@ -53,7 +53,9 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
     TRANSPOSE_STATE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    # Keep sequence/head pairs off grid.y, which is limited to 65535.
+    pid = tl.program_id(0)
+    i_v, i_nh = pid % tl.cdiv(V, BV), pid // tl.cdiv(V, BV)
     i_n, i_h = i_nh // HV, i_nh % HV
     if IS_VARLEN:
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int32), tl.load(cu_seqlens + i_n + 1).to(tl.int32)
@@ -91,9 +93,9 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
         v_new += (bos * HV + i_h).to(tl.int64) * V
 
     if USE_INITIAL_STATE:
-        h0 = h0 + i_nh * K * V
+        h0 = h0 + i_nh.to(tl.int64) * K * V
     if STORE_FINAL_STATE:
-        ht = ht + i_nh * K * V
+        ht = ht + i_nh.to(tl.int64) * K * V
 
     # load initial state
     if USE_INITIAL_STATE:
@@ -182,10 +184,10 @@ def chunk_gated_delta_rule_fwd_kernel_h_blockdim64(
             p_v = tl.make_block_ptr(v_new, (T, V), (HV * V, 1), (i_t * BT, i_v * BV), (BT, BV), (1, 0))
             tl.store(p_v, b_v.to(p_v.dtype.element_ty), boundary_check=(0, 1))
 
-        last_idx = min((i_t + 1) * BT, T) - 1
+        last_idx = (min((i_t + 1) * BT, T) - 1).to(tl.int64)
         if USE_G:
             m_t = (i_t * BT + tl.arange(0, BT)) < T
-            b_g_last = tl.load(g + (bos * HV + last_idx * HV + i_h).to(tl.int64)).to(tl.float32)
+            b_g_last = tl.load(g + (bos + last_idx) * HV + i_h).to(tl.float32)
             p_g = tl.make_block_ptr(g + (bos * HV + i_h).to(tl.int64), (T,), (HV,), (i_t * BT,), (BT,), (0,))
             b_g = tl.load(p_g, boundary_check=(0,)).to(tl.float32)
             if USE_EXP2:
@@ -357,7 +359,9 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
     TRANSPOSE_STATE: tl.constexpr,
     IS_VARLEN: tl.constexpr,
 ):
-    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    # Keep sequence/head pairs off grid.y, which is limited to 65535.
+    pid = tl.program_id(0)
+    i_v, i_nh = pid % tl.cdiv(V, BV), pid // tl.cdiv(V, BV)
     i_n, i_h = i_nh // HV, i_nh % HV
     if IS_VARLEN:
         bos, eos = tl.load(cu_seqlens + i_n).to(tl.int32), tl.load(cu_seqlens + i_n + 1).to(tl.int32)
@@ -398,9 +402,9 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
         gk += (bos * HV + i_h).to(tl.int64) * K
 
     if USE_INITIAL_STATE:
-        dh0 += i_nh * K * V
+        dh0 += i_nh.to(tl.int64) * K * V
     if USE_FINAL_STATE_GRADIENT:
-        dht += i_nh * K * V
+        dht += i_nh.to(tl.int64) * K * V
 
     if USE_FINAL_STATE_GRADIENT:
         if TRANSPOSE_STATE:
@@ -453,7 +457,7 @@ def chunk_gated_delta_rule_bwd_kernel_dhu_blockdim64(
                 p_dh4 = tl.make_block_ptr(dh + i_t_int64 * HV * K * V, (K, V), (V, 1), (192, i_v * BV), (64, BV), (1, 0))
             tl.store(p_dh4, b_dh4.to(p_dh4.dtype.element_ty), boundary_check=(0, 1))
 
-        last_idx = min((i_t + 1) * BT, T) - 1
+        last_idx = (min((i_t + 1) * BT, T) - 1).to(tl.int64)
         if USE_G:
             bg_last = tl.load(g + (bos + last_idx) * HV + i_h).to(tl.float32)
             p_g = tl.make_block_ptr(g + bos * HV + i_h, (T,), (HV,), (i_t * BT,), (BT,), (0,))
@@ -681,7 +685,7 @@ def chunk_gated_delta_rule_fwd_h(
     v_new = torch.empty_like(u) if save_new_value else None
 
     def grid(meta):
-        return (triton.cdiv(V, meta["BV"]), N * HV)
+        return (triton.cdiv(V, meta["BV"]) * N * HV,)
 
     BV, num_stages = 32, 1
     if K == V == 128 and BT == 64 and T >= 1024 and get_device_sm(k.device) == 90:
@@ -753,7 +757,7 @@ def chunk_gated_delta_rule_bwd_dhu(
     dv2 = torch.empty_like(dv)
 
     def grid(meta):
-        return (triton.cdiv(V, meta["BV"]), N * HV)
+        return (triton.cdiv(V, meta["BV"]) * N * HV,)
 
     BV, num_warps, num_stages = 32, 4, 1
     if k.shape[-1] == V == 128 and T >= 1024:

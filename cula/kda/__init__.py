@@ -15,7 +15,6 @@
 """Public standalone KDA APIs."""
 
 __all__ = [
-    "chunk_kda",
     "chunk_kda_fwd_intra",
     "kda_decode",
     "kda_decode_mtp",
@@ -87,4 +86,5 @@ def __getattr__(name):
 
 
 def __dir__():
-    return sorted(__all__)
+    # Explicit imports can opt into training without making wildcard imports load Triton.
+    return sorted(_LAZY)

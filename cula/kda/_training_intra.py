@@ -123,6 +123,7 @@ def chunk_kda_bwd_kernel_intra(
     else:
         bos, eos = i_b * T, i_b * T + T
     T = eos - bos
+    bos = bos.to(tl.int64)
 
     i_ti = i_t * BT + i_i * BC
     if i_ti >= T:
@@ -155,7 +156,7 @@ def chunk_kda_bwd_kernel_intra(
     b_dq2 = tl.zeros([BC, BK], dtype=tl.float32)
     b_dk2 = tl.zeros([BC, BK], dtype=tl.float32)
     if i_i > 0:
-        p_gn = g + i_ti * HV * K + o_k
+        p_gn = g + i_ti.to(tl.int64) * HV * K + o_k
         # [BK,]
         b_gn = tl.load(p_gn, mask=m_k, other=0).to(tl.float32)[None, :]
         for i_j in range(0, i_i):
@@ -179,9 +180,9 @@ def chunk_kda_bwd_kernel_intra(
 
     o_i = tl.arange(0, BC)
     m_dA = (i_ti + o_i) < T
-    o_dA = (i_ti + o_i) * HV * BT + i_i * BC
-    p_kj = k + i_ti * H * K + o_k
-    p_gkj = g + i_ti * HV * K + o_k
+    o_dA = (i_ti + o_i).to(tl.int64) * HV * BT + i_i * BC
+    p_kj = k + i_ti.to(tl.int64) * H * K + o_k
+    p_gkj = g + i_ti.to(tl.int64) * HV * K + o_k
 
     p_q = tl.make_block_ptr(q, (T, K), (H * K, 1), (i_ti, i_k * BK), (BC, BK), (1, 0))
     p_k = tl.make_block_ptr(k, (T, K), (H * K, 1), (i_ti, i_k * BK), (BC, BK), (1, 0))
@@ -192,7 +193,7 @@ def chunk_kda_bwd_kernel_intra(
         if USE_GATHER:
             b_gn = gather(b_g, tl.full([1, BK], min(BC // 2, T - i_ti - 1), dtype=tl.int16), axis=0)
         else:
-            p_gn = g + (i_ti + min(BC // 2, T - i_ti - 1)) * HV * K + o_k
+            p_gn = g + (i_ti + min(BC // 2, T - i_ti - 1)).to(tl.int64) * HV * K + o_k
             b_gn = tl.load(p_gn, mask=m_k, other=0)[None, :]
 
         p_dAqk = tl.make_block_ptr(dAqk, (T, BT), (HV * BT, 1), (i_ti, i_i * BC), (BC, BC), (1, 0))
@@ -247,7 +248,7 @@ def chunk_kda_bwd_kernel_intra(
 
     NC = min(NC, tl.cdiv(T - i_t * BT, BC))
     if i_i < NC - 1:
-        p_gn = g + (min(i_ti + BC, T) - 1) * HV * K + o_k
+        p_gn = g + (min(i_ti + BC, T) - 1).to(tl.int64) * HV * K + o_k
         # [BK,]
         b_gn = tl.load(p_gn, mask=m_k, other=0).to(tl.float32)[None, :]
         for i_j in range(i_i + 1, NC):
@@ -278,17 +279,17 @@ def chunk_kda_bwd_kernel_intra(
             b_dkt += tl.dot(b_dAqk, b_qg)
             b_dkt += tl.dot(b_dAkk, b_kbg)
         b_dkt *= exp2(b_gn - b_g)
-    o_dA = i_ti * HV * BT + i_i * BC + o_i
-    p_qj = q + i_ti * H * K + o_k
-    p_kj = k + i_ti * H * K + o_k
-    p_gkj = g + i_ti * HV * K + o_k
-    p_bj = beta + i_ti * HV
+    o_dA = i_ti.to(tl.int64) * HV * BT + i_i * BC + o_i
+    p_qj = q + i_ti.to(tl.int64) * H * K + o_k
+    p_kj = k + i_ti.to(tl.int64) * H * K + o_k
+    p_gkj = g + i_ti.to(tl.int64) * HV * K + o_k
+    p_bj = beta + i_ti.to(tl.int64) * HV
 
     if SAFE_GATE:
         if USE_GATHER:
             b_gn = gather(b_g, tl.full([1, BK], min(BC // 2, T - i_ti - 1), dtype=tl.int16), axis=0)
         else:
-            p_gn = g + (i_ti + min(BC // 2, T - i_ti - 1)) * HV * K + o_k
+            p_gn = g + (i_ti + min(BC // 2, T - i_ti - 1)).to(tl.int64) * HV * K + o_k
             b_gn = tl.load(p_gn, mask=m_k, other=0).to(tl.float32)[None, :]
         p_q = tl.make_block_ptr(q, (T, K), (H * K, 1), (i_ti, i_k * BK), (BC, BK), (1, 0))
         b_q = tl.load(p_q, boundary_check=(0, 1))

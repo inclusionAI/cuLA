@@ -162,6 +162,7 @@ def chunk_kda_bwd_kernel_dAv(
         T = eos - bos
     else:
         bos, eos = i_b * T, i_b * T + T
+    bos = bos.to(tl.int64)
 
     # offset calculation
     q += (bos * H + i_h) * K
