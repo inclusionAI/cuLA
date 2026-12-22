@@ -29,7 +29,8 @@ Two comparison modes for fairness:
      fla side:  pre-allocate o/ht/o_sum, call fused_recurrent_fwd_kernel directly,
                 then torch.sum(o, dim=0, out=o_sum). Includes reduction (intrinsic
                 to fla's NK=2 K-block tiling), but no per-call allocation.
-     cute side: pre-create compiled + stream_handle, call compiled() directly.
+     cute side: reuse the wrapper's compiled kernel for the same Q/K/V views
+                and pre-create the stream handle, then call compiled() directly.
 
   2. "wrapper": Full fused_recurrent_fwd() vs linear_attention_decode() call paths.
      fla allocates o [NK,B,1,H,V] fp32 + ht [B,H,K,V] fp32 + o.sum(0) per call.
@@ -57,8 +58,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 from fla.ops.common.fused_recurrent import fused_recurrent_fwd, fused_recurrent_fwd_kernel
 
 from benchmarks.utils import benchmark_cuda_fn, relative_rms_error
-from cula.ops.lightning.decode import _get_compiled_kernel, linear_attention_decode
-from cula.utils import USE_FAST_MATH
+from cula.ops.lightning.decode import _get_decode_cache, linear_attention_decode
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -183,7 +183,7 @@ def run_config(B, H, HV, K, V, layer_idx, num_layers):
     # cute kernel: pre-create compiled + stream handle
     cute_state_k = state_init.clone().permute(0, 1, 3, 2).reshape(B * HV, V, K).contiguous()
     out_cute_k = torch.empty(B, HV, V, device=device, dtype=dtype)
-    cache = _get_compiled_kernel(B, 1, H, HV, K, V, cute_state_k.shape[0], scale, USE_FAST_MATH)
+    cache = _get_decode_cache(q_3d, k_3d, v_3d, cute_state_k, scale)
     compiled_cute = cache["compiled"]
     stream_handle = cuda_drv.CUstream(torch.cuda.current_stream().cuda_stream)
 

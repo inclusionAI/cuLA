@@ -591,6 +591,15 @@ def _get_compiled_kernel(
     return {}
 
 
+def _get_decode_cache(q, k, v, state, softmax_scale):
+    """Share the wrapper's DLPack specialization with direct benchmark launches."""
+    B, H, K = q.shape
+    _, HV, V = v.shape
+    # Packed QKV slices have a larger batch stride than separate tensors.
+    input_layout = (q.device, q.dtype, q.stride(), k.stride(), v.stride())
+    return _get_compiled_kernel(B, 1, H, HV, K, V, state.shape[0], softmax_scale, USE_FAST_MATH, input_layout)
+
+
 def linear_attention_decode(
     q: torch.Tensor,  # [B, H, HEAD_DIM], same as [B, H, K]
     k: torch.Tensor,  # [B, H, HEAD_DIM], same as [B, H, K]
@@ -674,12 +683,7 @@ def linear_attention_decode(
     if V_SPLIT_DIM != HEAD_DIM:
         raise NotImplementedError(f"CuTe kernel doesn't support V splitting (V_SPLIT_DIM={V_SPLIT_DIM})")
 
-    # Get compiled kernel (cached)
-    pool_dim0 = s.shape[0]
-    # DLPack specializes the input views. Packed QKV slices have a larger batch stride.
-    input_layout = (q.device, q.dtype, q.stride(), k.stride(), v.stride())
-    cache_key = (B, 1, H, HV, HEAD_DIM, HEAD_DIM, pool_dim0, softmax_scale, USE_FAST_MATH, input_layout)
-    cache = _get_compiled_kernel(*cache_key)
+    cache = _get_decode_cache(q, k, v, s, softmax_scale)
 
     h0_source = s
 

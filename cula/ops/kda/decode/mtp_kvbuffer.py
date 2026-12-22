@@ -316,10 +316,12 @@ def kda_flush_kvbuffer_vk_ml_kernel(
         for tt in cutlass.range_constexpr(T):
             i_i = T - 1 - tt
             if i_i < m_n:
+                # Drop the singleton modes so scalar copies for strided K
+                # have the same rank as the register vectors.
                 k_tile = cute.local_tile(k_buf, (1, 1, 1, 1, vec_size), (i_l, i_n, i_i, i_hv, lane))
-                cute.autovec_copy(k_tile, r_k)
+                cute.autovec_copy(cute.coalesce(k_tile), r_k)
                 g_tile = cute.local_tile(g_buf, (1, 1, 1, 1, vec_size), (i_l, i_n, i_i, i_hv, lane))
-                cute.autovec_copy(g_tile, r_g)
+                cute.autovec_copy(cute.coalesce(g_tile), r_g)
                 for vv in cutlass.range_constexpr(BV):
                     uval = cutlass.Float32(d_buf[i_l, i_n, i_i, i_hv, i_v * BV + vv])
                     for c in cutlass.range_constexpr(vec_size):
@@ -330,11 +332,11 @@ def kda_flush_kvbuffer_vk_ml_kernel(
         for vv in cutlass.range_constexpr(BV):
             v_global = i_v * BV + vv
             h_tile = cute.local_tile(h0_source, (1, 1, 1, vec_size), (i_l, flat_state_idx, v_global, lane))
-            cute.autovec_copy(h_tile, r_h4)
+            h_vec = cute.coalesce(h_tile)
+            cute.autovec_copy(h_vec, r_h4)
             for c in cutlass.range_constexpr(vec_size):
                 r_h4[c] = r_suf[c] * r_h4[c] + r_acc[vv * vec_size + c]
-            h_out = cute.local_tile(h0_source, (1, 1, 1, vec_size), (i_l, flat_state_idx, v_global, lane))
-            cute.autovec_copy(r_h4, h_out)
+            cute.autovec_copy(r_h4, h_vec)
 
 
 @cute.jit
@@ -380,8 +382,10 @@ _compiled_flush_kvbuffer_ml_kernels: dict[tuple, object] = {}
 def _get_compiled_flush_kvbuffer_ml_kernel(
     L, T, HV, K, V, pool_size, kvb_pool, BV, h0_source, d_buf, k_buf, g_buf, h0_indices, m_buf, opt_level=3
 ):
-    # Trace on the tensors passed in. N not in key (index layout-dynamic).
-    key = (L, T, HV, K, V, pool_size, kvb_pool, BV, opt_level)
+    # Only the indices and accept lengths have dynamic layouts. The other
+    # DLPack views specialize the kernel on their strides, even at equal shapes.
+    strides = (h0_source.stride(), d_buf.stride(), k_buf.stride(), g_buf.stride())
+    key = (L, T, HV, K, V, pool_size, kvb_pool, BV, opt_level, h0_source.device, strides)
     if key in _compiled_flush_kvbuffer_ml_kernels:
         return _compiled_flush_kvbuffer_ml_kernels[key]
 
@@ -399,7 +403,7 @@ def _get_compiled_flush_kvbuffer_ml_kernel(
         T=T,
         K=K,
         V=V,
-        stream=cuda.CUstream(torch.cuda.current_stream().cuda_stream),
+        stream=cuda.CUstream(torch.cuda.current_stream(h0_source.device).cuda_stream),
         options=f"--enable-tvm-ffi --opt-level {opt_level}",
     )
     _compiled_flush_kvbuffer_ml_kernels[key] = compiled
@@ -417,6 +421,11 @@ def kda_flush_kvbuffer_all_layers(
     bv: int = -1,
     opt_level: int = 3,
 ) -> torch.Tensor:
+    """Commit accepted prefixes in place across layers.
+
+    State and scratch may be 16-byte-aligned strided FP32 views. State must
+    have disjoint rows and allow merging the pool and head axes without a copy.
+    """
     L, kvb_pool, T, HV, V = d_buffer.shape
     K = k_buffer.shape[4]
     N = initial_state_indices.shape[0]
@@ -427,13 +436,11 @@ def kda_flush_kvbuffer_all_layers(
     assert d_buffer.dtype == torch.float32 and k_buffer.dtype == torch.float32 and g_buffer.dtype == torch.float32, (
         f"flush buffers must be float32, got {d_buffer.dtype}/{k_buffer.dtype}/{g_buffer.dtype}"
     )
-    assert (
-        initial_state_source.dtype == torch.float32
-        and initial_state_source.is_contiguous()
-        and d_buffer.is_contiguous()
-        and k_buffer.is_contiguous()
-        and g_buffer.is_contiguous()
-    ), "flush inputs and state source must be contiguous float32 tensors"
+    if initial_state_source.dtype != torch.float32:
+        raise TypeError("flush state must be float32")
+    for buf in (initial_state_source, d_buffer, k_buffer, g_buffer):
+        if buf.device != initial_state_source.device or buf.data_ptr() % 16:
+            raise ValueError("flush state and scratch must be 16-byte aligned on the same device")
     if isinstance(accept_len, torch.Tensor):
         assert accept_len.numel() == N, f"per-request accept_len must have N={N} entries, got {accept_len.numel()}"
         m_buf = accept_len.to(device=d_buffer.device, dtype=torch.int32).contiguous()
@@ -448,6 +455,15 @@ def kda_flush_kvbuffer_all_layers(
 
     pool_size = initial_state_source.shape[1]
     h0_source_flat = initial_state_source.view(L, pool_size * HV, V, K)
+    if not h0_source_flat.is_contiguous():
+        # Each successive dimension must step past the span of the inner
+        # dimensions so that separate CTAs never write the same state element.
+        span = 1
+        for stride, size in sorted(zip(h0_source_flat.stride(), h0_source_flat.shape)):
+            if size > 1:
+                if stride < span:
+                    raise ValueError("flush state must have non-overlapping strides")
+                span += (size - 1) * stride
     idx = _normalize_state_indices(initial_state_indices, N=N, pool_size=pool_size, device=initial_state_source.device)
     stream = _get_cached_stream(initial_state_source.device)
 
