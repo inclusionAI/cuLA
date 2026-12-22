@@ -239,6 +239,16 @@ def test_reject_invalid_packed_offsets(offsets):
         chunk.chunk_kda(*_inputs(), cu_seqlens=cu, cu_seqlens_cpu=cu)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_reject_stale_packed_offsets_without_cpu_mirror():
+    cu = torch.tensor([0, 2], dtype=torch.int32, device="cuda")
+    inputs = [x.cuda() for x in _inputs()]
+    assert chunk.validated_cu_seqlens_cpu(cu, None).tolist() == [0, 2]
+    cu[-1] = 128
+    with pytest.raises(ValueError, match="local token count"):
+        chunk.chunk_kda(*inputs, cu_seqlens=cu, safe_gate=True)
+
+
 def test_reject_inconsistent_cp_metadata():
     from cula._vendor.fla.ops.cp.context import get_cp_cu_seqlens
 

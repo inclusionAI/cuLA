@@ -30,7 +30,7 @@ from cula.kda._beta import beta_sigmoid_bwd, beta_sigmoid_fwd
 from cula.kda.chunk_bwd import chunk_kda_bwd
 from cula.kda.chunk_fwd import chunk_kda_fwd
 from cula.ops.kda.cp_mode import CPMode
-from cula.ops.kda.index import validate_cu_seqlens
+from cula.ops.kda.index import validated_cu_seqlens_cpu
 
 
 class ChunkKDAFunction(torch.autograd.Function):
@@ -309,11 +309,11 @@ def chunk_kda(
             Expose recurrent states in ``[..., V, K]`` layout instead of the
             default ``[..., K, V]`` layout. Default: `False`.
         cu_seqlens (torch.IntTensor):
-            Cumulative sequence lengths of shape `[N+1]` used for variable-length training,
-            consistent with the FlashAttention API. Must be int32.
-        cu_seqlens_cpu (torch.IntTensor):
-            Cumulative sequence lengths of shape `[N+1]` used for variable-length training,
-            consistent with the FlashAttention API. Must be int32.
+            Nondecreasing int32 offsets of shape `[N+1]` starting at zero and
+            ending at the local token count `T`.
+        cu_seqlens_cpu (torch.Tensor):
+            Optional identical CPU mirror of the offsets (int32 or int64).
+            Supply this to avoid copying offsets to the CPU for validation.
         safe_gate (bool):
             Whether the kernel can assume the input gate values `g` are in a safe range.
             Training requires `True` and a safe log decay range of approximately [-5, 0).
@@ -402,7 +402,9 @@ def chunk_kda(
     if q.ndim != 4 or q.shape != k.shape:
         raise ValueError(f"Expected matching 4D q and k, got {q.shape} and {k.shape}")
     if cu_seqlens is not None:
-        validate_cu_seqlens(cu_seqlens, cu_seqlens_cpu, q.shape[1])
+        cu_seqlens_cpu = validated_cu_seqlens_cpu(cu_seqlens, cu_seqlens_cpu)
+        if cu_seqlens_cpu[-1].item() != q.shape[1]:
+            raise ValueError(f"cu_seqlens must end at the local token count ({q.shape[1]})")
         if q.shape[0] != 1:
             raise ValueError(
                 f"The batch size is expected to be 1 rather than {q.shape[0]} when using `cu_seqlens`."

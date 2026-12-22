@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.distributed as dist
 
-from cula.ops.kda.index import single_entry_tensor_cache, validate_cu_seqlens
+from cula.ops.kda.index import single_entry_tensor_cache, validated_cu_seqlens_cpu
 
 if TYPE_CHECKING:
     from torch.distributed import ProcessGroup
@@ -74,10 +74,7 @@ def get_cp_cu_seqlens(
         rank = dist.get_rank(group=group)
 
     # 2. Operate on CPU to avoid D2H sync and leverage vectorization (int64/long)
-    if cu_seqlens_cpu is None:
-        cu_seqlens_cpu = cu_seqlens.cpu()
-    validate_cu_seqlens(cu_seqlens, cu_seqlens_cpu)
-    cu_seqlens_cpu = cu_seqlens_cpu.to(dtype=torch.long)
+    cu_seqlens_cpu = validated_cu_seqlens_cpu(cu_seqlens, cu_seqlens_cpu).to(dtype=torch.long)
 
     # Get total tokens and current rank's responsible range
     # Assume cu_seqlens is [0, s1, s1+s2, ..., total]

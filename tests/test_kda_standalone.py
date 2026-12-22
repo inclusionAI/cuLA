@@ -226,3 +226,21 @@ def test_inference_then_training(tokens, packed):
     out.backward(torch.randn_like(out))
     for x in inputs:
         assert torch.isfinite(x.grad).all()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_packed_offsets_are_stream_local():
+    from cula._vendor.fla.ops.utils.index import prepare_chunk_offsets
+
+    cu = torch.tensor([0, 31, 128], device="cuda", dtype=torch.int32)
+    a, b = torch.cuda.Stream(), torch.cuda.Stream()
+    for stream in (a, b):
+        stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(a):
+        first = prepare_chunk_offsets(cu, 64)
+        assert prepare_chunk_offsets(cu, 64) is first
+    with torch.cuda.stream(b):
+        second = prepare_chunk_offsets(cu, 64)
+        assert second is not first
+        assert second.tolist() == [0, 1, 3]
+    a.synchronize()
