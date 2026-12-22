@@ -73,9 +73,7 @@ def test_sm80_flush_kvbuffer_all_layers_dispatch():
     g_buf = torch.rand(L, N, T, HV, K, dtype=torch.float32, device="cuda")
 
     updated = kda_flush_kvbuffer_all_layers(state.clone(), indices, d_buf, k_buf, g_buf, accept_len)
-    expected = _reference_flush(
-        state[:, indices], d_buf, k_buf, g_buf, accept_len.unsqueeze(0).expand(L, N).float()
-    )
+    expected = _reference_flush(state[:, indices], d_buf, k_buf, g_buf, accept_len.unsqueeze(0).expand(L, N).float())
     torch.cuda.synchronize()
     torch.testing.assert_close(updated[:, indices], expected, atol=1e-5, rtol=1e-5)
     assert torch.equal(updated[:, [0, 2]], state[:, [0, 2]])
