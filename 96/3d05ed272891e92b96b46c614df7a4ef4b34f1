@@ -1,0 +1,22 @@
+cula/ops/kda/decode/cute.py
+  s_eaf23f6a63d85e::t_2f7e658d22091d 124,126,128-134
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "963d05ed272891e92b96b46c614df7a4ef4b34f1",
+  "prompts": {},
+  "sessions": {
+    "s_eaf23f6a63d85e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28330-ee3a-7f82-8443-e3a2c70d2e53",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "shuyan.ycf <shuyan.ycf@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_2f7e658d22091d": 8
+  }
+}
