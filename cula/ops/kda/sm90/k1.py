@@ -728,8 +728,8 @@ def _compile_k1(H, scale, gate_scale, is_varlen):
     )
 
 
-def _get_compiled_k1(H, scale, gate_scale, is_varlen):
-    key = (H, scale, gate_scale, is_varlen)
+def _get_compiled_k1(device_index, H, scale, gate_scale, is_varlen):
+    key = (device_index, H, scale, gate_scale, is_varlen)
     cached = _k1_kernel_cache.get(key)
     if cached is None:
         if len(_k1_kernel_cache) >= _K1_KERNEL_CACHE_MAXSIZE:
@@ -739,8 +739,8 @@ def _get_compiled_k1(H, scale, gate_scale, is_varlen):
     return cached
 
 
-def _get_current_custream():
-    stream_ptr = int(torch.cuda.current_stream().cuda_stream)
+def _get_current_custream(device: torch.device | None = None):
+    stream_ptr = int(torch.cuda.current_stream(device).cuda_stream)
     cached = _CU_STREAM_CACHE.get(stream_ptr)
     if cached is not None:
         return cached
@@ -794,27 +794,30 @@ def launch_k1(
         tile_starts = dummy
         tile_actual_lens = dummy
 
-    compiled_fn = _get_compiled_k1(H, scale, gate_scale, is_varlen)
-    stream = _get_current_custream()
-    # TMA descriptors are (re)built inside run_k1 from the dynamic Int32 dims
-    # every launch, so one compiled kernel serves all shapes.
-    compiled_fn(
-        q.view(T_total, H, D),
-        k.view(T_total, H, D),
-        g.view(T_total, H, D),
-        A_log,
-        dt_bias,
-        beta,
-        ws_qd,
-        ws_kd,
-        ws_kr,
-        ws_gt,
-        ws_inv,
-        ws_mqk,
-        ws_beta,
-        tile_starts,
-        tile_actual_lens,
-        total_tiles,
-        T_total,
-        stream,
-    )
+    device = q.device
+    device_index = device.index if device.index is not None else 0
+    with torch.cuda.device(device):
+        compiled_fn = _get_compiled_k1(device_index, H, scale, gate_scale, is_varlen)
+        stream = _get_current_custream(device)
+        # TMA descriptors are (re)built inside run_k1 from the dynamic Int32 dims
+        # every launch, so one compiled kernel serves all shapes.
+        compiled_fn(
+            q.view(T_total, H, D),
+            k.view(T_total, H, D),
+            g.view(T_total, H, D),
+            A_log,
+            dt_bias,
+            beta,
+            ws_qd,
+            ws_kd,
+            ws_kr,
+            ws_gt,
+            ws_inv,
+            ws_mqk,
+            ws_beta,
+            tile_starts,
+            tile_actual_lens,
+            total_tiles,
+            T_total,
+            stream,
+        )

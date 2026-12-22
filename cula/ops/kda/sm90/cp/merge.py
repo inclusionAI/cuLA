@@ -368,7 +368,8 @@ def _compile_merge(H: int, has_init: int):
 
 
 @functools.lru_cache(maxsize=32)
-def _get_compiled_merge(H: int, has_init: int):
+def _get_compiled_merge(device_index: int, H: int, has_init: int):
+    del device_index
     return _compile_merge(H, has_init)
 
 
@@ -420,18 +421,20 @@ def launch_merge(
     has_init = 1 if init_bhvk is not None else 0
     init_arg = init_bhvk if init_bhvk is not None else _get_dummy_init(H, device)
 
-    compiled_fn = _get_compiled_merge(H, has_init)
-    stream = _get_current_custream()
+    device_index = device.index if device.index is not None else 0
+    with torch.cuda.device(device):
+        compiled_fn = _get_compiled_merge(device_index, H, has_init)
+        stream = _get_current_custream(device)
 
-    # tvm-ffi launch: torch tensors pass straight through, positional args unvalidated.
-    compiled_fn(
-        b_seg,
-        m_seg,
-        carries,
-        init_arg,
-        firsts,
-        nsegs,
-        n_seqs,
-        stream,
-    )
+        # tvm-ffi launch: torch tensors pass straight through, positional args unvalidated.
+        compiled_fn(
+            b_seg,
+            m_seg,
+            carries,
+            init_arg,
+            firsts,
+            nsegs,
+            n_seqs,
+            stream,
+        )
     return carries

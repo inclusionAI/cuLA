@@ -1050,6 +1050,9 @@ def kda_decode_mtp_recurrent_ws(
 
     assert tile_v % 4 == 0, f"KDA MTP (ws) requires tile_v % 4 == 0, got tile_v={tile_v}"
     assert V % tile_v == 0, f"KDA MTP (ws) requires V % tile_v == 0, got V={V}, tile_v={tile_v}"
+    assert not use_smem_v or tile_v <= NUM_THREADS, (
+        f"KDA MTP (ws) with use_smem_v=True requires tile_v <= {NUM_THREADS}, got tile_v={tile_v}"
+    )
 
     rows_per_group = tile_v // 4
     assert rows_per_group % ilp_rows == 0, (

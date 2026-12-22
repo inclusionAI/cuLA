@@ -211,8 +211,8 @@ def pytorch_reference(Q, K, V, decay, chunk_size=64, scale=1.0, initial_state=No
         O[:, cs:ce] = (O_intra + O_inter) * scale
 
         # --- state update ---
-        block_decay = torch.exp(-decay.view(1, HV, 1, 1) * C)
-        pos_w = torch.exp(-decay.view(1, 1, HV, 1) * (C - 1 - pos_in.view(1, -1, 1, 1)))
+        block_decay = torch.exp(-decay.view(1, HV, 1, 1) * cl)
+        pos_w = torch.exp(-decay.view(1, 1, HV, 1) * (cl - 1 - pos_in.view(1, -1, 1, 1)))
         state = state * block_decay + torch.einsum("bthd,bthe->bhde", Kc * pos_w, Vc)
 
     return O, (state if output_final_state else None)
@@ -290,6 +290,40 @@ def test_different_decay_values():
 
         traceback.print_exc()
         return False
+
+
+@pytest.mark.cula_fast
+def test_kv_reuse_with_packed_tails_and_empty_sequence():
+    """Check both KV precisions over stage wraparound, a short tail and a skipped sequence."""
+    torch.manual_seed(113)
+    q, k, v = [torch.randn(1, 259, 1, 128, device="cuda", dtype=torch.bfloat16) * 0.1 for _ in range(3)]
+    decay = torch.tensor([0.01], device="cuda")
+    h0 = torch.randn(3, 1, 128, 128, device="cuda") * 0.05
+    offsets = [0, 127, 127, 259]
+    cu = torch.tensor(offsets, device="cuda", dtype=torch.int32)
+    out, ht = lightning_attn_fwd_varlen(q, k, v, decay, cu, state_pool=h0.clone())
+    for i, (start, end) in enumerate(zip(offsets, offsets[1:])):
+        state = h0[i : i + 1]
+        ref, final = pytorch_reference(
+            q[:, start:end],
+            k[:, start:end],
+            v[:, start:end],
+            decay,
+            initial_state=state.transpose(-1, -2),
+            output_final_state=True,
+        )
+        torch.testing.assert_close(out[:, start:end].float(), ref, atol=5e-3, rtol=5e-2)
+        torch.testing.assert_close(ht[i : i + 1], final.transpose(-1, -2), atol=5e-3, rtol=5e-2)
+    torch.testing.assert_close(ht[1], h0[1], rtol=0, atol=0)
+
+
+def test_dense_empty_preserves_initial_state():
+    x = torch.empty(1, 0, 1, 128, device="cuda", dtype=torch.bfloat16)
+    h0 = torch.ones(1, 1, 128, 128, device="cuda")
+    out, ht = lightning_attn_fwd(x, x, x, torch.zeros(1, device="cuda"), initial_state=h0, output_final_state=True)
+    assert out.shape == x.shape
+    assert ht.data_ptr() != h0.data_ptr()
+    torch.testing.assert_close(ht, h0, atol=0, rtol=0)
 
 
 @pytest.mark.cula_fast

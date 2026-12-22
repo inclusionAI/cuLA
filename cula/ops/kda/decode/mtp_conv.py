@@ -57,11 +57,15 @@ NWARP2 = 2
 @cute.jit
 def _announce_qk_read_complete(qk_arrival_counters, counter_idx, expected_arrivals, lane):
     """Return a warp-uniform flag identifying the last CTA in a q/k group."""
+    # Order all lanes' prior conv_state reads before lane 0's release atomic, and
+    # order all lanes' subsequent conv_state writes after lane 0's acquire atomic.
+    cute.arch.sync_warp()
     arrival = Int32(0)
     if lane == 0:
         counter_ptr = qk_arrival_counters.iterator + counter_idx
-        arrival = cute.arch.atomic_add(counter_ptr, Int32(1), sem="relaxed", scope="gpu")
+        arrival = cute.arch.atomic_add(counter_ptr, Int32(1), sem="acq_rel", scope="gpu")
     arrival = cute.arch.shuffle_sync(arrival, 0, mask=-1, mask_and_clamp=31)
+    cute.arch.sync_warp()
     return arrival == expected_arrivals - 1
 
 
@@ -138,7 +142,7 @@ def kda_conv_verify_kernel(
         sWq = smem.allocate_tensor(cutlass.Float32, cute.make_layout((32, vec_size, W), stride=(vec_size * W + 1, W, 1)), 16)
         sWk = smem.allocate_tensor(cutlass.Float32, cute.make_layout((32, vec_size, W), stride=(vec_size * W + 1, W, 1)), 16)
 
-    if cache_idx >= 0:
+    if cache_idx >= 0 and cs_idx >= 0:
         # ---- producer (warp 0) conv registers + preamble ----
         r_qhist = cute.make_rmem_tensor(cute.make_layout((vec_size, W - 1), stride=(W - 1, 1)), cutlass.Float32)
         r_khist = cute.make_rmem_tensor(cute.make_layout((vec_size, W - 1), stride=(W - 1, 1)), cutlass.Float32)
@@ -268,7 +272,7 @@ def kda_conv_verify_kernel(
                     r_qhist[c, 1] = r_qhist[c, 2]
                     r_qhist[c, 2] = xq
                     if cutlass.const_expr(save_conv_window):
-                        if is_qk_owner:
+                        if is_qk_owner and iw_idx >= 0:
                             inter_conv_window[iw_idx, i_t, qch, 0] = r_qhist[c, 0]
                             inter_conv_window[iw_idx, i_t, qch, 1] = r_qhist[c, 1]
                             inter_conv_window[iw_idx, i_t, qch, 2] = r_qhist[c, 2]
@@ -292,7 +296,7 @@ def kda_conv_verify_kernel(
                     r_khist[c, 1] = r_khist[c, 2]
                     r_khist[c, 2] = xk
                     if cutlass.const_expr(save_conv_window):
-                        if is_qk_owner:
+                        if is_qk_owner and iw_idx >= 0:
                             inter_conv_window[iw_idx, i_t, kch, 0] = r_khist[c, 0]
                             inter_conv_window[iw_idx, i_t, kch, 1] = r_khist[c, 1]
                             inter_conv_window[iw_idx, i_t, kch, 2] = r_khist[c, 2]
@@ -330,9 +334,10 @@ def kda_conv_verify_kernel(
                     r_vhist[1] = r_vhist[2]
                     r_vhist[2] = xv
                     if cutlass.const_expr(save_conv_window):
-                        inter_conv_window[iw_idx, i_t, vch, 0] = r_vhist[0]
-                        inter_conv_window[iw_idx, i_t, vch, 1] = r_vhist[1]
-                        inter_conv_window[iw_idx, i_t, vch, 2] = r_vhist[2]
+                        if iw_idx >= 0:
+                            inter_conv_window[iw_idx, i_t, vch, 0] = r_vhist[0]
+                            inter_conv_window[iw_idx, i_t, vch, 1] = r_vhist[1]
+                            inter_conv_window[iw_idx, i_t, vch, 2] = r_vhist[2]
                     silu = acc * (cutlass.Float32(1.0) / (cutlass.Float32(1.0) + cute.exp(-acc, fastmath=fast_math)))
                     sV[(ps, lane)] = cutlass.Float32(cutlass.BFloat16(silu))
                 # publish slot ps to the consumer
@@ -733,7 +738,7 @@ def kda_conv_verify_large_batch_kernel(
     sG = smem.allocate_tensor(cutlass.Float32, cute.make_layout((T, K), stride=(K, 1)), 16)
     sBeta = smem.allocate_tensor(cutlass.Float32, cute.make_layout((T,), stride=(1,)), 16)
 
-    if cache_idx >= 0:
+    if cache_idx >= 0 and cs_idx >= 0:
         # prefetch recurrent state early so the h0_source load latency overlaps the
         # producer conv compute (long_scoreboard is the dominant low-occupancy stall).
         r_h = cute.make_rmem_tensor(cute.make_layout((BVW * vec_size,), stride=(1,)), cutlass.Float32)
@@ -815,7 +820,7 @@ def kda_conv_verify_large_batch_kernel(
                     r_pk[c] = cutlass.Float32(cutlass.BFloat16(silu))
                 # window snapshot (owner): window ending at i_t = positions i_t-2,i_t-1,i_t
                 if cutlass.const_expr(save_conv_window):
-                    if is_qk_owner:
+                    if is_qk_owner and iw_idx >= 0:
                         for c in cutlass.range_constexpr(vec_size):
                             qch = q_base + vec_size * lane + c
                             kch = k_base + vec_size * lane + c
@@ -918,9 +923,10 @@ def kda_conv_verify_large_batch_kernel(
                 r_vhist[1] = r_vhist[2]
                 r_vhist[2] = xv
                 if cutlass.const_expr(save_conv_window):
-                    inter_conv_window[iw_idx, i_t, vch, 0] = r_vhist[0]
-                    inter_conv_window[iw_idx, i_t, vch, 1] = r_vhist[1]
-                    inter_conv_window[iw_idx, i_t, vch, 2] = r_vhist[2]
+                    if iw_idx >= 0:
+                        inter_conv_window[iw_idx, i_t, vch, 0] = r_vhist[0]
+                        inter_conv_window[iw_idx, i_t, vch, 1] = r_vhist[1]
+                        inter_conv_window[iw_idx, i_t, vch, 2] = r_vhist[2]
                 silu = acc * (cutlass.Float32(1.0) / (cutlass.Float32(1.0) + cute.exp(-acc, fastmath=fast_math)))
                 my_v = cutlass.Float32(cutlass.BFloat16(silu))
             for vv in cutlass.range_constexpr(BVW):
@@ -1221,6 +1227,10 @@ _qk_arrival_counter_cache: dict = {}
 
 def _get_qk_arrival_counters(device: torch.device, N: int, H: int) -> torch.Tensor:
     """Return completion counters isolated by CUDA stream and reset in-kernel."""
+    # During CUDA Graph capture, allocate a graph-private counter tensor rather than
+    # sharing or populating the stream cache across graphs and eager launches.
+    if torch.cuda.is_current_stream_capturing():
+        return torch.zeros(N * H, dtype=torch.int32, device=device)
     stream_id = int(torch.cuda.current_stream(device=device).cuda_stream)
     key = (str(device), stream_id, N, H)
     counters = _qk_arrival_counter_cache.get(key)
@@ -1289,7 +1299,15 @@ def kda_conv_decode_mtp_verify(
 
     cache_intermediate_states = intermediate_states_buffer is not None
     if cache_intermediate_states:
-        inter_states_flat = intermediate_states_buffer.reshape(N * T * HV, V, K)
+        if intermediate_states_buffer.dtype != torch.float32:
+            raise ValueError(f"intermediate_states_buffer must be float32, got {intermediate_states_buffer.dtype}")
+        if tuple(intermediate_states_buffer.shape) != (N, T, HV, V, K):
+            raise ValueError(
+                f"intermediate_states_buffer must have shape {(N, T, HV, V, K)}, got {tuple(intermediate_states_buffer.shape)}"
+            )
+        if not intermediate_states_buffer.is_contiguous():
+            raise ValueError("intermediate_states_buffer must be contiguous because it is an output")
+        inter_states_flat = intermediate_states_buffer.view(N * T * HV, V, K)
     else:
         inter_states_flat = torch.empty(1, 1, 1, dtype=torch.float32, device=mixed_qkv.device)
 
@@ -1333,9 +1351,11 @@ def kda_conv_decode_mtp_verify(
                 bvw = 4
             else:
                 bvw = 8
-            if V % (NWARP * bvw) != 0:  # tile_v = NWARP*bvw must divide V
-                bvw = 16 if V % (NWARP * 16) == 0 else (8 if V % (NWARP * 8) == 0 else V // NWARP)
+            if V % (NWARP * bvw) != 0:  # tile_v = NWARP*bvw must divide V, with bvw <= 32
+                per_warp_v = V // NWARP
+                bvw = next((cand for cand in range(min(32, per_warp_v), 0, -1) if per_warp_v % cand == 0), 1)
         tile_v = NWARP * bvw
+        assert 1 <= bvw <= 32, f"large_batch requires 1 <= bvw <= 32, got bvw={bvw}"
         assert V % tile_v == 0, f"large_batch requires V%(8*bvw)==0: V={V} bvw={bvw}"
         compiled = _get_compiled_large_batch(
             N,
@@ -1370,6 +1390,7 @@ def kda_conv_decode_mtp_verify(
                 bv = 8
             else:
                 bv = 32
+        assert 1 <= bv <= 32, f"small_batch requires 1 <= bv <= 32, got bv={bv}"
         assert V % bv == 0, f"V%bv!=0: V={V} bv={bv}"
         # weights_in_smem trades ~26 regs for SMEM-read latency: loses ~5-7% at
         # N*HV=64/128 (~1 wave) but wins at >=256 (multi-wave, occupancy-bound).

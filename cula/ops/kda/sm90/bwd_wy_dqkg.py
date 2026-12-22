@@ -196,6 +196,29 @@ def smem_load_bf16x8_sw128(raw_ptr: cute.Pointer, row: Int32, col_base: Int32):
     return rmem_t
 
 
+@cute.jit
+def smem_load_bf16x8_sw64(raw_ptr: cute.Pointer, row: Int32, col_base: Int32):
+    """Load 8 consecutive bf16 from SMEM with K_SW64 (Swizzle<2,4,3>) layout.
+    raw_ptr: bf16 SMEM base pointer for one stage
+    row: row index in [0, BK=64)
+    col_base: 8-aligned column index in [0, BV=32)
+    """
+    # For K_SW64 (Swizzle<2,4,3> in bytes) with 32-bf16 (64B) row stride,
+    # source bits [8:7] of the byte offset come from (row >> 1) & 3.
+    swizzled = col_base ^ (((row >> Int32(1)) & Int32(3)) << Int32(3))
+    elem_off = row * Int32(32) + swizzled
+    aligned_ptr = cute.make_ptr(
+        BFloat16,
+        (raw_ptr + elem_off).toint(),
+        cute.AddressSpace.smem,
+        assumed_align=16,
+    )
+    smem_t = cute.make_tensor(aligned_ptr, cute.make_layout((8,), stride=(1,)))
+    rmem_t = cute.make_fragment_like(smem_t)
+    cute.autovec_copy(smem_t, rmem_t)
+    return rmem_t
+
+
 # ── Named barrier IDs ──
 # barrier 0 is reserved by CUDA runtime (sync_threads), do not use.
 BARRIER_DW_READY = 1  # dw stmatrix visible to all MMA warps (128 thr)
@@ -2230,12 +2253,17 @@ class ChunkKdaBwdWyDqkgFusedSM90:
                                 h_dh = cute.make_rmem_tensor((8,), Float32)
                                 for r in cutlass.range_constexpr(NUM_ROWS_PER_THREAD):
                                     row = lane_idx + Int32(r * 32)
-                                    h_vals = smem_load_bf16x8_sw128(sH_raw, row, col_base)
-                                    dh_vals = smem_load_bf16x8_sw128(sDh_raw, row, col_base)
+                                    if cutlass.const_expr(self.BV == 32):
+                                        h_vals = smem_load_bf16x8_sw64(sH_raw, row, col_base)
+                                        dh_vals = smem_load_bf16x8_sw64(sDh_raw, row, col_base)
+                                    else:
+                                        h_vals = smem_load_bf16x8_sw128(sH_raw, row, col_base)
+                                        dh_vals = smem_load_bf16x8_sw128(sDh_raw, row, col_base)
                                     h_dh.store(h_vals.load().to(Float32) * dh_vals.load().to(Float32))
                                     for j in cutlass.range_constexpr(8):
                                         dgk_partials[r] = dgk_partials[r] + h_dh[j]
 
+                            cute.arch.sync_warp()
                             pipeline_load_h.consumer_release(h_release_cs)
                             h_release_cs.advance()
                             pipeline_load_dh.consumer_release(dh_cs)
@@ -2311,9 +2339,7 @@ class ChunkKdaBwdWyDqkgFusedSM90:
 
                         # ── Part 1: regular TMA store (even stage) ──
                         sDg_cur = sDg_staged[(None, None, dg_ready_cs.index)]
-                        tOsDg_f32 = epi_thr_copy_f32.partition_S(sDg_cur)
                         tOcDg_f32 = epi_thr_copy_f32.partition_S(cEpi_f32)
-                        tOrDg_f32 = cute.make_fragment_like(tOsDg_f32, self.acc_dtype)
                         sDg_cur_for_tma = cute.zipped_divide(sDg_cur, self.epi_tile)
                         bSG_sDg, bSG_gDg = cpasync.tma_partition(
                             tma_atom_dg,
@@ -2333,8 +2359,13 @@ class ChunkKdaBwdWyDqkgFusedSM90:
                                     bSG_gDg[(None, gmem_coord)],
                                 )
                                 cute.arch.cp_async_bulk_commit_group()
-                                cute.arch.cp_async_bulk_wait_group(0, read=True)
+                                # Wait for GMEM visibility (read=False) so Part 2's TMA reduce_add
+                                # cannot race with Part 1's overwriting TMA store to the same addresses.
+                                cute.arch.cp_async_bulk_wait_group(0, read=False)
                             else:
+                                sDg_epi = cute.local_tile(sDg_cur, self.epi_tile, (0, epi_idx))
+                                tOsDg_f32 = epi_thr_copy_f32.partition_S(sDg_epi)
+                                tOrDg_f32 = cute.make_fragment_like(tOsDg_f32, self.acc_dtype)
                                 gmem_col_base = k_iter * Int32(BK) + epi_idx * Int32(32)
                                 copy_partial_epi_tile_gmem_f32(
                                     gmem_tiled_copy_epi_f32,
@@ -2350,6 +2381,7 @@ class ChunkKdaBwdWyDqkgFusedSM90:
                                     gmem_col_base,
                                     sub_seq_len,
                                 )
+                        cute.arch.sync_warp()
                         pipeline_dg_ready.consumer_release(dg_ready_cs)
                         dg_ready_cs.advance()
 
@@ -2365,10 +2397,10 @@ class ChunkKdaBwdWyDqkgFusedSM90:
                         )
 
                         pipeline_dg_ready.consumer_wait(dg_ready_cs)
-                        if chunk_row_base + Int32(BT) <= T:
-                            # For ragged but physically in-bounds chunks, OOB
-                            # rows were zeroed before the SMEM write, so full
-                            # tile reduce_add is a no-op for invalid rows.
+                        if sub_seq_len == Int32(BT):
+                            # Only full chunks may use 64-row TMA reduce_add: ragged chunks
+                            # wrote Part 1 via generic st.global and rows >= sub_seq_len may
+                            # belong to the next packed sequence written by another CTA.
                             for epi_idx in cutlass.range_constexpr(self.num_epi_tiles):
                                 gmem_coord = epi_tile_layout_dg.get_hier_coord(epi_idx)
                                 cute.copy(
@@ -2379,8 +2411,8 @@ class ChunkKdaBwdWyDqkgFusedSM90:
                                 cute.arch.cp_async_bulk_commit_group()
                                 cute.arch.cp_async_bulk_wait_group(0, read=True)
                         else:
-                            # Tail chunks cannot use a full 64-row TMA reduce_add:
-                            # the physical packed buffer may end before the tile does.
+                            # Ragged / tail chunks use per-thread generic-proxy load-add-store,
+                            # matching Part 1's proxy and exact lane ownership.
                             for epi_idx in cutlass.range_constexpr(self.num_epi_tiles):
                                 gmem_col_base = k_iter * Int32(BK) + epi_idx * Int32(32)
                                 smem_col_base = epi_idx * Int32(32)
@@ -2403,6 +2435,7 @@ class ChunkKdaBwdWyDqkgFusedSM90:
                                         )
                                         out_f32 = old_f32 + add_f32
                                         gmem_store_f32x4(gmem_addr, out_f32)
+                        cute.arch.sync_warp()
                         pipeline_dg_ready.consumer_release(dg_ready_cs)
                         dg_ready_cs.advance()
 
@@ -3494,8 +3527,10 @@ def _get_compiled_bwd_wy(
     bk: int = 32,
     bv: int = 64,
     min_occupancy: int = 2,
+    device: torch.device | None = None,
 ):
-    key = (H, K, V, scale, chunk_size, beta_dtype, USE_FAST_MATH, bk, bv, min_occupancy)
+    device_index = device.index if (device is not None and device.index is not None) else 0
+    key = (device_index, H, K, V, scale, chunk_size, beta_dtype, USE_FAST_MATH, bk, bv, min_occupancy)
     if key not in _bwd_wy_kernel_cache:
         _bwd_wy_kernel_cache[key] = _compile_bwd_wy_variant(
             H,
@@ -3593,31 +3628,34 @@ def chunk_kda_bwd_wy_dqkg_fused(
         A = A.reshape(1, T_total, H, BT)
         beta = beta.reshape(1, T_total, H)
 
-    compiled_fn = _get_compiled_bwd_wy(H, K, V, scale, chunk_size, beta.dtype, bk=bk, bv=bv, min_occupancy=min_occupancy)
+    with torch.cuda.device(device):
+        compiled_fn = _get_compiled_bwd_wy(
+            H, K, V, scale, chunk_size, beta.dtype, bk=bk, bv=bv, min_occupancy=min_occupancy, device=device
+        )
 
-    compiled_fn(
-        do,
-        h,
-        v_new,
-        dh,
-        g,
-        q,
-        k,
-        dq,
-        dk,
-        dg,
-        dv,
-        v,
-        A,
-        dA,
-        dv_out,
-        db,
-        beta,
-        cu_seqlens,
-        chunk_indices,
-        ps,
-        Int32(total_nt_val),
-    )
+        compiled_fn(
+            do,
+            h,
+            v_new,
+            dh,
+            g,
+            q,
+            k,
+            dq,
+            dk,
+            dg,
+            dv,
+            v,
+            A,
+            dA,
+            dv_out,
+            db,
+            beta,
+            cu_seqlens,
+            chunk_indices,
+            ps,
+            Int32(total_nt_val),
+        )
 
     if B != 1:
         dq = dq.reshape(B, T, H, K)

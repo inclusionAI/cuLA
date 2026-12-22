@@ -564,8 +564,8 @@ def k2_kernel(
                     ii: cutlass.Constexpr[int] = i
                     old = cutlass.Float32(state_frag_blk[ii]) * gt_frag_blk[ii]
                     tCsState_blk[ii] = cutlass.BFloat16(old + tCrUpd_blk[ii])
-            cute.arch.barrier(barrier_id=1, number_of_threads=128)
             cute.arch.fence_view_async_shared()
+            cute.arch.barrier(barrier_id=1, number_of_threads=128)
             if warp_idx == 0:
                 with cute.arch.elect_one():
                     cute.arch.mbarrier_arrive(sMbarSF_ptr + s_out)
@@ -821,8 +821,8 @@ def _compile_k2(H, has_initial_state, has_final_state, state_transposed, v_is_va
     )
 
 
-def _get_compiled_k2(H, has_initial_state, has_final_state, state_transposed, v_is_varlen):
-    key = (H, has_initial_state, has_final_state, state_transposed, v_is_varlen)
+def _get_compiled_k2(device_index, H, has_initial_state, has_final_state, state_transposed, v_is_varlen):
+    key = (device_index, H, has_initial_state, has_final_state, state_transposed, v_is_varlen)
     cached = _k2_kernel_cache.get(key)
     if cached is None:
         cached = _compile_k2(H, has_initial_state, has_final_state, state_transposed, v_is_varlen)
@@ -830,8 +830,8 @@ def _get_compiled_k2(H, has_initial_state, has_final_state, state_transposed, v_
     return cached
 
 
-def _get_current_custream():
-    stream_ptr = int(torch.cuda.current_stream().cuda_stream)
+def _get_current_custream(device: torch.device | None = None):
+    stream_ptr = int(torch.cuda.current_stream(device).cuda_stream)
     cached = _CU_STREAM_CACHE.get(stream_ptr)
     if cached is not None:
         return cached
@@ -957,37 +957,41 @@ def launch_k2(
     if seq_order is None:
         seq_order = _get_identity_order(N_seqs, v.device)
 
-    compiled_fn = _get_compiled_k2(
-        H,
-        has_initial_state_flag,
-        has_final_state_flag,
-        state_transposed,
-        v_is_varlen,
-    )
-    stream = _get_current_custream()
-    # tvm-ffi launch: torch tensors pass straight through with NO shape/dtype
-    # validation of the positional args. TMA descriptors are (re)built inside
-    # run_k2 from the dynamic Int32 dims every launch, so one compiled kernel
-    # serves all shapes.
-    compiled_fn(
-        v.view(V_T_total, H, D),
-        beta,
-        ws_qd,
-        ws_kd,
-        ws_kr,
-        ws_gt,
-        ws_inv,
-        ws_mqk,
-        out.view(O_T_total, H, D),
-        cu_seqlens_tiles,
-        seq_order,
-        initial_state_fp32,
-        final_state_fp32,
-        v_tile_starts,
-        v_tile_actual_lens,
-        total_tiles,
-        O_T_total,
-        V_T_total,
-        N_seqs,
-        stream,
-    )
+    device = v.device
+    device_index = device.index if device.index is not None else 0
+    with torch.cuda.device(device):
+        compiled_fn = _get_compiled_k2(
+            device_index,
+            H,
+            has_initial_state_flag,
+            has_final_state_flag,
+            state_transposed,
+            v_is_varlen,
+        )
+        stream = _get_current_custream(device)
+        # tvm-ffi launch: torch tensors pass straight through with NO shape/dtype
+        # validation of the positional args. TMA descriptors are (re)built inside
+        # run_k2 from the dynamic Int32 dims every launch, so one compiled kernel
+        # serves all shapes.
+        compiled_fn(
+            v.view(V_T_total, H, D),
+            beta,
+            ws_qd,
+            ws_kd,
+            ws_kr,
+            ws_gt,
+            ws_inv,
+            ws_mqk,
+            out.view(O_T_total, H, D),
+            cu_seqlens_tiles,
+            seq_order,
+            initial_state_fp32,
+            final_state_fp32,
+            v_tile_starts,
+            v_tile_actual_lens,
+            total_tiles,
+            O_T_total,
+            V_T_total,
+            N_seqs,
+            stream,
+        )

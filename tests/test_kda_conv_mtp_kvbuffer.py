@@ -10,6 +10,7 @@ from cula.ops import kda_conv_decode_mtp_kvbuffer
 from cula.ops.kda.decode.mtp_kvbuffer import (
     kda_decode_mtp_tensor_core_kvbuffer,
     kda_flush_kvbuffer,
+    kda_flush_kvbuffer_all_layers,
 )
 
 pytestmark = pytest.mark.cula_slow
@@ -254,6 +255,44 @@ def test_fused_kvbuffer_flush_compatible(accept_mode):
     kda_flush_kvbuffer(base_state, inp["cache_indices"], *base_bufs, accept_len=accept_len)
     kda_flush_kvbuffer(fused_state, inp["cache_indices"], *fused_bufs, accept_len=accept_len)
     torch.testing.assert_close(fused_state, base_state, atol=1e-3, rtol=2e-3)
+
+
+@pytest.mark.cula_fast
+def test_flush_all_layers_strided_views():
+    torch.manual_seed(71)
+    layers, pool, T, HV, v_dim = 2, 4, 3, 2, 8
+    slots = torch.tensor([3, 1], device="cuda", dtype=torch.int32)
+    lengths = torch.tensor([1, T], device="cuda", dtype=torch.int32)
+    # Vary each static layout independently, then exercise scalar copies.
+    for padded in (None, "state", "d", "k", "g", "interleaved"):
+        step = 2 if padded == "interleaved" else 1
+        pad = 4 if padded == "state" else 0
+        backing = torch.randn(layers, pool, HV, v_dim, K * step + pad, device="cuda")
+        state = backing[..., pad::step]
+        expected = backing.clone()
+
+        def scratch(name, width):
+            offset = 4 if name == padded else 0
+            return torch.rand(layers, pool, T, HV, width * step + offset, device="cuda")[..., offset::step]
+
+        d, k, g = scratch("d", v_dim), scratch("k", K), scratch("g", K)
+        for n, (slot, length) in enumerate(((3, 1), (1, T))):
+            dst = expected[:, slot, :, :, pad::step]
+            for t in range(length):
+                dst.mul_(g[:, n, t].unsqueeze(-2)).add_(d[:, n, t].unsqueeze(-1) * k[:, n, t].unsqueeze(-2))
+
+        result = kda_flush_kvbuffer_all_layers(state, slots, d, k, g, lengths)
+        assert result is state
+        # Includes unused slots and the padding before each live state row.
+        torch.testing.assert_close(backing, expected)
+
+
+def test_flush_all_layers_rejects_overlapping_state():
+    state = torch.zeros(1, 2, 2, 8, K, device="cuda").expand(2, -1, -1, -1, -1)
+    slots = torch.tensor([1], device="cuda", dtype=torch.int32)
+    k = torch.zeros(2, 1, 1, 2, K, device="cuda")
+    with pytest.raises(ValueError, match="non-overlapping"):
+        kda_flush_kvbuffer_all_layers(state, slots, k[..., :8], k, k, 1)
 
 
 def test_fused_requires_complete_ubuffer_triplet():

@@ -6,14 +6,15 @@ import os
 import pytest
 import torch
 
-from cula.ops.kda.sm100.recompute_wu import recompute_w_u_from_preprocessed, recompute_w_u_fwd
+from cula.ops.kda.sm100.recompute_wu import _uniform_problem, recompute_w_u_from_preprocessed, recompute_w_u_fwd
+from cula.utils import is_blackwell
 
 pytestmark = pytest.mark.cula_slow
 
 
 def _requires_sm100():
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
-        pytest.skip("SM100 CUDA device required")
+    if not torch.cuda.is_available() or not is_blackwell():
+        pytest.skip("SM100 or SM103 CUDA device required")
 
 
 @pytest.mark.parametrize("beta_dtype", [torch.float32, torch.bfloat16])
@@ -57,6 +58,35 @@ def test_recompute_wu_uneven_tail_beta_load_is_in_bounds(beta_dtype):
     assert qg is None
     for output in (w, u, kg):
         assert torch.isfinite(output).all()
+
+
+@pytest.mark.cula_fast
+def test_uniform_layout_requires_complete_unpadded_sequences():
+    offsets = torch.tensor([0, 64, 128], dtype=torch.int32)
+    assert _uniform_problem(offsets, 128) == (2, 64)
+    assert _uniform_problem(offsets, 192) is None
+    offsets[1] = 63
+    assert _uniform_problem(offsets, 128) is None
+    assert _uniform_problem(torch.tensor([1, 65]), 65) is None
+    assert _uniform_problem(torch.tensor([0, 0]), 0) is None
+
+
+@pytest.mark.sm100_only
+@pytest.mark.cula_fast
+@pytest.mark.parametrize("shape", [(64,), (1, 128), (2, 64)])
+@torch.inference_mode()
+def test_recompute_packed_inference_offsets(shape):
+    k = torch.randn(*shape, 2, 128, device="cuda", dtype=torch.bfloat16)
+    v = torch.randn_like(k)
+    beta = torch.ones(k.shape[:-1], device="cuda")
+    gate = torch.zeros_like(k, dtype=torch.float32)
+    sequences = k.numel() // (64 * 2 * 128)
+    a = torch.eye(64, device="cuda", dtype=k.dtype)[:, None, :].repeat(sequences, 2, 1).reshape(*shape, 2, 64)
+    cu = torch.arange(sequences + 1, device="cuda", dtype=torch.int32) * 64
+    w, u, qg, _ = recompute_w_u_fwd(k, v, beta, a, gate, cu_seqlens=cu, q=k)
+    torch.testing.assert_close(qg, k, atol=0, rtol=0)
+    torch.testing.assert_close(w, k, atol=0, rtol=0)
+    torch.testing.assert_close(u, v, atol=0, rtol=0)
 
 
 @pytest.mark.cula_fast

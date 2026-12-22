@@ -317,7 +317,7 @@ def linear_attention_state_update_kvbuffer(
     h0_view = s.view(pool_size * HV, V, K)
 
     if "compiled" not in cache:
-        stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+        stream = cuda.CUstream(torch.cuda.current_stream(k_buf.device).cuda_stream)
         compiled = cute.compile(
             run_la_state_update_kernel,
             from_dlpack(h0_view, assumed_align=16),
@@ -342,7 +342,7 @@ def linear_attention_state_update_kvbuffer(
         cache["compiled"] = compiled
 
     compiled = cache["compiled"]
-    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    stream = cuda.CUstream(torch.cuda.current_stream(k_buf.device).cuda_stream)
     compiled(
         h0_view,
         decay_scales,
@@ -628,7 +628,7 @@ def linear_attention_state_update_kvbuffer_fused(
         cache["compiled"] = compiled
 
     compiled = cache["compiled"]
-    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    stream = cuda.CUstream(torch.cuda.current_stream(k_buf.device).cuda_stream)
     compiled(
         h0_view,
         decay_scales,

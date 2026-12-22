@@ -280,6 +280,11 @@ def _try_fast_dense_decode(
         use_small_batch and dense_small_hv_parallel_head_threshold >= H and N <= DENSE_SMALL_HV_PARALLEL_MAX_N
     )
     num_blocks_per_state_small = _select_small_blocks_per_state(N, H, HV, V)
+    if use_small_batch:
+        assert (V // TILE_V_SMALL) % num_blocks_per_state_small == 0, (
+            f"V // TILE_V_SMALL ({V // TILE_V_SMALL}) must be divisible by "
+            f"num_blocks_per_state_small ({num_blocks_per_state_small})"
+        )
 
     compiled_kernel = _get_compiled_kernel(
         N,
@@ -503,6 +508,11 @@ def _try_fast_dense_packed_decode(
             use_small_batch and dense_small_hv_parallel_head_threshold >= H and N <= DENSE_SMALL_HV_PARALLEL_MAX_N
         )
     num_blocks_per_state_small = _select_small_blocks_per_state(N, H, HV, V)
+    if use_small_batch:
+        assert (V // TILE_V_SMALL) % num_blocks_per_state_small == 0, (
+            f"V // TILE_V_SMALL ({V // TILE_V_SMALL}) must be divisible by "
+            f"num_blocks_per_state_small ({num_blocks_per_state_small})"
+        )
 
     compiled_kernel = _get_compiled_packed_kernel(
         N,
@@ -2880,6 +2890,11 @@ def kda_packed_decode(
             use_small_batch and dense_small_hv_parallel_head_threshold >= H and N <= DENSE_SMALL_HV_PARALLEL_MAX_N
         )
     num_blocks_per_state_small = _select_small_blocks_per_state(N, H, HV, V)
+    if use_small_batch:
+        assert (V // TILE_V_SMALL) % num_blocks_per_state_small == 0, (
+            f"V // TILE_V_SMALL ({V // TILE_V_SMALL}) must be divisible by "
+            f"num_blocks_per_state_small ({num_blocks_per_state_small})"
+        )
 
     compiled_kernel = _get_compiled_packed_kernel(
         N,

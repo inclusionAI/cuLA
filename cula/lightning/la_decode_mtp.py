@@ -515,6 +515,8 @@ def linear_attention_decode_mtp(
     """
     B, T_q, H, K = q.shape
     assert T_q == T, f"q.shape[1]={T_q} doesn't match T={T}"
+    if K != 128:
+        raise ValueError(f"linear_attention_decode_mtp requires K == 128, got {K}")
     _, _, HV, V = v.shape
     pool_size = s.shape[0]
     if q.dtype != torch.float32 or k.dtype != torch.float32 or v.dtype != torch.float32:
@@ -548,7 +550,7 @@ def linear_attention_decode_mtp(
     h0_view = s.view(pool_size * HV, V, K)
 
     if "compiled" not in cache:
-        stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+        stream = cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
 
         compiled = cute.compile(
             run_la_verify_kernel_mtp,
@@ -581,7 +583,7 @@ def linear_attention_decode_mtp(
         cache["compiled"] = compiled
 
     compiled = cache["compiled"]
-    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    stream = cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
     compiled(
         h0_view,
         intermediate_states,

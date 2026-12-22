@@ -32,6 +32,7 @@ from cutlass.cute.typing import Float32, Int32, Int64
 
 from cula.ops.kda.index import prepare_chunk_indices, prepare_lens, single_entry_tensor_cache
 from cula.ops.kda.sm100.policy import sm100_intracard_cp_decision
+from cula.ops.sm100.ptx import tcgen05_fence_after, tcgen05_fence_before
 from cula.utils import USE_FAST_MATH, assert_blackwell, get_device_sm_count
 
 COMPILE_OPTIONS = "--enable-tvm-ffi --generate-line-info --ptxas-options '--verbose'"
@@ -1091,7 +1092,9 @@ class ChunkDeltaRuleFwdH:
                     state_h = state_smem_C.wait_and_advance()
                     w_h = load_w_C.wait_and_advance()
 
+                    # Order both the incoming state and the recycled accumulator before MMA.
                     wh_h = wh_done_P.acquire_and_advance()
+                    tcgen05_fence_after()
                     for kp in cutlass.range(cute.size(tCrW, mode=[2]), unroll_full=True):
                         wh_tiled_mma.set(tcgen05.Field.ACCUMULATE, cutlass.Boolean(kp != 0))
                         cute.gemm(
@@ -1110,6 +1113,7 @@ class ChunkDeltaRuleFwdH:
                     kt_h = load_kt_C.wait_and_advance()
 
                     kv_h = kv_done_P.acquire_and_advance()
+                    tcgen05_fence_after()
                     for kp in cutlass.range(cute.size(tCrKt, mode=[2]), unroll_full=True):
                         # Always ACCUMULATE=False: we only compute the update term
                         kv_tiled_mma.set(tcgen05.Field.ACCUMULATE, cutlass.Boolean(kp != 0))
@@ -1285,6 +1289,7 @@ class ChunkDeltaRuleFwdH:
                     for ei in cutlass.range(cute.size(tTR_rKV), unroll_full=True):
                         v_coord, k_coord = tTR_cM_h[ei]
                         tTR_rKV[ei] = sH0[(k_coord, v_coord, 0)]
+                    cute.arch.sync_warp()
                     h0_h.release()
                 else:
                     for ei in cutlass.range(cute.size(tTR_rKV), unroll_full=True):
@@ -1314,8 +1319,10 @@ class ChunkDeltaRuleFwdH:
                     # R2T h state → TMEM (triggers WH MMA — zero-copy A operand)
                     tRT_rState.store(h_vec_bf16)
                     state_h = state_smem_P.acquire_and_advance()
+                    tcgen05_fence_after()
                     cute.copy(tiled_r2t_state, tRT_rState, tRT_tState[(None, None, None, None, 0)])
                     cute.arch.fence_view_async_tmem_store()
+                    tcgen05_fence_before()
                     state_h.commit()  # WH MMA can start now!
 
                     # R2S to sH_epi (overlaps with WH MMA)
@@ -1334,15 +1341,18 @@ class ChunkDeltaRuleFwdH:
                     for ei in cutlass.range_constexpr(cute.size(tTR_cM)):
                         v_coord, t_coord = tTR_cM[ei]
                         tTR_rU[ei] = sU_epi[(v_coord, t_coord, u_handle.index)].to(self.acc_dtype)
+                    cute.arch.sync_warp()
                     u_handle.release()
 
                     # ========================================
                     # Phase 2: v_new from WH result → triggers KV MMA
                     # ========================================
                     wh_h = wh_done_C.wait_and_advance()
+                    tcgen05_fence_after()
                     tTR_rWH = cute.make_rmem_tensor(tTR_sWH.shape, self.acc_dtype)
                     cute.copy(tiled_t2r_wh, tTR_tWH[(None, None, None, wh_h.index)], tTR_rWH)
                     cute.arch.fence_view_async_tmem_load()
+                    tcgen05_fence_before()
                     wh_h.release()
 
                     # v_new = u - WH (register-only, no SMEM reads on critical path)
@@ -1367,8 +1377,10 @@ class ChunkDeltaRuleFwdH:
                     tRT_rVnew = cute.make_rmem_tensor(r2t_vnew_shape, self.io_dtype)
                     tRT_rVnew.store(vnew_vec_bf16)
                     vnew_h = vnew_smem_P.acquire_and_advance()
+                    tcgen05_fence_after()
                     cute.copy(tiled_r2t_vnew, tRT_rVnew, tRT_tVnew[(None, None, None, None, 0)])
                     cute.arch.fence_view_async_tmem_store()
+                    tcgen05_fence_before()
                     vnew_h.commit()  # KV MMA starts now!
 
                     # Save v_new to SMEM for TMA store (overlaps with KV MMA)
@@ -1403,15 +1415,21 @@ class ChunkDeltaRuleFwdH:
                         for ei in cutlass.range(cute.size(tTR_rKV), unroll_full=True):
                             v_coord, k_coord = tTR_cM_h[ei]
                             tTR_rKV[ei] = tTR_rKV[ei] * sGK_smem[(k_coord, gk_h.index)]
+                        # Fence generic in-place stores to sGK_smem before TMA G2S reuses the slot,
+                        # and sync lanes before single-lane PipelineTmaAsync.consumer_release.
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.arch.sync_warp()
                         gk_h.release()
 
                     # ========================================
                     # Phase 4: KV update → h
                     # ========================================
                     kv_h = kv_done_C.wait_and_advance()
+                    tcgen05_fence_after()
                     tTR_rUpdate = cute.make_rmem_tensor(tTR_sKV.shape, self.acc_dtype)
                     cute.copy(tiled_t2r_kv, tTR_tKV[(None, None, None, 0)], tTR_rUpdate)
                     cute.arch.fence_view_async_tmem_load()
+                    tcgen05_fence_before()
                     kv_h.release()
 
                     h_vec = tTR_rKV.load()
@@ -2086,7 +2104,9 @@ def chunk_gated_delta_rule_fwd_h(
     assert K_dim == 128, "current kernel only supports 128."
     total_nt = B * NT
 
-    use_g_flag = 1 if g is not None else 0
+    if g is not None:
+        raise NotImplementedError("scalar gate g is not supported in SM100 ChunkDeltaRuleFwdH")
+    use_g_flag = 0
     use_gk_flag = 1 if gk is not None else 0
     use_h0_flag = 1 if initial_state is not None else 0
     store_ht_flag = 1 if output_final_state else 0

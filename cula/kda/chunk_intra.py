@@ -69,6 +69,11 @@ def chunk_kda_fwd_intra(
         and length % (4 * chunk_size) == 0
         and key_dim == 128
         and v.shape[-1] == 128
+        and q.dtype == torch.bfloat16
+        and k.dtype == torch.bfloat16
+        and v.dtype == torch.bfloat16
+        and gk.dtype == torch.float32
+        and beta.dtype in (torch.bfloat16, torch.float32)
     ):
         return chunk_kda_fwd_full_sm100_from_gk(q, k, v, gk, beta, resolved_scale)
 

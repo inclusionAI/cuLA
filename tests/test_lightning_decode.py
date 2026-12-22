@@ -195,6 +195,40 @@ def test_gva_output_vs_torch_ref(B, decay_head_space):
     assert state_rmse / (state_max + 1e-8) < 0.001, f"GVA B={B}: state mismatch"
 
 
+@pytest.mark.cula_fast
+def test_decode_cache_distinguishes_packed_views_and_dtype():
+    # Keep dimensions identical across calls so only the DLPack specialization changes.
+    torch.manual_seed(42)
+    offsets = torch.arange(4, device="cuda", dtype=torch.int32)
+    decay = torch.zeros(4, device="cuda")
+    for dtype, packed in ((torch.bfloat16, False), (torch.bfloat16, True), (torch.float32, False)):
+        q, k, v = torch.randn(4, 3, 4, 128, device="cuda", dtype=dtype).unbind(1)
+        if not packed:
+            q, k, v = q.contiguous(), k.contiguous(), v.contiguous()
+        state = torch.zeros(16, 128, 128, device="cuda")
+        out = torch.empty_like(q, memory_format=torch.contiguous_format)
+        linear_attention_decode(q, k, v, state, out, 1.0, 0, 0, 0, 0, 0, offsets, decay, 128, 128, 128)
+        expected = v.float().unsqueeze(-1) * k.float().unsqueeze(-2)
+        torch.testing.assert_close(state, expected.view_as(state), atol=0, rtol=0)
+        ref = v.float() * (k.float() * q.float()).sum(-1, keepdim=True)
+        torch.testing.assert_close(out.float(), ref, atol=1e-4, rtol=5e-3)
+
+
+@pytest.mark.skipif(not HAS_FLA, reason="fla not available")
+def test_decode_benchmark_reuses_warmed_kernel(monkeypatch):
+    from benchmarks import bench_la_decode_vs_fla as bench
+
+    # Exercise both dispatch paths without running the full timing loop.
+    def run_once(fn):
+        fn()
+        return 1.0
+
+    monkeypatch.setattr(bench, "benchmark_cuda_fn", run_once)
+    result = bench.run_config(B=2, H=2, HV=4, K=128, V=128, layer_idx=12, num_layers=24)
+    assert result["output_relative_rms_error"] < 0.01
+    assert result["state_relative_rms_error"] < 0.001
+
+
 def test_zero_decay():
     """With decay=0, state_new = state_old + k⊗v (no decay applied)."""
     B, H, D = 2, 32, 128
