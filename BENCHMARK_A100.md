@@ -53,6 +53,8 @@ Parity vs FLA on the same inputs: max |o diff| = 9.77e-04, max |ht diff| = 2.27e
 
 Sanitizer on A100-40GB: compute-sanitizer memcheck 0 errors; racecheck 0 hazards in K1 on full dense, dense tail (`T=15`), and packed varlen tail (`cu_seqlens=[0,15,32,63]`) cases. The two warp-level WAR hazards on `sM_bf16` in `_inv_fwd_subst_16` were fixed with `cute.arch.sync_warp()` after each ldmatrix read before the buffer is overwritten.
 
+Final rebase/offset-fix validation on A100-40GB (`29dbe19`): `23 passed` in `tests/test_kda_prefill_sm80.py` plus `tests/test_kda_flashkda_arch.py`, including the `2^31`-element initial/final state boundary test; memcheck 0 errors and racecheck 0 hazards on full dense, dense tail, and packed varlen tail cases.
+
 Intracard CP comparison is not included: no SM80 CP kernel is shipped (the chunk-parallel prototype in `sm80-kda-c2` was correct but slower than the serial K2 path).
 
 To reproduce on an A100-40GB (requires `flash-linear-attention==0.5.0` for the FLA baseline):
