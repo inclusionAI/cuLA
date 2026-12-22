@@ -1,0 +1,35 @@
+benchmarks/bench_la_decode_vs_fla.py
+  s_eaf23f6a63d85e::t_05c629ec6deaa7 32-33,61,186
+tests/test_lightning_decode.py
+  s_eaf23f6a63d85e::t_05c629ec6deaa7 217-231
+cula/ops/kda/decode/mtp_kvbuffer.py
+  s_eaf23f6a63d85e::t_6db3fa8995d739 319-320,322,324,335-336,339,406
+  s_eaf23f6a63d85e::t_bad125563c63fa 385-388,424-428,439-443,458-466
+tests/test_kda_conv_mtp_kvbuffer.py
+  s_eaf23f6a63d85e::t_6db3fa8995d739 266-268,270-271,276,280,288-295
+  s_eaf23f6a63d85e::t_bad125563c63fa 13,260-265,269,272-275,277-279,281-287
+  s_eaf23f6a63d85e::t_2a8515ad9dee60 296-297
+cula/ops/lightning/decode.py
+  s_eaf23f6a63d85e::t_05c629ec6deaa7 594-602,686
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "80eac12fdcfd39a52e75912c9d0c8a6592245292",
+  "prompts": {},
+  "sessions": {
+    "s_eaf23f6a63d85e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28330-ee3a-7f82-8443-e3a2c70d2e53",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "shuyan.ycf <shuyan.ycf@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_05c629ec6deaa7": 8,
+    "t_6db3fa8995d739": 8,
+    "t_bad125563c63fa": 8
+  }
+}
