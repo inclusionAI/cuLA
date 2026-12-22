@@ -177,13 +177,9 @@ def test_kda_prefill_sm80_dense(B, T, H, with_state, final_state):
 def test_kda_prefill_sm80_varlen(cu, H, with_state, final_state):
     cu_t = torch.tensor(cu, dtype=torch.int32, device="cuda")
     total_t = cu[-1]
-    q, k, v, g, beta, A_log, dt_bias, h0 = _make_inputs(
-        1, total_t, H, with_state=with_state, n_state=len(cu) - 1
-    )
+    q, k, v, g, beta, A_log, dt_bias, h0 = _make_inputs(1, total_t, H, with_state=with_state, n_state=len(cu) - 1)
 
-    o_ref, ht_ref = torch_kda_prefill_ref(
-        q, k, v, g, beta, A_log, dt_bias, initial_state=h0, cu_seqlens=cu_t
-    )
+    o_ref, ht_ref = torch_kda_prefill_ref(q, k, v, g, beta, A_log, dt_bias, initial_state=h0, cu_seqlens=cu_t)
     o_k, ht_k = _run(q, k, v, g, beta, A_log, dt_bias, h0, output_final_state=final_state, cu_seqlens=cu_t)
 
     _assert_close("output", o_ref, o_k)
@@ -238,18 +234,42 @@ def test_varlen_inference_tensor_metadata_is_not_stale():
     with torch.inference_mode():
         cu = torch.tensor([0, 16, T], dtype=torch.int32, device="cuda")
         o1, ht1 = kda_prefill(
-            q, k, v, g, beta, A_log=A_log, dt_bias=dt_bias,
-            cu_seqlens=cu, cu_seqlens_cpu=cu.cpu(), **kwargs,
+            q,
+            k,
+            v,
+            g,
+            beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            cu_seqlens=cu,
+            cu_seqlens_cpu=cu.cpu(),
+            **kwargs,
         )
         cu.copy_(torch.tensor([0, 24, T], dtype=torch.int32, device="cuda"))
         o2, ht2 = kda_prefill(
-            q, k, v, g, beta, A_log=A_log, dt_bias=dt_bias,
-            cu_seqlens=cu, cu_seqlens_cpu=cu.cpu(), **kwargs,
+            q,
+            k,
+            v,
+            g,
+            beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            cu_seqlens=cu,
+            cu_seqlens_cpu=cu.cpu(),
+            **kwargs,
         )
         fresh = torch.tensor([0, 24, T], dtype=torch.int32, device="cuda")
         o3, ht3 = kda_prefill(
-            q, k, v, g, beta, A_log=A_log, dt_bias=dt_bias,
-            cu_seqlens=fresh, cu_seqlens_cpu=fresh.cpu(), **kwargs,
+            q,
+            k,
+            v,
+            g,
+            beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            cu_seqlens=fresh,
+            cu_seqlens_cpu=fresh.cpu(),
+            **kwargs,
         )
         torch.cuda.synchronize()
     _assert_close("mutated inference o", o3, o2)
@@ -263,9 +283,18 @@ def test_rejects_misaligned_input_views():
     q_misaligned = flat[1:].view_as(q)
     with pytest.raises(ValueError, match="16-byte aligned"):
         kda_prefill(
-            q_misaligned, k, v, g, beta, A_log=A_log, dt_bias=dt_bias,
-            initial_state=None, output_final_state=False,
-            use_beta_sigmoid_in_kernel=True, safe_gate=True, lower_bound=-5.0,
+            q_misaligned,
+            k,
+            v,
+            g,
+            beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            initial_state=None,
+            output_final_state=False,
+            use_beta_sigmoid_in_kernel=True,
+            safe_gate=True,
+            lower_bound=-5.0,
         )
 
 
@@ -283,12 +312,46 @@ def test_dense_tail_padding_excludes_padded_rows_from_gate():
 
     _, h_dense = _run(q, k, v, g, beta, A_log, dt_bias, h0, output_final_state=True)
     cu = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
-    _, h_packed = _run(
-        q, k, v, g, beta, A_log, dt_bias, h0, output_final_state=True, cu_seqlens=cu
-    )
+    _, h_packed = _run(q, k, v, g, beta, A_log, dt_bias, h0, output_final_state=True, cu_seqlens=cu)
     expected = torch.full_like(h0, 0.0820849986238988)
     _assert_close("dense tail vs packed state", h_packed, h_dense, atol=1e-4, rtol=1e-4)
     _assert_close("dense tail state vs exp(-2.5)", expected, h_dense, atol=1e-4, rtol=1e-4)
+
+
+def test_state_offsets_survive_2gib_boundary():
+    """icavan P1: K2 state reads/writes must use 64-bit offsets around 2^31."""
+    if torch.cuda.get_device_properties(0).total_memory < 24 * 1024**3:
+        pytest.skip("boundary test requires >=24 GiB GPU memory")
+
+    N, T, H = 2049, 1, 64
+    assert N * H * D * D > 2**31
+    q = torch.zeros(N, T, H, D, dtype=torch.bfloat16, device="cuda")
+    k = torch.zeros(N, T, H, D, dtype=torch.bfloat16, device="cuda")
+    v = torch.zeros(N, T, H, D, dtype=torch.bfloat16, device="cuda")
+    g = torch.zeros(N, T, H, D, dtype=torch.bfloat16, device="cuda")
+    beta = torch.zeros(N, T, H, dtype=torch.bfloat16, device="cuda")
+    A_log = torch.zeros(H, dtype=torch.float32, device="cuda")
+    dt_bias = torch.zeros(H, D, dtype=torch.float32, device="cuda")
+
+    h0 = torch.zeros(N, H, D, D, dtype=torch.float32, device="cuda")
+    samples = [
+        ((0, 0, 0, 0), 2.0),
+        ((2048, 0, 0, 0), 1.5),
+        ((2048, 0, D - 1, D - 1), 0.5),
+        ((2048, H - 1, D - 1, D - 1), 0.25),
+        ((2048, 0, 1, 0), 0.0),
+    ]
+    for idx, value in samples:
+        h0[idx] = value
+
+    _, ht = _run(q, k, v, g, beta, A_log, dt_bias, h0, output_final_state=True)
+    decay = float(torch.exp(torch.tensor(-2.5, dtype=torch.float64)))
+    for idx, value in samples:
+        actual = ht[idx].item()
+        expected = value * decay
+        assert abs(actual - expected) <= 1e-4 + 1e-3 * abs(expected), (
+            f"boundary sample {idx}: actual={actual}, expected={expected}"
+        )
 
 
 def test_long_context_fp32_state_accumulator_preserves_decay():
@@ -324,6 +387,14 @@ def test_rejects_invalid_varlen_offsets_before_expansion(cu, match):
     cu_t = torch.tensor(cu, dtype=torch.int32, device="cuda")
     with pytest.raises(ValueError, match=match):
         _run(
-            q, k, v, g, beta, A_log, dt_bias, None,
-            output_final_state=False, cu_seqlens=cu_t,
+            q,
+            k,
+            v,
+            g,
+            beta,
+            A_log,
+            dt_bias,
+            None,
+            output_final_state=False,
+            cu_seqlens=cu_t,
         )

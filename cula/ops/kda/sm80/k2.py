@@ -123,18 +123,21 @@ def k2_kernel(
 
     # Load initial_state -> sState_acc[K_in, V_local]
     if has_initial_state:
-        state_base = cutlass.Int32(seq_idx) * cutlass.Int32(H * D * D) + cutlass.Int32(head_idx) * cutlass.Int32(D * D)
+        # Promote before multiplying: N*H*D*D exceeds signed 32-bit around
+        # 2,049 one-token sequences at H=64, D=128 (~8 GiB FP32 state).
+        state_base = cutlass.Int64(seq_idx) * cutlass.Int64(H * D * D) + cutlass.Int64(head_idx) * cutlass.Int64(D * D)
+        v0_i64 = cutlass.Int64(v0)
         if state_transposed:
             if tidx < V_TILE:
                 for k_in in cutlass.range_constexpr(D):
                     sState_acc[k_in, tidx] = cutlass.Float32(
-                        initial_state_g[state_base + cutlass.Int32(k_in * D) + v0 + cutlass.Int32(tidx)]
+                        initial_state_g[state_base + cutlass.Int64(k_in * D) + v0_i64 + cutlass.Int64(tidx)]
                     )
         else:
             if tidx < D:
                 for v_l in cutlass.range_constexpr(V_TILE):
                     sState_acc[tidx, v_l] = cutlass.Float32(
-                        initial_state_g[state_base + cutlass.Int32((v0 + cutlass.Int32(v_l)) * D) + cutlass.Int32(tidx)]
+                        initial_state_g[state_base + (v0_i64 + cutlass.Int64(v_l)) * cutlass.Int64(D) + cutlass.Int64(tidx)]
                     )
     else:
         if tidx < D:
@@ -248,12 +251,7 @@ def k2_kernel(
                 row_v = tidx // THR_PER_ROW
                 c_off = v0 + (tidx % THR_PER_ROW) * 8
                 v_src = cute.make_tensor(
-                    (
-                        v.iterator
-                        + (ts + row_v) * cutlass.Int32(H * D)
-                        + head_idx * cutlass.Int32(D)
-                        + c_off
-                    ).align(16),
+                    (v.iterator + (ts + row_v) * cutlass.Int32(H * D) + head_idx * cutlass.Int32(D) + c_off).align(16),
                     vec8_layout,
                 )
                 v_dst = cute.make_tensor(
@@ -396,18 +394,19 @@ def k2_kernel(
         cute.arch.barrier()
 
     if has_final_state:
-        state_base_f = cutlass.Int32(seq_idx) * cutlass.Int32(H * D * D) + cutlass.Int32(head_idx) * cutlass.Int32(D * D)
+        state_base_f = cutlass.Int64(seq_idx) * cutlass.Int64(H * D * D) + cutlass.Int64(head_idx) * cutlass.Int64(D * D)
+        v0_i64_f = cutlass.Int64(v0)
         if state_transposed:
             if tidx < V_TILE:
                 for k_in in cutlass.range_constexpr(D):
-                    final_state_g[state_base_f + cutlass.Int32(k_in * D) + v0 + cutlass.Int32(tidx)] = cutlass.Float32(
+                    final_state_g[state_base_f + cutlass.Int64(k_in * D) + v0_i64_f + cutlass.Int64(tidx)] = cutlass.Float32(
                         sState_acc[k_in, tidx]
                     )
         else:
             if tidx < D:
                 for v_l in cutlass.range_constexpr(V_TILE):
-                    final_state_g[state_base_f + cutlass.Int32((v0 + cutlass.Int32(v_l)) * D) + cutlass.Int32(tidx)] = cutlass.Float32(
-                        sState_acc[tidx, v_l]
+                    final_state_g[state_base_f + (v0_i64_f + cutlass.Int64(v_l)) * cutlass.Int64(D) + cutlass.Int64(tidx)] = (
+                        cutlass.Float32(sState_acc[tidx, v_l])
                     )
 
 
@@ -507,8 +506,8 @@ def _compile_k2(H, has_initial_state, has_final_state, state_transposed, v_is_va
     sym_so = cute.sym_int()  # seq_order (N) — own sym: length differs from cu_seqlens_tiles
     # init/final need separate syms: their runtime sizes differ when one is
     # the 1-element dummy, and tvm-ffi binds each sym to one value.
-    sym_sti = cute.sym_int()  # initial state flat (N*H*D*D or 1)
-    sym_stf = cute.sym_int()  # final state flat (N*H*D*D or 1)
+    sym_sti = cute.sym_int64()  # initial state flat (N*H*D*D or 1)
+    sym_stf = cute.sym_int64()  # final state flat (N*H*D*D or 1)
     sym_vs = cute.sym_int()  # v_tile_starts (total_tiles or 1)
     sym_va = cute.sym_int()  # v_tile_actual_lens (total_tiles or 1)
 

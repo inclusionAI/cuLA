@@ -24,7 +24,9 @@ class KernelSpec:
 
 
 _KERNELS = (
-    KernelSpec("kda_prefill", "kda", "operator", ("sm80", "sm90", "sm100", "sm103"), "stable", "Forward-only FlashKDA prefill."),
+    KernelSpec(
+        "kda_prefill", "kda", "operator", ("sm80", "sm90", "sm100", "sm103"), "stable", "Forward-only FlashKDA prefill."
+    ),
     KernelSpec("kda_decode", "kda", "operator", ("sm80", "sm90+"), "stable", "Single-token and packed recurrent decode."),
     KernelSpec("kda_packed_decode", "kda", "operator", ("sm80", "sm90+"), "stable", "Packed recurrent decode."),
     KernelSpec("kda_decode_mtp", "kda", "operator", ("sm90+",), "specialized", "Multi-token prediction verify/decode."),

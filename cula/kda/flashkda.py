@@ -1,22 +1,22 @@
 # Copyright 2025-2026 Ant Group Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""SM90/SM100 KDA prefill wrapper for the two-kernel K1+K2 CuTeDSL path."""
+"""SM80/SM90/SM100 KDA prefill wrapper for the two-kernel K1+K2 CuTeDSL path."""
 
 from typing import Literal
 
 import torch
 from torch.amp import custom_bwd, custom_fwd
 
+from cula._device import get_device_sm
 from cula.kda._flashkda_arch import assert_flashkda_supported
 from cula.ops.kda.cp_mode import CPMode
 from cula.ops.kda.sm90.cp.plan import plan_prefill
 
 
 def _fwd_for_device(device: torch.device):
-    """Return (is_sm80, fwd_module); the sm80 import stays lazy so the module
-    collects even before the SM80 K2 kernel lands."""
-    if torch.cuda.get_device_capability(device)[0] == 8:
+    """Return (is_sm80, fwd_module); keep the SM80 import lazy."""
+    if get_device_sm(device) // 10 == 8:
         from cula.ops.kda.sm80 import fwd
 
         return True, fwd
@@ -127,7 +127,9 @@ class HopperChunkKDAFunction(torch.autograd.Function):
             beta = _beta_logits_bf16(beta)
 
         is_sm80, fwd = _fwd_for_device(q.device)
-        problem = fwd._validate_inputs(q, k, v, g, beta, A_log, dt_bias, initial_state, final_state, cu_seqlens, cu_seqlens_cpu)
+        problem = fwd._validate_inputs(
+            q, k, v, g, beta, A_log, dt_bias, initial_state, final_state, cu_seqlens, cu_seqlens_cpu
+        )
         fwd._validate_launch_options(q, out, lower_bound, True)
         if is_sm80:
             if use_intracard_cp is CPMode.FORCE:
@@ -212,8 +214,8 @@ def cula_kda_prefill(
     **kwargs,
 ):
     r"""
-    SM90/SM100 KDA forward prefill using the SM90-derived CuTeDSL two-kernel
-    pipeline.
+    SM80/SM90/SM100 KDA forward prefill using the SM80 K1+K2 or SM90-derived
+    CuTeDSL two-kernel pipeline.
 
     Gate preprocessing (A_log, dt_bias, lower_bound) and L2-norm are handled
     internally by the K1 kernel. This CuTeDSL path supports only the safe

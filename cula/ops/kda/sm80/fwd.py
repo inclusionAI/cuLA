@@ -321,9 +321,7 @@ def _get_or_build_varlen_metadata(
     if cu_values[0] != 0:
         raise ValueError("cu_seqlens must start at 0")
     if expected_total is not None and cu_values[-1] != expected_total:
-        raise ValueError(
-            f"cu_seqlens[-1] must equal packed T={expected_total}, got {cu_values[-1]}"
-        )
+        raise ValueError(f"cu_seqlens[-1] must equal packed T={expected_total}, got {cu_values[-1]}")
     seq_lens = tuple(cu_values[i + 1] - cu_values[i] for i in range(len(cu_values) - 1))
     if any(sl <= 0 for sl in seq_lens):
         raise ValueError(f"all variable-length sequences must be non-empty, got seq_lens={seq_lens}")
