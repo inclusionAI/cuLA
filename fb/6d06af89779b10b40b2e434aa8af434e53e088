@@ -1,0 +1,106 @@
+cula/ops/kda/sm90/k2.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 568,824-825,833-834,960-997
+cula/ops/kda/sm100/akk_inv_tf32.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 27,394-401,403,498,508,521-533,570-573,579,588-605
+tests/test_kda_sm100_intra_fused_cutedsl.py
+  s_eaf23f6a63d85e::t_5cde28f853b00b 10,16-17
+cula/ops/kda/sm100/cp/pre_scan.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 27,747,749,767,875,878,888,895,899,921,924,938-941,948,952,993,1051,1053,1121-1134
+cula/lightning/la_decode_mtp.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 518-519,553,586
+cula/ops/kda/sm100/intra_fused.py
+  s_eaf23f6a63d85e::t_b39057b9cdf83d 2339-2357,2359,2361-2362,2364-2366,2400-2415,2427
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 993,2416-2426,2428-2429
+tests/test_cutedsl_tmem_reuse.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 1-43
+  s_eaf23f6a63d85e::t_51d9f7fc0efd6d 44-78
+tests/test_kda_sm90_prescan.py
+  s_eaf23f6a63d85e::t_51d9f7fc0efd6d 1-38
+cula/ops/kda/decode/mtp_conv_kvbuffer.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 141,270
+cula/lightning/la_state_update_kvbuffer.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 320,345,631
+cula/ops/kda/decode/mtp_kvbuffer.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 232-240,423-436
+cula/ops/kda/decode/cute.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 124-131,256-260,453-457,2636-2640
+tests/test_kda_sm100_recompute_wu_cutedsl.py
+  s_eaf23f6a63d85e::t_5cde28f853b00b 9-10,16-17,63-71
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 74-75,77,80,82,88-89
+  s_eaf23f6a63d85e::t_b39057b9cdf83d 72-73
+  s_eaf23f6a63d85e::t_51d9f7fc0efd6d 76,78-79,81,83-87
+  s_eaf23f6a63d85e::t_8e825d24939b69 90-91
+tests/test_cutedsl_sync_invariants.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 4-270
+  s_eaf23f6a63d85e::t_51d9f7fc0efd6d 1-3
+cula/ops/kda/sm90/k1.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 731-732,742-743,797-823
+cula/ops/kda/sm100/fwd_o.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 82,713-730,1108-1109,1111,1136,1277,1283,1286,1313,1317,1320,1328,1339
+cula/ops/kda/sm90/bwd_wy_dqkg.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 199-221,2256-2261,2266,2362-2364,2366-2368,2384,2400-2403,2414-2415,2438,3530,3532-3533,3631-3658
+cula/lightning/la_verify_kvbuffer.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 341-342,708,1115
+cula/ops/lightning/prefill_sm100.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 65,839,845-846,869-873,1408,1427,1449,1469,1693-1696,1731-1754,1756-1789,1807-1810,1817,1821,1824,1830-1835,1841-1843,1846-1850,1859-1864,1869,1878,1883,1909,1913,1919,1923,1953-1960,1962-1997,1999-2004,3044-3050
+cula/kda/_training_intra.py
+  s_eaf23f6a63d85e::t_b39057b9cdf83d 65,67-72,83-91,527
+cula/ops/kda/sm100/bwd_wy_dqkg.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 1734,1824,1853,1922,1964,2069,2077,2082,2122,2147,2155,2459,2478,2482,2516,2522-2523,2540,2564,2568,2605,2610,2644,2683,2702,2792-2803,2979,2982,2984-2999,3092-3130
+cula/ops/kda/sm90/cp/pre_scan.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 447-449,455,659-660,692-716
+tests/test_lightning_sm100_prefill.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 214-215,295-326
+  s_eaf23f6a63d85e::t_feaeaf60c7fa80 327-328
+cula/ops/kda/sm100/full_port.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 201-207,209
+  s_eaf23f6a63d85e::t_b39057b9cdf83d 208,210-214
+cula/ops/kda/sm100/delta_h.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 35,1095,1097,1116,1292,1322,1325,1344,1351,1355,1380,1383,1418-1421,1428,1432,2107-2109
+cula/ops/kda/sm100/recompute_wu.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 79-81,215-216,809,928,994,1135,1137-1138,1291,1301,1309-1310,1316-1317,1323,1327-1332,1389,1391,1420
+  s_eaf23f6a63d85e::t_b39057b9cdf83d 1127,1130-1134,1136,1139-1142
+docs/fwd_o_pipeline.md
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 110-111,120
+tests/test_lightning_decode.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 198-216
+cula/ops/kda/sm100/cp/merge.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 249-250,261,286,322,366,372,378,402-403,421,435,441-456
+docs/lightning_attn_pipeline.md
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 166-168,185
+docs/chunk_delta_h_pipeline.md
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 122-127
+cula/ops/kda/decode/mtp_conv.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 60-62,66,68,145,275,299,337-340,741,823,926-929,1230-1233,1302-1310,1354-1356,1358,1393
+cula/ops/kda/sm90/cp/merge.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 371-372,424-439
+cula/kda/chunk_intra.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 72-76
+cula/ops/lightning/decode.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 579-588,637-638,643-652,674-675,679-681,690,736
+cula/ops/kda/decode/mtp.py
+  s_eaf23f6a63d85e::t_1d984e9e74a9af 1053-1055
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "fb6d06af89779b10b40b2e434aa8af434e53e088",
+  "prompts": {},
+  "sessions": {
+    "s_eaf23f6a63d85e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a28330-ee3a-7f82-8443-e3a2c70d2e53",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "shuyan.ycf <shuyan.ycf@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_1d984e9e74a9af": 7,
+    "t_51d9f7fc0efd6d": 7,
+    "t_5cde28f853b00b": 7,
+    "t_b39057b9cdf83d": 7,
+    "t_e5b5c04d49f54c": 7
+  }
+}
