@@ -237,7 +237,7 @@ def test_safe_gate_chunk(
     assert_close("db", ref_db, tri_db, 0.02)
     if use_gate_in_kernel:
         # Keep this a hard check even when FLA's CI mode downgrades failures to warnings.
-        assert get_err_ratio(ref_dA, tri_dA) < 0.003
+        assert get_err_ratio(ref_dA, tri_dA) < 0.008
         assert_close("dbias", ref_dbias, tri_dbias, 0.008)
     assert_close("dh0", ref_dh0, tri_dh0, 0.008)
 

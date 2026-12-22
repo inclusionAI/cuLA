@@ -46,6 +46,10 @@ assembler rejects that target, set `TRITON_PTXAS_PATH` to the path of a
 compatible `ptxas` executable (tested with CUDA 12.9).
 
 Use BF16 queries, keys and values with head dimension 128 and chunk size 64.
+Each device must have fewer than `2**31` value elements. Both `B * HV` and
+the number of 64-token chunks must fit within 65,535 per launch. Packed
+sequences round up to whole chunks individually.
+
 Pass `safe_gate=True` for log decays in the supported range of approximately
 [-5, 0). For raw gate inputs, also pass `use_gate_in_kernel=True`, `A_log`
 and a `lower_bound` in that range.

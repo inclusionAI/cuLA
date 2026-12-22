@@ -30,6 +30,7 @@ from cula.kda._beta import beta_sigmoid_bwd, beta_sigmoid_fwd
 from cula.kda.chunk_bwd import chunk_kda_bwd
 from cula.kda.chunk_fwd import chunk_kda_fwd
 from cula.ops.kda.cp_mode import CPMode
+from cula.ops.kda.index import validate_cu_seqlens
 
 
 class ChunkKDAFunction(torch.autograd.Function):
@@ -63,6 +64,13 @@ class ChunkKDAFunction(torch.autograd.Function):
     ):
         chunk_size = 64
 
+        chunk_indices = (
+            prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu) if cu_seqlens is not None else None
+        )
+        num_chunks = len(chunk_indices) if chunk_indices is not None else (q.shape[1] + chunk_size - 1) // chunk_size
+        if num_chunks > 65535:
+            raise ValueError("KDA supports at most 65535 chunks per launch")
+
         # Apply l2norm
         q_rstd, k_rstd = None, None
         if use_qk_l2norm_in_kernel:
@@ -72,10 +80,6 @@ class ChunkKDAFunction(torch.autograd.Function):
         beta_raw = beta
         if use_beta_sigmoid_in_kernel:
             beta = beta_sigmoid_fwd(beta_raw, scale=2.0 if allow_neg_eigval else 1.0)
-
-        chunk_indices = (
-            prepare_chunk_indices(cu_seqlens, chunk_size, cu_seqlens_cpu=cu_seqlens_cpu) if cu_seqlens is not None else None
-        )
 
         g_org = g if use_gate_in_kernel else None
 
@@ -289,9 +293,10 @@ def chunk_kda(
         use_gate_in_kernel (bool):
             Whether to compute the log-space KDA decay internally.
             - If `True`:
-              The passed `g` acts as the raw input for `-exp(A_log).view(H, -1) * softplus(g + dt_bias.view(H, K))`.
-              Note that as part of the input arguments,
-              `A_log` (shape `[H]`) and the optional `dt_bias` (shape `[H * K]`) should be provided.
+              Supply one `A_log` per value head and an optional flat `dt_bias` of shape `[HV * K]`.
+              With `safe_gate=True`, the log decay is
+              `lower_bound * sigmoid(exp(A_log).view(HV, 1) * (g + dt_bias.view(HV, K)))`.
+              When the bias is omitted, the kernel uses zero.
             - If `False`, `g` is expected to be the pre-computed decay value.
             Default: `False`.
         use_beta_sigmoid_in_kernel (bool):
@@ -387,15 +392,17 @@ def chunk_kda(
         assert cp_context.cu_seqlens is not None, "cu_seqlens is required for CP"
         # Override cu_seqlens and cu_seqlens_cpu with the ones from the context
         cu_seqlens = cp_context.cu_seqlens
-        if cp_context.cu_seqlens_cpu is not None:
-            cu_seqlens_cpu = cp_context.cu_seqlens_cpu
+        cu_seqlens_cpu = cp_context.cu_seqlens_cpu
 
     if return_intermediate_states:
         if use_intracard_cp is CPMode.FORCE:
             raise ValueError("use_intracard_cp=True is not supported with return_intermediate_states=True.")
         use_intracard_cp = CPMode.OFF
 
+    if q.ndim != 4 or q.shape != k.shape:
+        raise ValueError(f"Expected matching 4D q and k, got {q.shape} and {k.shape}")
     if cu_seqlens is not None:
+        validate_cu_seqlens(cu_seqlens, cu_seqlens_cpu, q.shape[1])
         if q.shape[0] != 1:
             raise ValueError(
                 f"The batch size is expected to be 1 rather than {q.shape[0]} when using `cu_seqlens`."
@@ -412,17 +419,12 @@ def chunk_kda(
         raise ValueError("cuLA KDA training kernels require chunk_size=64; use FLA directly for chunk_size=32")
     if kwargs:
         raise TypeError(f"chunk_kda() got unexpected keyword arguments: {sorted(kwargs)}")
-    if use_gate_in_kernel:
-        assert A_log is not None, "A_log must be provided when use_gate_in_kernel=True."
-
     if safe_gate and use_gate_in_kernel:
         if lower_bound is None:
             raise ValueError("`lower_bound` must be specified when `safe_gate=True` and `use_gate_in_kernel=True`.")
         if not (-5 <= lower_bound < 0):
             raise ValueError(f"`lower_bound` must be in the safe range [-5, 0), got {lower_bound}.")
 
-    if q.ndim != 4 or q.shape != k.shape:
-        raise ValueError(f"Expected matching 4D q and k, got {q.shape} and {k.shape}")
     if v.ndim != 4 or v.shape[:2] != q.shape[:2]:
         raise ValueError(f"Expected 4D v with the same batch and token dimensions as q, got {v.shape} and {q.shape}")
     B, T, H, K = q.shape
@@ -435,8 +437,19 @@ def chunk_kda(
         raise ValueError("KDA requires key and value head dimensions of 128")
     if H <= 0 or HV <= 0 or HV % H:
         raise ValueError(f"Value heads ({HV}) must be a positive multiple of Q/K heads ({H})")
+    # The CuTeDSL backends still use signed 32-bit element offsets. Triton
+    # gate and cumsum launches map batch and value heads to grid.z.
+    if v.numel() >= 2**31:
+        raise ValueError("KDA requires fewer than 2**31 value elements per device")
+    if B * HV > 65535:
+        raise ValueError("KDA requires batch size times value heads <= 65535")
     if g.shape != (B, T, HV, K) or beta.shape != (B, T, HV):
         raise ValueError(f"Expected g shape {(B, T, HV, K)} and beta shape {(B, T, HV)}, got {g.shape} and {beta.shape}")
+    if use_gate_in_kernel:
+        if A_log is None or A_log.numel() != HV:
+            raise ValueError(f"A_log must contain one element per value head ({HV})")
+        if dt_bias is not None and dt_bias.shape != (HV * K,):
+            raise ValueError(f"Expected dt_bias shape {(HV * K,)}, got {dt_bias.shape}")
     if initial_state is not None:
         num_sequences = B if cu_seqlens is None else len(cu_seqlens) - 1
         expected = (num_sequences, HV, V, K) if state_v_first else (num_sequences, HV, K, V)

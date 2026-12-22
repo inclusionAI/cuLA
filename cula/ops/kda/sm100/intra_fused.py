@@ -2109,7 +2109,6 @@ def make_host_function(
 # ============================================================================
 
 _INTRA_CACHE = {}
-_VARLEN_PAD_CACHE = {}
 _EXACT_PORT_OUTPUT_POOLS = {}
 _MAX_EXACT_PORT_POOLED_BYTES = 128 * 1024 * 1024
 
@@ -2152,21 +2151,16 @@ def _pad_varlen_inputs(q, k, g, beta, T_padded):
     if all(t.shape[1] == T_padded for t in inputs):
         return inputs
 
-    versions = tuple(_tensor_version(t) for t in inputs)
-    key = (*map(id, inputs), T_padded)
-    entry = _VARLEN_PAD_CACHE.get(key)
-    if entry is None or any(ref() is not tensor for ref, tensor in zip(entry[0], inputs, strict=True)) or entry[1] != versions:
+    # Packed views are transient. Caching their padded copies by identity
+    # keeps entire batches alive after the call.
+    def _pad(t):
+        if t.shape[1] == T_padded:
+            return t
+        pad = t.new_zeros((t.shape[0], T_padded, *t.shape[2:]))
+        pad[:, : t.shape[1]].copy_(t)
+        return pad
 
-        def _pad(t):
-            if t.shape[1] == T_padded:
-                return t
-            pad = t.new_zeros((t.shape[0], T_padded, *t.shape[2:]))
-            pad[:, : t.shape[1]].copy_(t)
-            return pad
-
-        entry = (tuple(weakref.ref(t) for t in inputs), versions, tuple(_pad(t) for t in inputs))
-        _VARLEN_PAD_CACHE[key] = entry
-    return entry[2]
+    return tuple(_pad(t) for t in inputs)
 
 
 def _get_eqlen_dummies(device):
@@ -2218,7 +2212,7 @@ def _acquire_exact_port_outputs(device, B, T, H):
         return None, tuple(torch.empty(tensor_shape, dtype=dtype, device=device) for tensor_shape, dtype in specs)
 
     stream_ptr = int(torch.cuda.current_stream(device).cuda_stream)
-    pool = _EXACT_PORT_OUTPUT_POOLS.setdefault((device.index, stream_ptr), [])
+    pool = _EXACT_PORT_OUTPUT_POOLS.setdefault((device.index, stream_ptr, torch.is_inference_mode_enabled()), [])
     for entry in pool:
         if entry.is_free() and entry.specs == specs:
             return entry, entry.acquire()

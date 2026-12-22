@@ -101,7 +101,7 @@ def recompute_w_u_fwd_kda_kernel(
             b_qg = b_q * exp2(b_gk)
             tl.store(p_qg, b_qg.to(p_qg.dtype.element_ty), boundary_check=(0, 1))
         if STORE_KG:
-            last_idx = min(i_t * BT + BT, T) - 1
+            last_idx = (min(i_t * BT + BT, T) - 1).to(tl.int64)
             o_k = i_k * BK + tl.arange(0, BK)
             m_k = o_k < K
             b_gn = tl.load(gk + last_idx * HV * K + o_k, mask=m_k, other=0.0).to(tl.float32)

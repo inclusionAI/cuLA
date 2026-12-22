@@ -70,6 +70,22 @@ def single_entry_tensor_cache(fn: Callable[..., Any]) -> Callable[..., Any]:
     return wrapper
 
 
+def validate_cu_seqlens(cu_seqlens: torch.Tensor, cu_seqlens_cpu: torch.Tensor | None, tokens: int | None = None) -> None:
+    """Validate packed metadata without synchronizing CUDA inputs."""
+    if cu_seqlens.ndim != 1 or cu_seqlens.numel() < 2:
+        raise ValueError("cu_seqlens must be a vector with at least two offsets")
+    if cu_seqlens_cpu is None:
+        return
+    if cu_seqlens_cpu.device.type != "cpu" or cu_seqlens_cpu.shape != cu_seqlens.shape:
+        raise ValueError("cu_seqlens_cpu must be a CPU tensor with the same shape as cu_seqlens")
+    if cu_seqlens_cpu.dtype not in (torch.int32, torch.int64):
+        raise TypeError("cu_seqlens_cpu must contain int32 or int64 offsets")
+    if cu_seqlens_cpu[0].item() != 0 or (cu_seqlens_cpu[1:] < cu_seqlens_cpu[:-1]).any():
+        raise ValueError("cu_seqlens must start at zero and be nondecreasing")
+    if tokens is not None and cu_seqlens_cpu[-1].item() != tokens:
+        raise ValueError(f"cu_seqlens must end at the local token count ({tokens})")
+
+
 @single_entry_tensor_cache
 def prepare_lens(cu_seqlens: torch.Tensor) -> torch.Tensor:
     """Return per-sequence lengths for a cumulative-length tensor."""

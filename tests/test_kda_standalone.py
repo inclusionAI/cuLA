@@ -174,3 +174,55 @@ def test_recurrent_state_beyond_int32():
     del h, v, ht
     _, dh0, _ = chunk_gated_delta_rule_bwd_dhu(x, x, x, x, x, h0=state, dht=state, scale=1.0)
     torch.testing.assert_close(dh0[-1], state[-1], rtol=0, atol=0)
+
+
+@pytest.mark.kda_slow
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_recompute_last_gate_beyond_int32():
+    from cula._vendor.fla.ops.kda.wy_fast import recompute_w_u_fwd
+
+    if torch.cuda.mem_get_info()[0] < 32 * 1024**3:
+        pytest.skip("long sequence recomputation requires 32 GiB free")
+    # Use a single sequence so the final chunk's local index alone exceeds
+    # signed 32-bit addressing after multiplication by the token stride.
+    start, heads, width, chunk_size = 262144, 64, 128, 64
+    tokens = start + chunk_size
+    x = torch.empty(1, tokens, heads, width, dtype=torch.bfloat16, device="cuda")
+    gate = torch.empty_like(x, dtype=torch.float32)
+    beta = x.new_empty((1, tokens, heads))
+    a = x.new_empty((1, tokens, heads, chunk_size))
+    x[:, start:].fill_(1)
+    beta[:, start:].fill_(1)
+    a[:, start:].zero_()
+    gate[:, start:].zero_()
+    gate[:, -1].fill_(-1)
+    offsets = torch.tensor([0, tokens], device=x.device, dtype=torch.int32)
+    indices = torch.tensor([[0, start // chunk_size]], device=x.device, dtype=torch.int32)
+    _, _, _, kg = recompute_w_u_fwd(x, x, beta, a, gate, cu_seqlens=offsets, chunk_indices=indices)
+    expected = torch.full_like(x[:, start:], 0.5)
+    expected[:, -1].fill_(1)
+    torch.testing.assert_close(kg[:, start:], expected, rtol=0, atol=0)
+
+
+@pytest.mark.sm100_only
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("tokens", [63, 256])
+def test_inference_then_training(tokens):
+    from cula.kda import chunk_kda
+
+    torch.manual_seed(2026)
+    shape = (1, tokens, 1, 128)
+    q, k, v = [torch.randn(shape, device="cuda", dtype=torch.bfloat16) for _ in range(3)]
+    k = torch.nn.functional.normalize(k.float(), dim=-1).to(k.dtype)
+    g = torch.rand(shape, device="cuda") * -0.04
+    beta = torch.rand(shape[:-1], device="cuda")
+    with torch.inference_mode():
+        expected, _, states = chunk_kda(q, k, v, g, beta, safe_gate=True, return_intermediate_states=True)
+        del states
+
+    inputs = [x.requires_grad_() for x in (q, k, v, g, beta)]
+    out, _ = chunk_kda(*inputs, safe_gate=True, disable_recompute=True)
+    torch.testing.assert_close(out, expected)
+    out.backward(torch.randn_like(out))
+    for x in inputs:
+        assert torch.isfinite(x.grad).all()

@@ -209,3 +209,52 @@ def test_sm90_forced_intracard_cp_raises(monkeypatch):
         assert run(q, k, v, use_intracard_cp=mode) == "serial"
     with pytest.raises(NotSplittableError):
         run(q, k, v, use_intracard_cp=CPMode.FORCE)
+
+
+@pytest.mark.parametrize(
+    ("heads", "bias_shape", "error"),
+    [(1, (256,), "A_log"), (2, (128,), "dt_bias"), (2, (2, 128), "dt_bias")],
+)
+def test_gate_parameters_follow_value_heads(heads, bias_shape, error):
+    q, k, v, g, beta = _inputs()
+    with pytest.raises(ValueError, match=error):
+        chunk.chunk_kda(
+            q,
+            k,
+            v.repeat(1, 1, 2, 1),
+            g.repeat(1, 1, 2, 1),
+            beta.repeat(1, 1, 2),
+            use_gate_in_kernel=True,
+            safe_gate=True,
+            lower_bound=-5.0,
+            A_log=torch.zeros(heads),
+            dt_bias=torch.zeros(bias_shape),
+        )
+
+
+@pytest.mark.parametrize("offsets", [[], [0], [[0, 2]], [1, 2], [0, 3, 2], [0, 3]])
+def test_reject_invalid_packed_offsets(offsets):
+    cu = torch.tensor(offsets, dtype=torch.int32)
+    with pytest.raises(ValueError, match="cu_seqlens"):
+        chunk.chunk_kda(*_inputs(), cu_seqlens=cu, cu_seqlens_cpu=cu)
+
+
+def test_reject_inconsistent_cp_metadata():
+    from cula._vendor.fla.ops.cp.context import get_cp_cu_seqlens
+
+    cu = torch.tensor([0, 2, 6], dtype=torch.int32)
+    with pytest.raises(ValueError, match="same shape"):
+        get_cp_cu_seqlens(cu, cu_seqlens_cpu=cu[:2], world_size=2, rank=1)
+    ctx = get_cp_cu_seqlens(cu, world_size=2, rank=1)
+    with pytest.raises(ValueError, match="local token count"):
+        chunk.chunk_kda(*_inputs(), cp_context=ctx)
+
+
+@pytest.mark.parametrize(
+    ("tokens", "heads", "error"),
+    [(262144, 64, "value elements"), (1, 65536, "value heads"), (65536 * 64, 1, "chunks")],
+)
+def test_reject_unsupported_launch_sizes(tokens, heads, error):
+    x = torch.empty((1, tokens, heads, 128), dtype=torch.bfloat16, device="meta")
+    with pytest.raises(ValueError, match=error):
+        chunk.chunk_kda(x, x, x, x, x[..., 0])
