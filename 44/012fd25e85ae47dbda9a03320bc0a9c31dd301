@@ -1,0 +1,70 @@
+tests/test_kda_sm100_chunk_vs_naive.py
+  s_ef4dc6068ef079::t_a43e2594a76be0 31,235-237
+tests/test_standalone_kernel_surface.py
+  s_ef4dc6068ef079::t_21c77874b9dead 51-52,56-57
+tests/test_kda_standalone.py
+  s_ef4dc6068ef079::t_a43e2594a76be0 128,131
+  s_ef4dc6068ef079::t_9e7b52b5c821cf 158-176
+  s_ef4dc6068ef079::t_c613368236526e 118-127,129-130,132-157
+cula/ops/kda/sm100/intra_fused.py
+  s_ef4dc6068ef079::t_9e7b52b5c821cf 2130,2140-2143
+cula/_vendor/fla/ops/kda/wy_fast.py
+  s_ef4dc6068ef079::t_ee43be6872f65b 59
+cula/_vendor/fla/ops/kda/chunk_intra.py
+  s_ef4dc6068ef079::t_ee43be6872f65b 74,132,150,174,386,419,443-445,456,511,542-545,552,647,678
+  s_ef4dc6068ef079::t_c613368236526e 252,257,262,267,546,715
+cula/kda/__init__.py
+  s_ef4dc6068ef079::t_21c77874b9dead 89-90
+cula/_vendor/fla/ops/cp/context.py
+  s_ef4dc6068ef079::t_21c77874b9dead 84-87
+cula/_vendor/fla/ops/utils/cumsum.py
+  s_ef4dc6068ef079::t_ee43be6872f65b 47,50-51,98
+  s_ef4dc6068ef079::t_c613368236526e 101-106
+cula/_vendor/fla/ops/kda/chunk_intra_token_parallel.py
+  s_ef4dc6068ef079::t_ee43be6872f65b 68-69
+cula/kda/chunk_bwd.py
+  s_ef4dc6068ef079::t_ee43be6872f65b 165
+cula/_vendor/fla/ops/common/chunk_delta_h.py
+  s_ef4dc6068ef079::t_9e7b52b5c821cf 56-58,362-364,688,760
+  s_ef4dc6068ef079::t_ee43be6872f65b 96,98,187,190,405,407,460
+cula/kda/README.md
+  s_ef4dc6068ef079::t_a43e2594a76be0 44-47
+tests/test_kda_chunk_api_compat.py
+  s_ef4dc6068ef079::t_c613368236526e 161-211
+tests/test_kda_sm100_chunk_vs_fla.py
+  s_ef4dc6068ef079::t_a43e2594a76be0 30,239-240
+cula/kda/chunk_fwd.py
+  s_ef4dc6068ef079::t_21c77874b9dead 32,54-56
+cula/kda/chunk.py
+  s_ef4dc6068ef079::t_9e7b52b5c821cf 273,275,277,286,335,337,340,342,344
+  s_ef4dc6068ef079::t_21c77874b9dead 282,404-405,424-446
+cula/_vendor/fla/ops/kda/gate.py
+  s_ef4dc6068ef079::t_21c77874b9dead 135
+  s_ef4dc6068ef079::t_ee43be6872f65b 175
+cula/kda/_training_intra.py
+  s_ef4dc6068ef079::t_ee43be6872f65b 126,159,183-185,196,251,282-285,292
+  s_ef4dc6068ef079::t_c613368236526e 286
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "44012fd25e85ae47dbda9a03320bc0a9c31dd301",
+  "prompts": {},
+  "sessions": {
+    "s_ef4dc6068ef079": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1871f-c24d-7e83-966f-992b6ee08b77",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "shuyan.ycf <shuyan.ycf@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_21c77874b9dead": 64,
+    "t_9e7b52b5c821cf": 64,
+    "t_a43e2594a76be0": 64,
+    "t_c613368236526e": 64,
+    "t_ee43be6872f65b": 64
+  }
+}
