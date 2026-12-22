@@ -1,0 +1,33 @@
+cula/ops/kda/index.py
+  s_ef4dc6068ef079::t_eef9255c04bba3 65-67,71,78
+  s_ef4dc6068ef079::t_cb8ab167e3e38c 29,34-35,37-45,47-48,55,59
+cula/kda/chunk.py
+  s_ef4dc6068ef079::t_eef9255c04bba3 33,312-316,405-407
+cula/_vendor/fla/ops/cp/context.py
+  s_ef4dc6068ef079::t_eef9255c04bba3 16,77
+tests/test_kda_chunk_api_compat.py
+  s_ef4dc6068ef079::t_cb8ab167e3e38c 246
+  s_ef4dc6068ef079::t_eef9255c04bba3 242-245,247-251
+tests/test_kda_standalone.py
+  s_ef4dc6068ef079::t_cb8ab167e3e38c 229-246
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.1",
+  "base_commit_sha": "c1a3370c724ba8021ea0e50b4338f249cba10858",
+  "prompts": {},
+  "sessions": {
+    "s_ef4dc6068ef079": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a1871f-c24d-7e83-966f-992b6ee08b77",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "shuyan.ycf <shuyan.ycf@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_cb8ab167e3e38c": 64,
+    "t_eef9255c04bba3": 64
+  }
+}
