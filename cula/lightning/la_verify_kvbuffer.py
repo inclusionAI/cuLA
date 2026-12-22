@@ -338,6 +338,8 @@ def la_verify_kvbuffer_kernel(
                         sVbuf[(warp_idx, t, lane_id)] = cutlass.Float32(vv)
                         if cutlass.const_expr(write_kv):
                             v_buf[(cache_idx, t, i_hv, v_base + lane_id)] = cutlass.Float32(vv)
+                # Ensure sVbuf stores from lanes 0..ilp_rows-1 are visible to all 32 lanes.
+                cute.arch.sync_warp()
 
                 # (d) Combine: o[t, row] = alpha^{t+1}*HQ[row,t] + sum_i qk[t,i]*v[i,row].
                 # The (t, row) output grid has T*ilp_rows entries. Distribute them
@@ -703,7 +705,7 @@ def linear_attention_verify_kvbuffer(
     compiled = cache["compiled"]
     num_v_tiles_rt = (V + tile_v - 1) // tile_v
     grid_size = B * HV * num_v_tiles_rt
-    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    stream = cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
     compiled(
         h0_view,
         decay_scales,
@@ -1110,7 +1112,7 @@ def linear_attention_verify_kvbuffer_shuffle(
     compiled = cache["compiled"]
     num_v_tiles_rt = (V + tile_v - 1) // tile_v
     grid_size = B * HV * num_v_tiles_rt
-    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    stream = cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
     compiled(
         h0_view,
         decay_scales,

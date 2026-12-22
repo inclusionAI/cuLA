@@ -229,6 +229,15 @@ def kda_flush_kvbuffer(
 ) -> torch.Tensor:
     N, T, HV, V = d_buffer.shape
     K = k_buffer.shape[3]
+    assert K == TILE_K, f"flush requires K={TILE_K}, got {K}"
+    assert tuple(k_buffer.shape) == (N, T, HV, K), f"k_buffer shape mismatch: {tuple(k_buffer.shape)}"
+    assert tuple(g_buffer.shape) == (N, T, HV, K), f"g_buffer shape mismatch: {tuple(g_buffer.shape)}"
+    assert d_buffer.dtype == torch.float32 and k_buffer.dtype == torch.float32 and g_buffer.dtype == torch.float32, (
+        f"flush buffers must be float32, got {d_buffer.dtype}/{k_buffer.dtype}/{g_buffer.dtype}"
+    )
+    assert d_buffer.is_contiguous() and k_buffer.is_contiguous() and g_buffer.is_contiguous(), (
+        "flush buffers must be contiguous"
+    )
     if isinstance(accept_len, torch.Tensor):
         assert accept_len.numel() == N, f"per-request accept_len must have N={N} entries, got {accept_len.numel()}"
         m_buf = accept_len.to(device=d_buffer.device, dtype=torch.int32).contiguous()
@@ -411,6 +420,20 @@ def kda_flush_kvbuffer_all_layers(
     L, kvb_pool, T, HV, V = d_buffer.shape
     K = k_buffer.shape[4]
     N = initial_state_indices.shape[0]
+    assert kvb_pool >= N, f"batch size N={N} exceeds kvbuffer pool size kvb_pool={kvb_pool}"
+    assert K == TILE_K, f"flush requires K={TILE_K}, got {K}"
+    assert tuple(k_buffer.shape) == (L, kvb_pool, T, HV, K), f"k_buffer shape mismatch: {tuple(k_buffer.shape)}"
+    assert tuple(g_buffer.shape) == (L, kvb_pool, T, HV, K), f"g_buffer shape mismatch: {tuple(g_buffer.shape)}"
+    assert d_buffer.dtype == torch.float32 and k_buffer.dtype == torch.float32 and g_buffer.dtype == torch.float32, (
+        f"flush buffers must be float32, got {d_buffer.dtype}/{k_buffer.dtype}/{g_buffer.dtype}"
+    )
+    assert (
+        initial_state_source.dtype == torch.float32
+        and initial_state_source.is_contiguous()
+        and d_buffer.is_contiguous()
+        and k_buffer.is_contiguous()
+        and g_buffer.is_contiguous()
+    ), "flush inputs and state source must be contiguous float32 tensors"
     if isinstance(accept_len, torch.Tensor):
         assert accept_len.numel() == N, f"per-request accept_len must have N={N} entries, got {accept_len.numel()}"
         m_buf = accept_len.to(device=d_buffer.device, dtype=torch.int32).contiguous()

@@ -576,7 +576,16 @@ def run_la_decode_kernel_small_batch_pretranspose(
 
 @functools.cache
 def _get_compiled_kernel(
-    B: int, T: int, H: int, HV: int, K: int, V: int, pool_dim0: int, softmax_scale: float, use_fast_math: bool = True
+    B: int,
+    T: int,
+    H: int,
+    HV: int,
+    K: int,
+    V: int,
+    pool_dim0: int,
+    softmax_scale: float,
+    use_fast_math: bool,
+    input_layout: tuple,
 ):
     """Get or create compiled kernel cache."""
     return {}
@@ -625,10 +634,22 @@ def linear_attention_decode(
     Returns:
         None (modifies out and s in-place)
     """
+    if HEAD_DIM != 128:
+        raise ValueError(f"CuTe linear_attention_decode requires HEAD_DIM == 128, got {HEAD_DIM}")
     if q.ndim != 3 or q.shape[2] != HEAD_DIM:
         raise ValueError(f"q must have shape (B, H, HEAD_DIM), got {tuple(q.shape)}")
     if k.shape != q.shape:
         raise ValueError(f"k must have the same shape as q, got k={tuple(k.shape)}, q={tuple(q.shape)}")
+    if q.dtype not in (torch.bfloat16, torch.float32) or not (q.dtype == k.dtype == v.dtype == out.dtype):
+        raise ValueError(f"q, k, v, and out must share a bf16 or fp32 dtype, got {q.dtype}/{k.dtype}/{v.dtype}/{out.dtype}")
+    if s.dtype != torch.float32 or decay_scales.dtype != torch.float32:
+        raise ValueError(f"s and decay_scales must be torch.float32, got {s.dtype}/{decay_scales.dtype}")
+    if s_offsets.dtype != torch.int32:
+        raise ValueError(f"s_offsets must be torch.int32, got {s_offsets.dtype}")
+    if not (out.is_contiguous() and s.is_contiguous() and s_offsets.is_contiguous()):
+        raise ValueError("linear_attention_decode requires contiguous out, s, and s_offsets")
+    if s.ndim != 3 or tuple(s.shape[1:]) != (HEAD_DIM, HEAD_DIM):
+        raise ValueError(f"s must have shape (pool_size * HV, {HEAD_DIM}, {HEAD_DIM}), got {tuple(s.shape)}")
     B = q.shape[0]
     H = q.shape[1]
     if v.ndim != 3 or v.shape[0] != B or v.shape[2] != HEAD_DIM:
@@ -650,10 +671,14 @@ def linear_attention_decode(
     k_dim_block = HEAD_DIM // K_SPLIT_DIM
     if k_dim_block > 1:
         raise NotImplementedError(f"CuTe kernel doesn't support K splitting (k_dim_block={k_dim_block})")
+    if V_SPLIT_DIM != HEAD_DIM:
+        raise NotImplementedError(f"CuTe kernel doesn't support V splitting (V_SPLIT_DIM={V_SPLIT_DIM})")
 
     # Get compiled kernel (cached)
     pool_dim0 = s.shape[0]
-    cache_key = (B, 1, H, HV, HEAD_DIM, HEAD_DIM, pool_dim0, softmax_scale, USE_FAST_MATH)
+    # DLPack specializes the input views. Packed QKV slices have a larger batch stride.
+    input_layout = (q.device, q.dtype, q.stride(), k.stride(), v.stride())
+    cache_key = (B, 1, H, HV, HEAD_DIM, HEAD_DIM, pool_dim0, softmax_scale, USE_FAST_MATH, input_layout)
     cache = _get_compiled_kernel(*cache_key)
 
     h0_source = s
@@ -662,7 +687,7 @@ def linear_attention_decode(
     assert s.shape[0] % HV == 0, f"s.shape[0] must be divisible by HV={HV}, got {s.shape[0]}"
     # First-time compilation
     if "compiled" not in cache:
-        stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+        stream = cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
 
         if B <= 32:
             run_func = run_la_decode_kernel_small_batch_pretranspose
@@ -708,7 +733,7 @@ def linear_attention_decode(
         cache["compiled"] = compiled
 
     compiled = cache["compiled"]
-    stream = cuda.CUstream(torch.cuda.current_stream().cuda_stream)
+    stream = cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
 
     compiled(h0_source, decay_scales, q, k, v, out, s_offsets, stream)
 

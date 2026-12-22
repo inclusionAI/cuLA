@@ -76,6 +76,9 @@ class KDARecomputeWU:
         self.BT = chunk_size
         self.BK = block_k if block_k is not None else K
         self.BV = block_v if block_v is not None else V
+        assert self.BK == self.K and self.BV == self.V, (
+            f"KDARecomputeWU requires block_k==K and block_v==V, got BK={self.BK}, BV={self.BV}"
+        )
         self.NK = (K + self.BK - 1) // self.BK
         self.NV = (V + self.BV - 1) // self.BV
         self.io_dtype = io_dtype
@@ -209,7 +212,8 @@ class KDARecomputeWU:
             i_t = chunk_global - i_b * NT
             tok_offset = i_b * T
             data_bidx = i_b
-            remaining = Int32(BT)
+            remaining = T - i_t * BT
+            remaining = cutlass.select_(remaining > BT, Int32(BT), remaining)
         return i_b, i_t, i_h, tok_offset, data_bidx, remaining
 
     @cute.jit
@@ -802,6 +806,7 @@ class KDARecomputeWU:
                     # publish a single completion generation for the pair.
                     bp_h = prologue_ready_C.wait_and_advance()
                     acc_h = acc_done_P.acquire_and_advance()
+                    tcgen05_fence_after()
                     for kblk in cutlass.range(num_kblks, unroll_full=True):
                         tiled_mma.set(tcgen05.Field.ACCUMULATE, cutlass.Boolean(kblk != 0))
                         cute.gemm(
@@ -920,6 +925,7 @@ class KDARecomputeWU:
                     cute.copy(tiled_r2s, r2s_b, tRS_sBK[(None, None, None, bp_h.index)])
                     cute.arch.fence_proxy("async.shared", space="cta")
                     bp_h.commit()
+                    cute.arch.sync_warp()
                     k_h.release()
 
                     if cutlass.const_expr(not self.preprocessed_k):
@@ -985,6 +991,7 @@ class KDARecomputeWU:
                     cute.copy(tiled_r2s, r2s_b, tRS_sBV[(None, None, None, bp_h.index)])
                     cute.arch.fence_proxy("async.shared", space="cta")
                     bp_h.commit()
+                    cute.arch.sync_warp()
                     v_h.release()
 
                     wu_h = acc_done_C.wait_and_advance()
@@ -1117,11 +1124,22 @@ def _compute_qg(q: torch.Tensor, gk: torch.Tensor) -> torch.Tensor:
 
 
 @single_entry_tensor_cache
-def _uniform_problem(cu_seqlens: torch.Tensor) -> tuple[int, int] | None:
-    """Return ``(batch, sequence_length)`` for a uniform packed batch."""
+def _uniform_layout(cu_seqlens: torch.Tensor) -> tuple[int, int] | None:
     offsets = cu_seqlens.detach().cpu().tolist()
     lengths = [end - start for start, end in zip(offsets, offsets[1:])]
-    return (len(lengths), lengths[0]) if lengths and len(set(lengths)) == 1 else None
+    if lengths and offsets[0] == 0 and lengths[0] > 0 and len(set(lengths)) == 1:
+        return len(lengths), lengths[0]
+    return None
+
+
+def _uniform_problem(cu_seqlens: torch.Tensor, total_tokens: int) -> tuple[int, int] | None:
+    """Only use dense TMA stores if the packed sequences cover the full input."""
+    if cu_seqlens.is_cuda and torch.cuda.is_current_stream_capturing():
+        return None
+    layout = _uniform_layout(cu_seqlens)
+    if layout is not None and layout[0] * layout[1] == total_tokens:
+        return layout
+    return None
 
 
 def _compile_recompute_wu(
@@ -1270,7 +1288,7 @@ def recompute_w_u_fwd(k, v, beta, A, gk, cu_seqlens=None, chunk_indices=None, bl
         restore_shape = (input_B, input_T)
         k, v, beta, A, gk = (x.flatten(0, 1) for x in (k, v, beta, A, gk))
 
-        uniform = _uniform_problem(cu_seqlens)
+        uniform = _uniform_problem(cu_seqlens, k.shape[0])
         if uniform is not None and uniform[1] % A.shape[-1] == 0:
             batch, seq_len = uniform
             k = k.view(batch, seq_len, *k.shape[1:])
@@ -1280,7 +1298,7 @@ def recompute_w_u_fwd(k, v, beta, A, gk, cu_seqlens=None, chunk_indices=None, bl
             gk = gk.view(batch, seq_len, *gk.shape[1:])
             is_varlen = False
             packed_4d = False
-            restore_flat_packed = input_B == 1 and input_T == batch * seq_len
+            restore_flat_packed = True
 
     if is_varlen:
         T_total, H_qk, K = k.shape
@@ -1288,23 +1306,30 @@ def recompute_w_u_fwd(k, v, beta, A, gk, cu_seqlens=None, chunk_indices=None, bl
         V = v.shape[2]
         num_seqs = cu_seqlens.shape[0] - 1
 
-        # Single-seq varlen with aligned T → dispatch as non-varlen for TMA S2G speed
-        if num_seqs == 1 and T_total % BT == 0:
+        # Single-seq varlen with aligned unpadded T → dispatch as non-varlen for TMA S2G speed
+        if num_seqs == 1 and T_total % BT == 0 and _uniform_problem(cu_seqlens, T_total) == (1, T_total):
             k_4d = k.unsqueeze(0)
             v_4d = v.unsqueeze(0)
             beta_4d = beta.unsqueeze(0)
             A_4d = A.unsqueeze(0)
             gk_4d = gk.unsqueeze(0)
-            w_4d, u_4d, _, kg_4d = recompute_w_u_fwd(
+            q_4d = q_for_qg.unsqueeze(0) if q_for_qg is not None else None
+            w_4d, u_4d, qg_4d, kg_4d = recompute_w_u_fwd(
                 k_4d,
                 v_4d,
                 beta_4d,
                 A_4d,
                 gk_4d,
+                q=q_4d,
                 block_k=block_k,
                 block_v=block_v,
             )
-            return w_4d.squeeze(0), u_4d.squeeze(0), None, kg_4d.squeeze(0)
+            return (
+                w_4d.squeeze(0),
+                u_4d.squeeze(0),
+                qg_4d.squeeze(0) if qg_4d is not None else None,
+                kg_4d.squeeze(0),
+            )
 
         if chunk_indices is not None:
             ci_s = chunk_indices.reshape(-1)
@@ -1361,11 +1386,9 @@ def recompute_w_u_fwd(k, v, beta, A, gk, cu_seqlens=None, chunk_indices=None, bl
     kg = k.new_empty(w_shape)
     compiled_fn(k, v, beta, A, gk, w, u, kg, cu_s, ci_s, ps, Int32(total_nt))
 
-    if restore_flat_packed:
-        w, u, kg = (x.flatten(0, 1).unsqueeze(0) for x in (w, u, kg))
-    elif packed_4d:
+    if restore_flat_packed or packed_4d:
         input_B, input_T = restore_shape
-        w, u, kg = (x.view(input_B, input_T, *x.shape[1:]) for x in (w, u, kg))
+        w, u, kg = (x.reshape(input_B, input_T, *x.shape[-2:]) for x in (w, u, kg))
     qg = _compute_qg(q_for_qg, gk_for_qg) if q_for_qg is not None else None
     return w, u, qg, kg
 
@@ -1394,7 +1417,7 @@ def recompute_w_u_from_preprocessed(
             raise ValueError("varlen inputs must be packed with batch dimension 1")
         k_scaled, v, beta, A = (x.squeeze(0) for x in (k_scaled, v, beta, A))
 
-        uniform = _uniform_problem(cu_seqlens)
+        uniform = _uniform_problem(cu_seqlens, k_scaled.shape[0])
         if uniform is not None and uniform[1] % A.shape[-1] == 0:
             batch, seq_len = uniform
             k_scaled = k_scaled.view(batch, seq_len, *k_scaled.shape[1:])

@@ -62,6 +62,7 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 from cutlass.cute.typing import Float32, Int32, Int64
 
+from cula.ops.sm100.ptx import tcgen05_fence_after, tcgen05_fence_before
 from cula.utils import USE_FAST_MATH, assert_blackwell
 
 PRINT_DEBUG = False
@@ -835,13 +836,14 @@ class LinearAttentionChunkwiseDecay:
             tx_count=self.tma_copy_q_bytes,
             barrier_storage=storage.load_q_mbar_ptr.data_ptr(),
         ).make_participants()
-        load_k_producer, load_k_consumer = pipeline.PipelineTmaUmma.create(
+        load_k_pipeline = pipeline.PipelineTmaUmma.create(
             num_stages=self.k_stage,
             producer_group=make_thread_cooperative_group(len([self.load_warp_id])),
             consumer_group=make_thread_cooperative_group(len([self.mma_warp_id])),
             tx_count=self.tma_copy_k_bytes,
             barrier_storage=storage.load_k_mbar_ptr.data_ptr(),
-        ).make_participants()
+        )
+        load_k_producer, load_k_consumer = load_k_pipeline.make_participants()
         load_v_producer, load_v_consumer = pipeline.PipelineTmaUmma.create(
             num_stages=self.v_stage,
             producer_group=make_thread_cooperative_group(len([self.load_warp_id])),
@@ -864,13 +866,11 @@ class LinearAttentionChunkwiseDecay:
             consumer_group=make_thread_cooperative_group(self.threads_per_warp * len(self.cuda_warp_ids)),
             barrier_storage=storage.kv_mbar_ptr.data_ptr(),
         ).make_participants()
-        # Notify mma warp that 16bit state is ready for mma as operand A
-        kv16_producer, kv16_consumer = pipeline.PipelineUmmaAsync.create(
-            num_stages=self.kv_stage,  # Keep configurable for future optimization
-            producer_group=make_thread_cooperative_group(
-                len(self.cuda_warp_ids),
-            ),
-            consumer_group=make_thread_cooperative_group(self.threads_per_warp * len([self.mma_warp_id])),
+        # CUDA lanes publish the state. Only the consuming MMA can retire its reads.
+        kv16_producer, kv16_consumer = pipeline.PipelineAsyncUmma.create(
+            num_stages=self.kv_stage,
+            producer_group=make_thread_cooperative_group(self.threads_per_warp * len(self.cuda_warp_ids)),
+            consumer_group=make_thread_cooperative_group(1),
             barrier_storage=storage.kv16_mbar_ptr.data_ptr(),
         ).make_participants()
         p_producer, p_consumer = pipeline.PipelineAsync.create(
@@ -1405,6 +1405,7 @@ class LinearAttentionChunkwiseDecay:
                     if chunk_start != 0 or cutlass.const_expr(self.has_initial_state):
                         kv16_handle = kv16_consumer.wait_and_advance()
                         o_inter_handle = o_inter_producer.acquire_and_advance()
+                        tcgen05_fence_after()
 
                         # Compute SQ once Qi is ready.
                         sq_tiled_mma = self.exec_mma(
@@ -1423,6 +1424,7 @@ class LinearAttentionChunkwiseDecay:
                     k_handle = load_k_consumer.wait_and_advance()
                     # Acquire empty S0 buffer
                     s0_handle = mma_s0_producer.acquire_and_advance()
+                    tcgen05_fence_after()
                     # GEMM
                     qk_tiled_mma = self.exec_mma(
                         tiled_mma=qk_tiled_mma,
@@ -1444,6 +1446,7 @@ class LinearAttentionChunkwiseDecay:
                     # Wait for V, then execute KV GEMM (moved earlier)
                     v_handle = load_v_consumer.wait_and_advance()
                     kv_handle = kv_producer.acquire_and_advance()
+                    tcgen05_fence_after()
 
                     # Execute KV GEMM: State = K_weighted^T @ V
                     kv_tiled_mma = self.exec_mma(
@@ -1463,6 +1466,7 @@ class LinearAttentionChunkwiseDecay:
                     # Now wait for P and execute VP GEMM
                     p_handle = p_consumer.wait_and_advance()
                     o_intra_handle = o_intra_producer.acquire_and_advance()
+                    tcgen05_fence_after()
 
                     # VP GEMM: O_intra = P @ V
                     vp_tiled_mma = self.exec_mma(
@@ -1686,11 +1690,10 @@ class LinearAttentionChunkwiseDecay:
             wu_iter = Int32(0)
             decay_s_cuda = Float32(0.0)
             block_decay = Float32(0.0)
-            # Cumulative K stage offset: counts total K pipeline produces
-            # across all WUs so far. Used to track which K SMEM stage
-            # (out of k_stage=2) the Load warp wrote to for each chunk.
-            # Must persist across WU boundaries in persistent mode.
-            k_stage_offset = Int32(0)
+            # Read-only consumer state for Load warp's K TMA pipeline. Must persist
+            # across WU boundaries in persistent mode so consumer_wait tracks the
+            # exact stage and phase written by load_k_producer.
+            k_wait_state = pipeline.make_pipeline_state(pipeline.PipelineUserType.Consumer, self.k_stage)
             if cutlass.const_expr(self.is_varlen and self.persistent):
                 work_idx = sWorkIdx[(0,)]
                 sched_buf = Int32(1)
@@ -1725,58 +1728,65 @@ class LinearAttentionChunkwiseDecay:
                 # We load cooperatively (all threads, coalesced) to SMEM, then
                 # each thread reads its V-row from SMEM.  2 strips of 64 V-rows.
                 if cutlass.const_expr(self.has_initial_state):
-                    gState_h0 = initial_state[None, None, (hidx, state_idx)]
-                    _STRIP = 64
-                    _PAD = 4
-                    _VEC = 4
-                    _SMEM_STRIDE = _D + _PAD  # 132 — eliminates bank conflicts
-                    _CE_THREADS = self.threads_per_warp * len(self.cuda_warp_ids)
-                    _COLS_PER_THREAD = _D // _VEC  # 32 threads cover one row
-                    _ROWS_PER_ITER = _CE_THREADS // _COLS_PER_THREAD  # 4 rows
-                    _NUM_ITERS = _STRIP // _ROWS_PER_ITER  # 16
-                    row_in_iter = local_tidx // _COLS_PER_THREAD
-                    col_base = (local_tidx % _COLS_PER_THREAD) * _VEC
-                    for strip_idx in cutlass.range(_D // _STRIP):
-                        strip_base = strip_idx * (_STRIP * _D)
-                        # Cooperative coalesced GMEM → padded SMEM (row-by-row)
-                        for ci in cutlass.range(_NUM_ITERS, unroll_full=True):
-                            row = ci * _ROWS_PER_ITER + row_in_iter
-                            g_vec = cute.make_tensor(
-                                gState_h0.iterator + strip_base + row * _D + col_base,
-                                cute.make_layout(_VEC),
-                            )
-                            s_vec = cute.make_tensor(
-                                state_buf_ptr + row * _SMEM_STRIDE + col_base,
-                                cute.make_layout(_VEC),
-                            )
-                            cute.autovec_copy(g_vec, s_vec)
-                        cute.arch.barrier(barrier_id=5, number_of_threads=_CE_THREADS)
-                        # Each thread reads its V-row from padded SMEM
-                        strip_start = strip_idx * _STRIP
-                        if local_tidx >= strip_start:
-                            if local_tidx < strip_start + _STRIP:
-                                local_v = local_tidx - strip_start
-                                s_row = cute.make_tensor(
-                                    state_buf_ptr + local_v * _SMEM_STRIDE,
-                                    cute.make_layout(_D),
+                    if seq_len > 0:
+                        gState_h0 = initial_state[None, None, (hidx, state_idx)]
+                        _STRIP = 64
+                        _PAD = 4
+                        _VEC = 4
+                        _SMEM_STRIDE = _D + _PAD  # 132 — eliminates bank conflicts
+                        _CE_THREADS = self.threads_per_warp * len(self.cuda_warp_ids)
+                        _COLS_PER_THREAD = _D // _VEC  # 32 threads cover one row
+                        _ROWS_PER_ITER = _CE_THREADS // _COLS_PER_THREAD  # 4 rows
+                        _NUM_ITERS = _STRIP // _ROWS_PER_ITER  # 16
+                        row_in_iter = local_tidx // _COLS_PER_THREAD
+                        col_base = (local_tidx % _COLS_PER_THREAD) * _VEC
+                        for strip_idx in cutlass.range(_D // _STRIP):
+                            strip_base = strip_idx * (_STRIP * _D)
+                            # Cooperative coalesced GMEM → padded SMEM (row-by-row)
+                            for ci in cutlass.range(_NUM_ITERS, unroll_full=True):
+                                row = ci * _ROWS_PER_ITER + row_in_iter
+                                g_vec = cute.make_tensor(
+                                    gState_h0.iterator + strip_base + row * _D + col_base,
+                                    cute.make_layout(_VEC),
                                 )
-                                cute.autovec_copy(s_row, init_flat)
-                        cute.arch.barrier(barrier_id=5, number_of_threads=_CE_THREADS)
+                                s_vec = cute.make_tensor(
+                                    state_buf_ptr + row * _SMEM_STRIDE + col_base,
+                                    cute.make_layout(_VEC),
+                                )
+                                cute.autovec_copy(g_vec, s_vec)
+                            cute.arch.barrier(barrier_id=5, number_of_threads=_CE_THREADS)
+                            # Each thread reads its V-row from padded SMEM
+                            strip_start = strip_idx * _STRIP
+                            if local_tidx >= strip_start:
+                                if local_tidx < strip_start + _STRIP:
+                                    local_v = local_tidx - strip_start
+                                    s_row = cute.make_tensor(
+                                        state_buf_ptr + local_v * _SMEM_STRIDE,
+                                        cute.make_layout(_D),
+                                    )
+                                    cute.autovec_copy(s_row, init_flat)
+                            cute.arch.barrier(barrier_id=5, number_of_threads=_CE_THREADS)
 
-                    # Store raw h0 as BF16 to kv16 TMEM for SQ MMA at idx=0
-                    tmem_store_rAccKVAsBF16.store(tTR_rKV.load().to(self.io_dtype))
-                    init_kv16_handle = kv16_producer.acquire_and_advance()
-                    init_tmem_store_tAccKVi = tmem_store_tAccKV[None, None, None, None, init_kv16_handle.index]
-                    cute.copy(tmem_store_kv, tmem_store_rAccKV, init_tmem_store_tAccKVi)
-                    cute.arch.fence_view_async_tmem_store()
-                    init_kv16_handle.commit()
+                        # Store raw h0 as BF16 to kv16 TMEM for SQ MMA at idx=0
+                        tmem_store_rAccKVAsBF16.store(tTR_rKV.load().to(self.io_dtype))
+                        init_kv16_handle = kv16_producer.acquire_and_advance()
+                        tcgen05_fence_after()
+                        init_tmem_store_tAccKVi = tmem_store_tAccKV[None, None, None, None, init_kv16_handle.index]
+                        cute.copy(tmem_store_kv, tmem_store_rAccKV, init_tmem_store_tAccKVi)
+                        cute.arch.fence_view_async_tmem_store()
 
-                    # Store h0 * block_decay to FP32 TMEM accumulator
-                    h0_decayed = tTR_rKV.load() * block_decay
-                    tTR_rKV.store(h0_decayed)
-                    init_tmem_store_tKVi = tmem_store_tAccKV_f32[None, None, None, None, 0]
-                    cute.copy(tmem_store_kv_f32, tmem_store_rKV, init_tmem_store_tKVi)
-                    cute.arch.fence_view_async_tmem_store()
+                        # Store h0 * first_chunk_decay to FP32 TMEM accumulator
+                        first_chunk_decay = block_decay
+                        if seq_len < C:
+                            first_chunk_decay = cute.exp(-decay_s_cuda * cutlass.Float32(seq_len), fastmath=self.use_fast_math)
+                        h0_decayed = tTR_rKV.load() * first_chunk_decay
+                        tTR_rKV.store(h0_decayed)
+                        init_tmem_store_tKVi = tmem_store_tAccKV_f32[None, None, None, None, 0]
+                        cute.copy(tmem_store_kv_f32, tmem_store_rKV, init_tmem_store_tKVi)
+                        cute.arch.fence_view_async_tmem_store()
+                        # Publish both the SQ operand and the initial FP32 accumulator.
+                        tcgen05_fence_before()
+                        init_kv16_handle.commit()
 
                 # ============================================================
                 # Populate decay lookup table per work unit
@@ -1794,40 +1804,50 @@ class LinearAttentionChunkwiseDecay:
                 for chunk_start in cutlass.range(0, seq_len, C, unroll=0):
                     idx = chunk_start // C
 
-                    # Compute valid positions in this chunk for tail handling (varlen)
-                    if cutlass.const_expr(self.is_varlen):
-                        valid_len_chunk = seq_len - chunk_start
-                        if valid_len_chunk > C:
-                            valid_len_chunk = Int32(C)
+                    # Compute valid positions in this chunk for tail handling
+                    valid_len_chunk = seq_len - chunk_start
+                    if valid_len_chunk > C:
+                        valid_len_chunk = Int32(C)
 
                     ####################################################
                     # Apply block decay with type conversion
                     ####################################################
                     if chunk_start != 0:
                         kv_handle = kv_consumer.wait_and_advance()
+                        tcgen05_fence_after()
                         tTR_tKVi = tTR_tKV[(None, None, None, kv_handle.index)]
                         cute.copy(tiled_copy_t2r_kv, tTR_tKVi, tTR_rKV)
                         cute.arch.fence_view_async_tmem_load()
-                        kv_handle.release()
+                        tcgen05_fence_before()
 
                         kv16_handle = kv16_producer.acquire_and_advance()
+                        tcgen05_fence_after()
                         tmem_store_rAccKVAsBF16.store(tTR_rKV.load().to(self.io_dtype))
                         tmem_store_tAccKVi = tmem_store_tAccKV[None, None, None, None, kv16_handle.index]
                         cute.copy(tmem_store_kv, tmem_store_rAccKV, tmem_store_tAccKVi)
                         cute.arch.fence_view_async_tmem_store()
 
-                        kv_state_decayed = tTR_rKV.load() * block_decay
+                        chunk_decay = block_decay
+                        if valid_len_chunk < C:
+                            chunk_decay = cute.exp(
+                                -decay_s_cuda * cutlass.Float32(valid_len_chunk), fastmath=self.use_fast_math
+                            )
+                        kv_state_decayed = tTR_rKV.load() * chunk_decay
                         tTR_rKV.store(kv_state_decayed)
                         tmem_store_tKVi_f32 = tmem_store_tAccKV_f32[None, None, None, None, 0]
                         cute.copy(tmem_store_kv_f32, tmem_store_rKV, tmem_store_tKVi_f32)
                         cute.arch.fence_view_async_tmem_store()
 
+                        # Keep the FP32 slot until the decayed state is back in TMEM.
+                        tcgen05_fence_before()
+                        kv_handle.release()
                         kv16_handle.commit()
 
-                    # Weight K to separate buffer (sK_weighted)
-                    # Use k_stage_offset + idx to derive the correct K SMEM stage,
-                    # staying in sync with K TMA pipeline across WU boundaries.
-                    k_stage_idx = (idx + k_stage_offset) % 2
+                    # Wait for Load warp's TMA K load before reading sK via LdMatrix,
+                    # and acquire sK_weighted before overwriting it.
+                    load_k_pipeline.consumer_wait(k_wait_state)
+                    kw_prod_handle = k_weighted_producer.acquire_and_advance()
+                    k_stage_idx = k_wait_state.index
 
                     for half_idx in cutlass.range_constexpr(2):
                         tKrK_half = cute.make_fragment_like(tKrK_half_proto, self.io_dtype)
@@ -1836,29 +1856,31 @@ class LinearAttentionChunkwiseDecay:
 
                         for i in cutlass.range_constexpr(cute.size(tKcK_half)):
                             row, col = tKcK_half[i]
-                            weight = sDecayLUT[_C - 1 - row]
-                            k_val = tKrK_half[i].to(cutlass.Float32)
-                            tKrK_half[i] = (k_val * weight).to(self.io_dtype)
-                            if cutlass.const_expr(self.is_varlen):
-                                if row >= valid_len_chunk:
-                                    tKrK_half[i] = self.io_dtype(0.0)
+                            if row < valid_len_chunk:
+                                weight = sDecayLUT[valid_len_chunk - 1 - row]
+                                k_val = tKrK_half[i].to(cutlass.Float32)
+                                tKrK_half[i] = (k_val * weight).to(self.io_dtype)
+                            else:
+                                tKrK_half[i] = self.io_dtype(0.0)
 
                         tKrK_half_cv_dst = thr_store_k_half.retile(tKrK_half)
                         cute.copy(tiled_store_k_half, tKrK_half_cv_dst, tKsK_r2s_h_weighted[half_idx][None, None, None, 0])
 
+                    k_wait_state.advance()
                     cute.arch.fence_proxy(
                         "async.shared",
                         space="cta",
                     )
-                    kw_prod_handle = k_weighted_producer.acquire_and_advance()
                     kw_prod_handle.commit()
 
                     # Wait for S = QK^T
                     s0_handle = mma_s0_consumer.wait_and_advance()
+                    tcgen05_fence_after()
 
                     tTR_tSi = tTR_tS[None, None, None, s0_handle.index]
                     cute.copy(tiled_t2r_S, tTR_tSi, tTR_rS)
                     cute.arch.fence_view_async_tmem_load()
+                    tcgen05_fence_before()
 
                     # Apply exponential decay mask and convert to BF16
                     self.apply_decay_mask(tTR_rS, tTR_cS, tTR_rP, sDecayLUT, debug=False)
@@ -1884,17 +1906,21 @@ class LinearAttentionChunkwiseDecay:
 
                     # Wait for O_INTRA (PV result)
                     o_intra_handle = o_intra_consumer.wait_and_advance()
+                    tcgen05_fence_after()
                     tTR_tAcc_pv_i = tTR_tAcc_base_pv[(None, None, None, 0, 0, o_intra_handle.index)]
                     cute.copy(tiled_copy_t2r_pv, tTR_tAcc_pv_i, tTR_rAcc_pv)
                     cute.arch.fence_view_async_tmem_load()
+                    tcgen05_fence_before()
                     o_intra_handle.release()
 
                     # Wait for O_INTER (SQ result)
                     if chunk_start != 0 or cutlass.const_expr(self.has_initial_state):
                         o_inter_handle = o_inter_consumer.wait_and_advance()
+                        tcgen05_fence_after()
                         tTR_tAcc_sq_i = tTR_tAcc_base_sq[(None, None, None, 0, 0, o_inter_handle.index)]
                         cute.copy(tiled_copy_t2r_sq, tTR_tAcc_sq_i, tTR_rAcc_sq)
                         cute.arch.fence_view_async_tmem_load()
+                        tcgen05_fence_before()
                         o_inter_handle.release()
 
                     # Combine: O = (O_INTRA + O_INTER_decayed) * scale
@@ -1924,60 +1950,58 @@ class LinearAttentionChunkwiseDecay:
 
                 # -------------- Final State Output (ht) ----------------
                 if cutlass.const_expr(self.output_final_state):
-                    kv_handle = kv_consumer.wait_and_advance()
-                    tTR_tKVi = tTR_tKV[(None, None, None, kv_handle.index)]
-                    cute.copy(tiled_copy_t2r_kv, tTR_tKVi, tTR_rKV)
-                    cute.arch.fence_view_async_tmem_load()
-                    kv_handle.release()
+                    if seq_len > 0:
+                        kv_handle = kv_consumer.wait_and_advance()
+                        tcgen05_fence_after()
+                        tTR_tKVi = tTR_tKV[(None, None, None, kv_handle.index)]
+                        cute.copy(tiled_copy_t2r_kv, tTR_tKVi, tTR_rKV)
+                        cute.arch.fence_view_async_tmem_load()
+                        tcgen05_fence_before()
+                        kv_handle.release()
 
-                    if cutlass.const_expr(self.is_varlen):
-                        gState_ht = initial_state[None, None, (hidx, state_idx)]
-                    else:
-                        gState_ht = final_state[None, None, (hidx, state_idx)]
+                        if cutlass.const_expr(self.is_varlen):
+                            gState_ht = initial_state[None, None, (hidx, state_idx)]
+                        else:
+                            gState_ht = final_state[None, None, (hidx, state_idx)]
 
-                    # Store via SMEM transpose for coalesced GMEM writes
-                    out_flat = cute.make_tensor(tTR_rKV.iterator, layout=cute.make_layout(_D))
-                    _STRIP = 64
-                    _PAD = 4
-                    _VEC = 4
-                    _SMEM_STRIDE = _D + _PAD
-                    _CE_THREADS = self.threads_per_warp * len(self.cuda_warp_ids)
-                    _COLS_PER_THREAD = _D // _VEC
-                    _ROWS_PER_ITER = _CE_THREADS // _COLS_PER_THREAD
-                    _NUM_ITERS = _STRIP // _ROWS_PER_ITER
-                    row_in_iter = local_tidx // _COLS_PER_THREAD
-                    col_base = (local_tidx % _COLS_PER_THREAD) * _VEC
-                    for strip_idx in cutlass.range(_D // _STRIP):
-                        strip_base = strip_idx * (_STRIP * _D)
-                        strip_start = strip_idx * _STRIP
-                        # Each thread writes its V-row to padded SMEM
-                        if local_tidx >= strip_start:
-                            if local_tidx < strip_start + _STRIP:
-                                local_v = local_tidx - strip_start
-                                s_row = cute.make_tensor(
-                                    state_buf_ptr + local_v * _SMEM_STRIDE,
-                                    cute.make_layout(_D),
+                        # Store via SMEM transpose for coalesced GMEM writes
+                        out_flat = cute.make_tensor(tTR_rKV.iterator, layout=cute.make_layout(_D))
+                        _STRIP = 64
+                        _PAD = 4
+                        _VEC = 4
+                        _SMEM_STRIDE = _D + _PAD
+                        _CE_THREADS = self.threads_per_warp * len(self.cuda_warp_ids)
+                        _COLS_PER_THREAD = _D // _VEC
+                        _ROWS_PER_ITER = _CE_THREADS // _COLS_PER_THREAD
+                        _NUM_ITERS = _STRIP // _ROWS_PER_ITER
+                        row_in_iter = local_tidx // _COLS_PER_THREAD
+                        col_base = (local_tidx % _COLS_PER_THREAD) * _VEC
+                        for strip_idx in cutlass.range(_D // _STRIP):
+                            strip_base = strip_idx * (_STRIP * _D)
+                            strip_start = strip_idx * _STRIP
+                            # Each thread writes its V-row to padded SMEM
+                            if local_tidx >= strip_start:
+                                if local_tidx < strip_start + _STRIP:
+                                    local_v = local_tidx - strip_start
+                                    s_row = cute.make_tensor(
+                                        state_buf_ptr + local_v * _SMEM_STRIDE,
+                                        cute.make_layout(_D),
+                                    )
+                                    cute.autovec_copy(out_flat, s_row)
+                            cute.arch.barrier(barrier_id=5, number_of_threads=_CE_THREADS)
+                            # Cooperative coalesced padded SMEM → GMEM (row-by-row)
+                            for ci in cutlass.range(_NUM_ITERS, unroll_full=True):
+                                row = ci * _ROWS_PER_ITER + row_in_iter
+                                s_vec = cute.make_tensor(
+                                    state_buf_ptr + row * _SMEM_STRIDE + col_base,
+                                    cute.make_layout(_VEC),
                                 )
-                                cute.autovec_copy(out_flat, s_row)
-                        cute.arch.barrier(barrier_id=5, number_of_threads=_CE_THREADS)
-                        # Cooperative coalesced padded SMEM → GMEM (row-by-row)
-                        for ci in cutlass.range(_NUM_ITERS, unroll_full=True):
-                            row = ci * _ROWS_PER_ITER + row_in_iter
-                            s_vec = cute.make_tensor(
-                                state_buf_ptr + row * _SMEM_STRIDE + col_base,
-                                cute.make_layout(_VEC),
-                            )
-                            g_vec = cute.make_tensor(
-                                gState_ht.iterator + strip_base + row * _D + col_base,
-                                cute.make_layout(_VEC),
-                            )
-                            cute.autovec_copy(s_vec, g_vec)
-                        cute.arch.barrier(barrier_id=5, number_of_threads=_CE_THREADS)
-
-                # Advance k_stage_offset by number of chunks in this WU
-                # so next WU's k_stage_idx stays in sync with the K pipeline.
-                num_chunks_wu = (seq_len + Int32(C - 1)) // Int32(C)
-                k_stage_offset = k_stage_offset + num_chunks_wu
+                                g_vec = cute.make_tensor(
+                                    gState_ht.iterator + strip_base + row * _D + col_base,
+                                    cute.make_layout(_VEC),
+                                )
+                                cute.autovec_copy(s_vec, g_vec)
+                            cute.arch.barrier(barrier_id=5, number_of_threads=_CE_THREADS)
 
                 # --- End-of-WU: wait for Load warp's scheduling signal ---
                 if cutlass.const_expr(self.is_varlen and self.persistent):
@@ -3017,6 +3041,13 @@ def lightning_attn_fwd(
         raise ValueError(f"initial_state must have shape {(B, HV, D, D)}, got {tuple(initial_state.shape)}")
 
     O = torch.zeros_like(V)
+    if S == 0:
+        # No chunk publishes a KV accumulator. Preserve the input state without aliasing it.
+        if not output_final_state:
+            return O, None
+        if initial_state is not None:
+            return O, initial_state.clone()
+        return O, torch.zeros(B, HV, D, D, dtype=torch.float32, device=Q.device)
 
     has_initial_state = initial_state is not None
 

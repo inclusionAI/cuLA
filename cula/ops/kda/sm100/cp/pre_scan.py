@@ -24,6 +24,7 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 from cutlass.cute.typing import Float32, Int32, Int64
 
+from cula.ops.sm100.ptx import tcgen05_fence_after, tcgen05_fence_before
 from cula.utils import USE_FAST_MATH, assert_blackwell
 
 PRINT_DEBUG = False
@@ -743,7 +744,9 @@ class ChunkDeltaRulePreScanFused:
                 # WH MMA: acc = state @ W
                 state_h = state_smem_C.wait_and_advance()
                 w_h = load_w_C.wait_and_advance()
+                # Order both the incoming state and the recycled accumulator before MMA.
                 wh_h = wh_done_P.acquire_and_advance()
+                tcgen05_fence_after()
                 for kp in cutlass.range(cute.size(tCrW, mode=[2]), unroll_full=True):
                     wh_tiled_mma.set(tcgen05.Field.ACCUMULATE, cutlass.Boolean(kp != 0))
                     cute.gemm(
@@ -761,6 +764,7 @@ class ChunkDeltaRulePreScanFused:
                 vnew_h = vnew_smem_C.wait_and_advance()
                 kt_h = load_kt_C.wait_and_advance()
                 kv_h = kv_done_P.acquire_and_advance()
+                tcgen05_fence_after()
                 for kp in cutlass.range(cute.size(tCrKt, mode=[2]), unroll_full=True):
                     kv_tiled_mma.set(tcgen05.Field.ACCUMULATE, cutlass.Boolean(kp != 0))
                     cute.gemm(
@@ -868,8 +872,10 @@ class ChunkDeltaRulePreScanFused:
                 # R2T state → TMEM (triggers WH/WM MMA)
                 tRT_rState.store(h_vec_bf16)
                 state_h = state_smem_P.acquire_and_advance()
+                tcgen05_fence_after()
                 cute.copy(tiled_r2t_state, tRT_rState, tRT_tState[(None, None, None, None, 0)])
                 cute.arch.fence_view_async_tmem_store()
+                tcgen05_fence_before()
                 state_h.commit()
 
                 # Preload U from SMEM → registers (he mode only, overlapping WH MMA)
@@ -879,15 +885,18 @@ class ChunkDeltaRulePreScanFused:
                     for ei in cutlass.range_constexpr(cute.size(tTR_cM)):
                         v_coord, t_coord = tTR_cM[ei]
                         tTR_rU[ei] = sU_epi[(v_coord, t_coord, u_handle.index)].to(self.acc_dtype)
+                    cute.arch.sync_warp()
                     u_handle.release()
 
                 # ========================================
                 # Phase 2: Process WH/WM result → triggers KV/KM MMA
                 # ========================================
                 wh_h = wh_done_C.wait_and_advance()
+                tcgen05_fence_after()
                 tTR_rWH = cute.make_rmem_tensor(tTR_sWH.shape, self.acc_dtype)
                 cute.copy(tiled_t2r_wh, tTR_tWH[(None, None, None, wh_h.index)], tTR_rWH)
                 cute.arch.fence_view_async_tmem_load()
+                tcgen05_fence_before()
                 wh_h.release()
 
                 if is_he_mode:
@@ -909,8 +918,10 @@ class ChunkDeltaRulePreScanFused:
                 tRT_rVnew = cute.make_rmem_tensor(r2t_vnew_shape, self.io_dtype)
                 tRT_rVnew.store(vnew_vec_bf16)
                 vnew_h = vnew_smem_P.acquire_and_advance()
+                tcgen05_fence_after()
                 cute.copy(tiled_r2t_vnew, tRT_rVnew, tRT_tVnew[(None, None, None, None, 0)])
                 cute.arch.fence_view_async_tmem_store()
+                tcgen05_fence_before()
                 vnew_h.commit()
 
                 # ========================================
@@ -924,15 +935,21 @@ class ChunkDeltaRulePreScanFused:
                     for ei in cutlass.range(cute.size(tTR_rKV), unroll_full=True):
                         v_coord, k_coord = tTR_cM_h[ei]
                         tTR_rKV[ei] = tTR_rKV[ei] * sGK_smem[(k_coord, gk_h.index)]
+                    # Fence generic in-place stores to sGK_smem before TMA G2S reuses the slot,
+                    # and sync lanes before single-lane PipelineTmaAsync.consumer_release.
+                    cute.arch.fence_proxy("async.shared", space="cta")
+                    cute.arch.sync_warp()
                     gk_h.release()
 
                 # ========================================
                 # Phase 4: KV/KM update
                 # ========================================
                 kv_h = kv_done_C.wait_and_advance()
+                tcgen05_fence_after()
                 tTR_rUpdate = cute.make_rmem_tensor(tTR_sKV.shape, self.acc_dtype)
                 cute.copy(tiled_t2r_kv, tTR_tKV[(None, None, None, 0)], tTR_rUpdate)
                 cute.arch.fence_view_async_tmem_load()
+                tcgen05_fence_before()
                 kv_h.release()
 
                 h_vec = tTR_rKV.load()
@@ -973,6 +990,7 @@ class ChunkDeltaRulePreScanFused:
             pass
 
         # ===================== TMEM dealloc =====================
+        tmem.relinquish_alloc_permit()
         self.tmem_dealloc_sync_barrier.sync()
         tmem.free(tmem_ptr)
 
@@ -1030,9 +1048,9 @@ def _compile_pre_scan_variant(H, K, V, chunk_size, use_fast_math):
     return compiled_fn
 
 
-def _get_compiled_pre_scan(H, K, V, chunk_size):
+def _get_compiled_pre_scan(device_index, H, K, V, chunk_size):
     """Get compiled pre-scan kernel with lazy compilation + caching."""
-    key = (H, K, V, chunk_size, USE_FAST_MATH)
+    key = (device_index, H, K, V, chunk_size, USE_FAST_MATH)
     if key not in _pre_scan_kernel_cache:
         _pre_scan_kernel_cache[key] = _compile_pre_scan_variant(H, K, V, chunk_size, USE_FAST_MATH)
     return _pre_scan_kernel_cache[key]
@@ -1100,18 +1118,20 @@ def chunk_delta_rule_pre_scan(
     BV = 64
     num_v_tiles = (V + BV - 1) // BV
 
-    compiled_fn = _get_compiled_pre_scan(H, K, V, chunk_size)
-    compiled_fn(
-        k_kern,
-        w_kern,
-        u_kern,
-        gk_kern,
-        hm,
-        cu_seqlens_i32,
-        (S_split, T, H, K, V),
-        use_gk_flag,
-        num_v_tiles,
-    )
+    device_index = device.index if device.index is not None else 0
+    with torch.cuda.device(device):
+        compiled_fn = _get_compiled_pre_scan(device_index, H, K, V, chunk_size)
+        compiled_fn(
+            k_kern,
+            w_kern,
+            u_kern,
+            gk_kern,
+            hm,
+            cu_seqlens_i32,
+            (S_split, T, H, K, V),
+            use_gk_flag,
+            num_v_tiles,
+        )
 
     return hm
 

@@ -990,6 +990,7 @@ def intra_kernel(
                 sAqk[_row, _col_lo_bf16, _s] = cutlass.BFloat16(0.0)
                 sAqk[_row, _col_hi_bf16, _s] = cutlass.BFloat16(0.0)
                 sAkk[_row, _lane_id_warp, _s] = cutlass.Float32(0.0)
+                sAkk[_row, _lane_id_warp + 32, _s] = cutlass.Float32(0.0)
     cute.arch.barrier()
 
     # =====================================================================
@@ -2335,34 +2336,35 @@ def chunk_kda_fwd_intra_sm100_from_gk(
             cutlass.Int32(T_padded),
             stream,
         )
-        kernel = _INTRA_CACHE.get(("kernel", cache_key))
-        if kernel is None:
-            host_fn = make_host_function(
+        with torch.cuda.device(q.device):
+            kernel = _INTRA_CACHE.get(("kernel", cache_key))
+            if kernel is None:
+                host_fn = make_host_function(
+                    1,
+                    None,
+                    H_qk,
+                    H_v,
+                    is_varlen=True,
+                    T_padded=None,
+                    fp32_akk_workspace=True,
+                    beta_fp32=beta.dtype == torch.float32,
+                )
+                kernel = cute.compile(host_fn, *ct_args)
+                _INTRA_CACHE[("kernel", cache_key)] = kernel
+            kernel(*ct_args)
+            _run_akk_inv_fp32_physical(
+                A_kk_workspace,
+                A_kk,
                 1,
-                None,
-                H_qk,
+                NT,
                 H_v,
+                cu_ct,
+                ci_ct,
                 is_varlen=True,
-                T_padded=None,
-                fp32_akk_workspace=True,
-                beta_fp32=beta.dtype == torch.float32,
+                T_val=T_padded,
+                stream=stream,
+                cache_wrappers=False,
             )
-            kernel = cute.compile(host_fn, *ct_args)
-            _INTRA_CACHE[("kernel", cache_key)] = kernel
-        kernel(*ct_args)
-        _run_akk_inv_fp32_physical(
-            A_kk_workspace,
-            A_kk,
-            1,
-            NT,
-            H_v,
-            cu_ct,
-            ci_ct,
-            is_varlen=True,
-            T_val=T_padded,
-            stream=stream,
-            cache_wrappers=False,
-        )
         return (
             A_qk[:, :T_flat].view(B, T_total, H_v, BT),
             A_kk[:, :T_flat].view(B, T_total, H_v, BT),
@@ -2395,33 +2397,34 @@ def chunk_kda_fwd_intra_sm100_from_gk(
         cutlass.Int32(T_total),
         stream,
     )
-    kernel = _INTRA_CACHE.get(("kernel", cache_key))
-    if kernel is None:
-        host_fn = make_host_function(
-            B,
-            None,
-            H_qk,
-            H_v,
-            is_varlen=False,
-            fuse_akk_inv=not fp32_akk_inv,
-            fp32_akk_workspace=fp32_akk_inv,
-            beta_fp32=beta.dtype == torch.float32,
-        )
-        kernel = cute.compile(host_fn, *ct_args)
-        _INTRA_CACHE[("kernel", cache_key)] = kernel
-    kernel(*ct_args)
-    if fp32_akk_inv:
-        _run_akk_inv_fp32_physical(
-            A_kk_workspace,
-            A_kk,
-            B,
-            NT,
-            H_v,
-            cu_ct,
-            ci_ct,
-            is_varlen=False,
-            T_val=T_total,
-            stream=stream,
-            cache_wrappers=False,
-        )
+    with torch.cuda.device(q.device):
+        kernel = _INTRA_CACHE.get(("kernel", cache_key))
+        if kernel is None:
+            host_fn = make_host_function(
+                B,
+                None,
+                H_qk,
+                H_v,
+                is_varlen=False,
+                fuse_akk_inv=not fp32_akk_inv,
+                fp32_akk_workspace=fp32_akk_inv,
+                beta_fp32=beta.dtype == torch.float32,
+            )
+            kernel = cute.compile(host_fn, *ct_args)
+            _INTRA_CACHE[("kernel", cache_key)] = kernel
+        kernel(*ct_args)
+        if fp32_akk_inv:
+            _run_akk_inv_fp32_physical(
+                A_kk_workspace,
+                A_kk,
+                B,
+                NT,
+                H_v,
+                cu_ct,
+                ci_ct,
+                is_varlen=False,
+                T_val=T_total,
+                stream=stream,
+                cache_wrappers=False,
+            )
     return A_qk, A_kk

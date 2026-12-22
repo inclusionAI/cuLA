@@ -444,12 +444,15 @@ def pre_scan_kernel(
                 ii: cutlass.Constexpr[int] = i
                 tCrMAcc[ii] = tCrMAcc[ii] * sGt_s[tCcM[ii][0]]
             cute.gemm(tiled_mma_state, tCrMAcc, tCrKrA_m, tCrU_T_post, tCrMAcc)
+            # The transposed ldmatrix and the writeback own different lanes of each
+            # warp's M tile. Finish all reads before overwriting the BF16 mirror.
+            cute.arch.sync_warp()
             for i in cutlass.range_constexpr(cute.size(tCrMAcc)):
                 ii: cutlass.Constexpr[int] = i
                 tCsM[ii] = cutlass.BFloat16(tCrMAcc[ii])
 
-            cute.arch.barrier(barrier_id=1, number_of_threads=128)
             cute.arch.fence_view_async_shared()
+            cute.arch.barrier(barrier_id=1, number_of_threads=128)
             if warp_idx == 0:
                 with cute.arch.elect_one():
                     cute.arch.mbarrier_arrive(sMbarE_ptr + s_dyn)
@@ -653,8 +656,8 @@ def _compile_pre_scan(H, v_is_varlen):
     )
 
 
-def _get_compiled_pre_scan(H, v_is_varlen):
-    key = (H, v_is_varlen)
+def _get_compiled_pre_scan(device_index, H, v_is_varlen):
+    key = (device_index, H, v_is_varlen)
     cached = _prescan_kernel_cache.get(key)
     if cached is None:
         cached = _compile_pre_scan(H, v_is_varlen)
@@ -686,25 +689,28 @@ def launch_pre_scan(
         dummy = _get_dummy_int32(v.device)
         v_tile_starts = dummy
         v_tile_actual_lens = dummy
-    compiled_fn = _get_compiled_pre_scan(H, v_is_varlen)
-    stream = _get_current_custream()
-    # TMA descriptors are (re)built inside run_pre_scan from the dynamic Int32
-    # dims every launch, so one compiled kernel serves all shapes.
-    compiled_fn(
-        v.view(T_total, H, D),
-        beta,
-        ws_kd,
-        ws_kr,
-        ws_gt,
-        ws_inv,
-        seg_cu_tiles,
-        seg_order,
-        b_state.reshape(-1),
-        m_state.reshape(-1),
-        v_tile_starts,
-        v_tile_actual_lens,
-        total_tiles,
-        T_total,
-        seg_order.numel(),
-        stream,
-    )
+    device = v.device
+    device_index = device.index if device.index is not None else 0
+    with torch.cuda.device(device):
+        compiled_fn = _get_compiled_pre_scan(device_index, H, v_is_varlen)
+        stream = _get_current_custream(device)
+        # TMA descriptors are (re)built inside run_pre_scan from the dynamic Int32
+        # dims every launch, so one compiled kernel serves all shapes.
+        compiled_fn(
+            v.view(T_total, H, D),
+            beta,
+            ws_kd,
+            ws_kr,
+            ws_gt,
+            ws_inv,
+            seg_cu_tiles,
+            seg_order,
+            b_state.reshape(-1),
+            m_state.reshape(-1),
+            v_tile_starts,
+            v_tile_actual_lens,
+            total_tiles,
+            T_total,
+            seg_order.numel(),
+            stream,
+        )

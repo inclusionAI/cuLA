@@ -62,7 +62,14 @@ def _prepare_bwd_intra_varlen_metadata(
 
 def _is_bwd_intra_cutedsl_supported(
     q: torch.Tensor,
+    k: torch.Tensor,
     g: torch.Tensor,
+    dAqk: torch.Tensor,
+    dAkk: torch.Tensor,
+    dq: torch.Tensor,
+    dk: torch.Tensor,
+    db: torch.Tensor,
+    dg: torch.Tensor,
     chunk_size: int,
     safe_gate: bool,
 ) -> bool:
@@ -73,6 +80,15 @@ def _is_bwd_intra_cutedsl_supported(
         and chunk_size == 64
         and q.shape[-1] == 128
         and g.shape[2] == q.shape[2]
+        and q.dtype == torch.bfloat16
+        and k.dtype == torch.bfloat16
+        and g.dtype == torch.float32
+        and dAqk.dtype == torch.float32
+        and dAkk.dtype == torch.float32
+        and dq.dtype == torch.float32
+        and dk.dtype == torch.float32
+        and db.dtype == torch.float32
+        and dg.dtype == torch.float32
     )
 
 
@@ -508,7 +524,7 @@ def _chunk_kda_bwd_intra_cutedsl(
     chunk_size: int = 64,
     safe_gate: bool = False,
 ):
-    if not _is_bwd_intra_cutedsl_supported(q, g, chunk_size, safe_gate):
+    if not _is_bwd_intra_cutedsl_supported(q, k, g, dAqk, dAkk, dq, dk, db, dg, chunk_size, safe_gate):
         return _chunk_kda_bwd_intra_triton(
             q=q,
             k=k,

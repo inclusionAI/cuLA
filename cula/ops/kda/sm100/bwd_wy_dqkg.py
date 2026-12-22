@@ -1730,8 +1730,8 @@ class ChunkKdaBwdWyDqkgFused:
                     pipeline_mma_dvb.consumer_wait(mma_dvb_consumer_state)
                     tcgen05_fence_after()
                     dvb_i32 = tcgen05_ld_32x32b(bv_num_cols_per_wg, TMEM_FLEX_OFF + wg_idx * bv_num_cols_per_wg)
-                    tcgen05_fence_before()
                     cute.arch.fence_view_async_tmem_load()
+                    tcgen05_fence_before()
 
                     pipeline_mma_dvb.consumer_release(mma_dvb_consumer_state)
                     mma_dvb_consumer_state.advance()
@@ -1820,8 +1820,8 @@ class ChunkKdaBwdWyDqkgFused:
                 pipeline_mma_dq.consumer_wait(mma_dq_consumer_state)
                 tcgen05_fence_after()
                 dq_i32 = tcgen05_ld_32x32b(bk_num_cols_per_wg, TMEM_DQ_ACC_OFF + wg_idx * bk_num_cols_per_wg)
-                tcgen05_fence_before()
                 cute.arch.fence_view_async_tmem_load()
+                tcgen05_fence_before()
 
                 pipeline_mma_dq.consumer_release(mma_dq_consumer_state)
                 mma_dq_consumer_state.advance()
@@ -1849,8 +1849,8 @@ class ChunkKdaBwdWyDqkgFused:
                 pipeline_mma_dw.consumer_wait(mma_dw_consumer_state)
                 tcgen05_fence_after()
                 dw_i32 = tcgen05_ld_32x32b(bk_num_cols_per_wg, TMEM_DW_ACC_OFF + wg_idx * bk_num_cols_per_wg)
-                tcgen05_fence_before()
                 cute.arch.fence_view_async_tmem_load()
+                tcgen05_fence_before()
 
                 pipeline_mma_dw.consumer_release(mma_dw_consumer_state)
                 mma_dw_consumer_state.advance()
@@ -1918,8 +1918,8 @@ class ChunkKdaBwdWyDqkgFused:
                 pipeline_mma_dkgb.consumer_wait(mma_dgkb_consumer_state)
                 tcgen05_fence_after()
                 dkgb_i32 = tcgen05_ld_32x32b(bk_num_cols_per_wg, TMEM_DKGB_ACC_OFF + wg_idx * bk_num_cols_per_wg)
-                tcgen05_fence_before()
                 cute.arch.fence_view_async_tmem_load()
+                tcgen05_fence_before()
 
                 pipeline_mma_dkgb.consumer_release(mma_dgkb_consumer_state)
                 mma_dgkb_consumer_state.advance()
@@ -1960,8 +1960,8 @@ class ChunkKdaBwdWyDqkgFused:
                 pipeline_mma_dk.consumer_wait(mma_dk_consumer_state)
                 tcgen05_fence_after()
                 dk_i32 = tcgen05_ld_32x32b(bk_num_cols_per_wg, TMEM_DK_ACC_OFF + wg_idx * bk_num_cols_per_wg)
-                tcgen05_fence_before()
                 cute.arch.fence_view_async_tmem_load()
+                tcgen05_fence_before()
 
                 pipeline_mma_dk.consumer_release(mma_dk_consumer_state)
                 mma_dk_consumer_state.advance()
@@ -2066,18 +2066,20 @@ class ChunkKdaBwdWyDqkgFused:
                 pipeline_store_dg.producer_commit(store_dg_producer_state)
                 store_dg_producer_state.advance()
 
+                cute.arch.sync_warp()
                 pipeline_load_g.consumer_release(load_g_consumer_state)
                 load_g_consumer_state.advance()
 
                 pipeline_mma_dA.consumer_wait(mma_dA_consumer_state)
                 tcgen05_fence_after()
                 dA_i32 = tcgen05_ld_32x32b(bt_num_cols_per_wg, TMEM_DA_ACC_OFF + wg_idx * bt_num_cols_per_wg)
-                tcgen05_fence_before()
                 cute.arch.fence_view_async_tmem_load()
+                tcgen05_fence_before()
 
                 pipeline_mma_dA.consumer_release(mma_dA_consumer_state)
                 mma_dA_consumer_state.advance()
                 # NOTE: only release k smem after dA finished, because kg reuses k smem in dA += dw @ kg^T
+                cute.arch.sync_warp()
                 pipeline_load_k.consumer_release(load_k_consumer_state)
                 load_k_consumer_state.advance()
 
@@ -2116,8 +2118,8 @@ class ChunkKdaBwdWyDqkgFused:
                 pipeline_mma_dA2.consumer_wait(mma_dA2_consumer_state)
                 tcgen05_fence_after()
                 dA2_i32 = tcgen05_ld_32x32b(bt_num_cols_per_wg, TMEM_DA2_ACC_OFF + wg_idx * bt_num_cols_per_wg)
-                tcgen05_fence_before()
                 cute.arch.fence_view_async_tmem_load()
+                tcgen05_fence_before()
 
                 pipeline_prologue_dA3.producer_acquire(prologue_dA3_producer_state)
                 # write dA2 to smem notify dA2 = A @ dA2
@@ -2141,8 +2143,8 @@ class ChunkKdaBwdWyDqkgFused:
                 pipeline_mma_dA3.consumer_wait(mma_dA3_consumer_state)
                 tcgen05_fence_after()
                 dA3_i32 = tcgen05_ld_32x32b(bt_num_cols_per_wg, TMEM_DA2_ACC_OFF + wg_idx * bt_num_cols_per_wg)
-                tcgen05_fence_before()
                 cute.arch.fence_view_async_tmem_load()
+                tcgen05_fence_before()
 
                 # release mma dA2 after dA3 is finished, protect DA2 TMEM
                 pipeline_mma_dA2.consumer_release(mma_dA2_consumer_state)
@@ -2150,6 +2152,7 @@ class ChunkKdaBwdWyDqkgFused:
                 pipeline_mma_dA3.consumer_release(mma_dA3_consumer_state)
                 mma_dA3_consumer_state.advance()
                 # NOTE: release smem Q because we reuse to store bf16 dA
+                cute.arch.sync_warp()
                 pipeline_load_q.consumer_release(load_q_consumer_state)
                 load_q_consumer_state.advance()
 
@@ -2453,6 +2456,7 @@ class ChunkKdaBwdWyDqkgFused:
                                 smem_store_bf16x8_sw128(sA_raw_ptr, row, col * 8, zeros8)
                     # Make generic-proxy SMEM stores visible to UMMA async-proxy readers.
                     cute.arch.fence_proxy("async.shared", space="cta")
+                    cute.arch.sync_warp()
 
                 for v_iter in cutlass.range(self.num_v_tiles):
                     is_accum = False if v_iter == 0 else True
@@ -2471,9 +2475,11 @@ class ChunkKdaBwdWyDqkgFused:
                                     # dv tile uses the same Swizzle<3,4,3> physical mapping.
                                     smem_store_bf16x8_sw128(sDo_raw_ptr, row, col * 8, zeros8)
                         cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.arch.sync_warp()
 
                     if v_iter == 0:
                         pipeline_mma_dq.producer_acquire(mma_dq_producer_state)
+                        tcgen05_fence_after()
 
                     # dq+=do@h
                     sDo_k_cur = sDo_k[(None, None, None, vloop_stage_idx)]
@@ -2507,11 +2513,14 @@ class ChunkKdaBwdWyDqkgFused:
                                     # dv tile uses the same Swizzle<3,4,3> physical mapping.
                                     smem_store_bf16x8_sw128(sDv_raw, row, col * 8, zeros8)
                         cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.arch.sync_warp()
 
                     # if lane_idx == 0:
                     #     cute.printf("V_iter", v_iter)
                     #     cute.print_tensor(sDv[None, None, None, vloop_stage_idx])
                     pipeline_mma_dvb.producer_acquire(mma_dvb_producer_state)
+                    # Every V tile overwrites the same TMEM columns after the readers release them.
+                    tcgen05_fence_after()
                     sDv_mn_cur = sDv_mn[(None, None, None, vloop_stage_idx)]
                     sA_mn_cur = sA_mn[(None, None, None, a_stage_idx)]
                     desc_a_i64 = smem_descriptor_to_int(make_umma_smem_desc(sA_mn_cur.iterator, sA_mn_cur.layout, "mn"))
@@ -2528,6 +2537,7 @@ class ChunkKdaBwdWyDqkgFused:
                     # dw += dv @ h
                     if v_iter == 0:
                         pipeline_mma_dw.producer_acquire(mma_dw_producer_state)
+                        tcgen05_fence_after()
 
                     sDv_k_cur = sDv_k[(None, None, None, vloop_stage_idx)]
                     desc_a_i64 = smem_descriptor_to_int(make_umma_smem_desc(sDv_k_cur.iterator, sDv_k_cur.layout, "k"))
@@ -2551,9 +2561,11 @@ class ChunkKdaBwdWyDqkgFused:
                                     # dv tile uses the same Swizzle<3,4,3> physical mapping.
                                     smem_store_bf16x8_sw128(sV_raw, row, col * 8, zeros8)
                         cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.arch.sync_warp()
 
                     if v_iter == 0:
                         pipeline_mma_dA.producer_acquire(mma_dA_producer_state)
+                        tcgen05_fence_after()
 
                     sV_k_cur = sV_k[(None, None, None, vloop_stage_idx)]
                     desc_a_i64 = smem_descriptor_to_int(make_umma_smem_desc(sDv_k_cur.iterator, sDv_k_cur.layout, "k"))
@@ -2590,10 +2602,12 @@ class ChunkKdaBwdWyDqkgFused:
                                     # dv tile uses the same Swizzle<3,4,3> physical mapping.
                                     smem_store_bf16x8_sw128(sDvnew_raw_ptr, row, col * 8, zeros8)
                         cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.arch.sync_warp()
 
                     mbarrier_wait(bar_tma_dh_ptr + vloop_stage_idx, vloop_phase)
                     if v_iter == 0:
                         pipeline_mma_dk.producer_acquire(mma_dk_producer_state)
+                        tcgen05_fence_after()
 
                     sVnew_k_cur = sVnew_k[(None, None, None, vloop_stage_idx)]
                     sDh_k_cur = sDh_k[(None, None, None, vloop_stage_idx)]
@@ -2627,6 +2641,7 @@ class ChunkKdaBwdWyDqkgFused:
                 cute.arch.fence_proxy("async.shared", space="cta")
                 # dkgb = A @ dw
                 pipeline_mma_dkgb.producer_acquire(mma_dgkb_producer_state)
+                tcgen05_fence_after()
                 sA_mn_cur = sA_mn[(None, None, None, a_stage_idx)]
                 sDw_mn_cur = sDw_mn[(None, None, None, 0)]
                 desc_a_i64 = smem_descriptor_to_int(make_umma_smem_desc(sA_mn_cur.iterator, sA_mn_cur.layout, "mn"))
@@ -2665,6 +2680,7 @@ class ChunkKdaBwdWyDqkgFused:
                 pipeline_mma_dA2.producer_acquire(mma_dA2_producer_state)
                 pipeline_prologue_dA2.consumer_wait(prologue_dA2_consumer_state)
                 cute.arch.fence_proxy("async.shared", space="cta")
+                tcgen05_fence_after()
 
                 sDA_k_cur = sDA_k[(None, None, None, 0)]
                 sA_k_cur = sA_k[(None, None, None, a_stage_idx)]
@@ -2683,6 +2699,7 @@ class ChunkKdaBwdWyDqkgFused:
                 pipeline_mma_dA3.producer_acquire(mma_dA3_producer_state)
                 pipeline_prologue_dA3.consumer_wait(prologue_dA3_consumer_state)
                 cute.arch.fence_proxy("async.shared", space="cta")
+                tcgen05_fence_after()
 
                 sA_mn_cur = sA_mn[(None, None, None, a_stage_idx)]
                 sDA_mn_cur = sDA_mn[(None, None, None, 0)]
@@ -2772,16 +2789,18 @@ class ChunkKdaBwdWyDqkgFused:
                             ).toint()
                             store_256b(dg_base_addr, dg_store_i32_vec)
                 else:
-                    # Non-tail chunk, TMA store
-                    cute.arch.fence_proxy("async.shared", space="cta")
-                    cute.copy(
-                        tma_atom_dg,
-                        tDGsDG[(None, 0)],  # hardcode stage to 0 because kloop_stage is 1
-                        tDGgDG[(None, tile_idx, 0)],
-                    )
-                    cute.arch.cp_async_bulk_commit_group()
-                    cute.arch.cp_async_bulk_wait_group(0, read=True)
+                    # Non-tail chunk, TMA store (issue from a single aux warp only)
+                    if warp_idx == self.aux_warp_ids[0]:
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.copy(
+                            tma_atom_dg,
+                            tDGsDG[(None, 0)],  # hardcode stage to 0 because kloop_stage is 1
+                            tDGgDG[(None, tile_idx, 0)],
+                        )
+                        cute.arch.cp_async_bulk_commit_group()
+                        cute.arch.cp_async_bulk_wait_group(0, read=True)
 
+                cute.arch.sync_warp()
                 pipeline_store_dg.consumer_release(store_dg_consumer_state)
                 store_dg_consumer_state.advance()
                 pipeline_load_g.consumer_release(load_g_store_consumer_state)
@@ -2957,12 +2976,27 @@ def _compile_bwd_wy_variant(H, HV, K, V, scale, chunk_size, beta_dtype, use_fast
     return compiled_fn
 
 
-def _get_compiled_bwd_wy(H, HV, K, V, scale, chunk_size, beta_dtype):
+def _get_compiled_bwd_wy(H, HV, K, V, scale, chunk_size, beta_dtype, device=None):
     """Get a compiled ChunkKdaBwdWyDqkgFused kernel with on-demand (lazy) compilation.
 
-    Cache key: (H, HV, K, V, scale, chunk_size, beta_dtype, USE_FAST_MATH)
+    Cache key: (device_index, major, minor, sm_count, H, HV, K, V, scale, chunk_size, beta_dtype, USE_FAST_MATH)
     """
-    key = (H, HV, K, V, scale, chunk_size, beta_dtype, USE_FAST_MATH)
+    device_index = device.index if (device is not None and device.index is not None) else torch.cuda.current_device()
+    props = torch.cuda.get_device_properties(device)
+    key = (
+        device_index,
+        props.major,
+        props.minor,
+        props.multi_processor_count,
+        H,
+        HV,
+        K,
+        V,
+        scale,
+        chunk_size,
+        beta_dtype,
+        USE_FAST_MATH,
+    )
     if key not in _bwd_wy_kernel_cache:
         _bwd_wy_kernel_cache[key] = _compile_bwd_wy_variant(
             H,
@@ -3042,16 +3076,6 @@ def chunk_kda_bwd_wy_dqkg_fused(
     db = torch.empty(1, T_total, HV, dtype=torch.float32, device=device)
     dA = torch.empty(1, T_total, HV, BT, dtype=torch.float32, device=device)
 
-    compiled_fn = _get_compiled_bwd_wy(
-        H,
-        HV,
-        K,
-        V,
-        scale,
-        chunk_size,
-        beta_dtype,
-    )
-
     if B != 1:
         q = q.reshape(1, T_total, H, K)
         k = k.reshape(1, T_total, H, K)
@@ -3065,33 +3089,45 @@ def chunk_kda_bwd_wy_dqkg_fused(
         dh = dh.reshape(1, total_nt_val, HV, K, V)
         dv = dv.reshape(1, T_total, HV, V)
 
-    # TVM-FFI call
-    compiled_fn(
-        # Inputs
-        q,
-        k,
-        v,
-        v_new,
-        g,
-        beta,
-        A,
-        h,
-        do,
-        dh,
-        dv,
-        # Outputs
-        dq,
-        dk,
-        dv2,
-        dg,
-        db,
-        dA,
-        # Metadata
-        cu_seqlens,
-        chunk_indices,
-        ps,
-        Int32(total_nt_val),
-    )
+    with torch.cuda.device(device):
+        compiled_fn = _get_compiled_bwd_wy(
+            H,
+            HV,
+            K,
+            V,
+            scale,
+            chunk_size,
+            beta_dtype,
+            device=device,
+        )
+
+        # TVM-FFI call
+        compiled_fn(
+            # Inputs
+            q,
+            k,
+            v,
+            v_new,
+            g,
+            beta,
+            A,
+            h,
+            do,
+            dh,
+            dv,
+            # Outputs
+            dq,
+            dk,
+            dv2,
+            dg,
+            db,
+            dA,
+            # Metadata
+            cu_seqlens,
+            chunk_indices,
+            ps,
+            Int32(total_nt_val),
+        )
 
     # rearrange back
     if B != 1:

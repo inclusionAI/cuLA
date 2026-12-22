@@ -163,9 +163,9 @@ for i in range(C):
 - **位置**: TMEM offset `tmem_kv_cols_offset` (FP32)
 - **形状**: (D, D) FP32 累加器
 - **生命周期**: 跨 chunk 持久存在 (WU 内)
-- **双视图**:
-  - `tCtAccKV`: FP32 状态累加
-  - `tCtAccKV16`: 重解释为 BF16，做 SQ MMA A 操作数
+- FP32 累加器与 SQ 的 BF16 输入占用两块独立的 TMEM。CUDA 线程读出上一个 chunk 的状态，将未衰减的 BF16 副本写入 KV16，并把按当前 chunk 有效长度衰减的 FP32 状态写回 KV。
+- `kv16` 使用 `PipelineAsyncUmma`。所有 CUDA 生产线程完成两次写入后才发布状态，MMA warp 通过异步完成通知归还 KV16 槽。CUDA 线程在 FP32 写回完成后才归还 KV 槽。
+- 读取 MMA 结果时，先等待对应的 full barrier，再执行 `tcgen05_fence_after()`。所有 TMEM 读取完成后，执行 `tcgen05_fence_before()` 再归还槽。MMA warp 重新取得槽后也需要 `tcgen05_fence_after()`。
 
 ## Persistent / Varlen 支持
 
@@ -182,6 +182,7 @@ for i in range(C):
 - 支持 `h0` (initial state) 和 `ht` (final state) 输入/输出
 - h0 写入 TMEM State 区域 (FP32)
 - ht 在最后一个 chunk 后从 State 读出
+- 空序列跳过所有 KV 交接。变长模式保留原状态，定长模式返回初始状态的副本，未提供初始状态时返回零状态。
 
 ## 关键优化
 

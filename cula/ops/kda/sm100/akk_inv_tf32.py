@@ -24,6 +24,7 @@ Precision choices:
     first CuTeDSL version; TF32 truncation is still done only by MMA hardware.
 """
 
+import cuda.bindings.driver as cuda
 import cutlass
 import cutlass.cute as cute
 import cutlass.utils as utils
@@ -390,15 +391,16 @@ def akk_inv_tf32_kernel(
             value = cutlass.Float32(0.0)
         sAkk[row, col] = value
 
-    if tidx < BS:
-        beta_t = chunk_start + tidx
-        beta_val = cutlass.Float32(0.0)
-        if IS_VARLEN:
-            if beta_t < eos:
+    if cutlass.const_expr(APPLY_BETA_EPILOGUE):
+        if tidx < BS:
+            beta_t = chunk_start + tidx
+            beta_val = cutlass.Float32(0.0)
+            if IS_VARLEN:
+                if beta_t < eos:
+                    beta_val = cutlass.Float32(mBeta[b_idx, beta_t, h_idx])
+            else:
                 beta_val = cutlass.Float32(mBeta[b_idx, beta_t, h_idx])
-        else:
-            beta_val = cutlass.Float32(mBeta[b_idx, beta_t, h_idx])
-        sBeta[tidx] = beta_val
+            sBeta[tidx] = beta_val
     cute.arch.barrier()
 
     if tidx < 64:
@@ -493,6 +495,7 @@ def akk_inv_tf32_host(
     IS_VARLEN: cutlass.Constexpr[int],
     T_VAL: cutlass.Constexpr[int],
     APPLY_BETA_EPILOGUE: cutlass.Constexpr[int] = 0,
+    stream=None,
 ):
     in_layout = cute.make_layout((B, T_VAL, H, BS), stride=(T_VAL * H * BS, H * BS, BS, 1))
     out_layout = cute.make_layout((B, T_VAL, H, BS), stride=(T_VAL * H * BS, H * BS, BS, 1))
@@ -502,7 +505,7 @@ def akk_inv_tf32_host(
     stmp_layout = cute.make_layout((TMP_SLOTS, SB, SB), stride=(SB * TMP_STRIDE, TMP_STRIDE, 1))
     smem_bytes = BS * AKK_STRIDE * 4 + TMP_SLOTS * SB * TMP_STRIDE * 4 + BS * 4 + 256
 
-    akk_inv_tf32_kernel(
+    kernel = akk_inv_tf32_kernel(
         gA_in,
         gA_out,
         Beta_in,
@@ -514,11 +517,20 @@ def akk_inv_tf32_host(
         mChunkIndices,
         IS_VARLEN,
         APPLY_BETA_EPILOGUE,
-    ).launch(
-        grid=(H, NT, B),
-        block=(THREADS, 1, 1),
-        smem=smem_bytes,
     )
+    if cutlass.const_expr(stream is None):
+        kernel.launch(
+            grid=(H, NT, B),
+            block=(THREADS, 1, 1),
+            smem=smem_bytes,
+        )
+    else:
+        kernel.launch(
+            grid=(H, NT, B),
+            block=(THREADS, 1, 1),
+            smem=smem_bytes,
+            stream=stream,
+        )
 
 
 _compile_cache = {}
@@ -555,11 +567,16 @@ def akk_inv_tf32(
     B, T_VAL, H, _ = a_logical_lower.shape
     if T_VAL % BS != 0:
         raise ValueError("equal-length path requires T to be a multiple of 64")
+    if apply_beta_epilogue and tuple(beta.shape) != (B, T_VAL, H):
+        raise ValueError(f"beta must have shape {(B, T_VAL, H)}, got {tuple(beta.shape)}")
+    a_logical_lower = a_logical_lower.contiguous()
+    beta = beta.contiguous()
     out = torch.empty_like(a_logical_lower)
     cu, ci, cu_ct, ci_ct = _make_eqlen_metadata(a_logical_lower.device)
     a_in = _wrap_tensor(a_logical_lower, cutlass.BFloat16, dynamic=False)
     a_out = _wrap_tensor(out, cutlass.BFloat16, dynamic=False)
     beta_ct = _wrap_tensor(beta, cutlass.BFloat16, dynamic=True)
+    stream = cuda.CUstream(int(torch.cuda.current_stream(a_logical_lower.device).cuda_stream))
     key = (
         "tf32",
         a_logical_lower.device.index or 0,
@@ -568,21 +585,23 @@ def akk_inv_tf32(
         H,
         bool(apply_beta_epilogue),
     )
-    if key not in _compile_cache:
-        _compile_cache[key] = cute.compile(
-            akk_inv_tf32_host,
-            a_in,
-            a_out,
-            beta_ct,
-            B,
-            T_VAL // BS,
-            H,
-            cu_ct,
-            ci_ct,
-            0,
-            T_VAL,
-            int(apply_beta_epilogue),
-        )
-    _compile_cache[key](a_in, a_out, beta_ct, cu_ct, ci_ct)
+    with torch.cuda.device(a_logical_lower.device):
+        if key not in _compile_cache:
+            _compile_cache[key] = cute.compile(
+                akk_inv_tf32_host,
+                a_in,
+                a_out,
+                beta_ct,
+                B,
+                T_VAL // BS,
+                H,
+                cu_ct,
+                ci_ct,
+                0,
+                T_VAL,
+                int(apply_beta_epilogue),
+                stream,
+            )
+        _compile_cache[key](a_in, a_out, beta_ct, cu_ct, ci_ct, stream)
     del cu, ci
     return out

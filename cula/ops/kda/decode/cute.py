@@ -121,10 +121,14 @@ def _select_small_blocks_per_state(N: int, H: int, HV: int, V: int) -> int:
     if N <= 4:
         # For N=4, the path is launch-overhead dominated. Splitting all the way
         # to 8 CTAs per state over-fragments the work and hurts latency.
-        return min(N4_NUM_BLOCKS_PER_STATE_SMALL, num_v_tiles_small)
-    if N * H <= MICRO_BATCH_NH_THRESHOLD:
-        return min(4, num_v_tiles_small)
-    return NUM_BLOCKS_PER_STATE_SMALL
+        target = min(N4_NUM_BLOCKS_PER_STATE_SMALL, num_v_tiles_small)
+    elif N * H <= MICRO_BATCH_NH_THRESHOLD:
+        target = min(4, num_v_tiles_small)
+    else:
+        target = min(NUM_BLOCKS_PER_STATE_SMALL, num_v_tiles_small)
+    while target > 1 and num_v_tiles_small % target != 0:
+        target -= 1
+    return target
 
 
 def _try_fast_dense_decode(
@@ -249,6 +253,11 @@ def _try_fast_dense_decode(
         use_small_batch and dense_small_hv_parallel_head_threshold >= H and N <= DENSE_SMALL_HV_PARALLEL_MAX_N
     )
     num_blocks_per_state_small = _select_small_blocks_per_state(N, H, HV, V)
+    if use_small_batch:
+        assert (V // TILE_V_SMALL) % num_blocks_per_state_small == 0, (
+            f"V // TILE_V_SMALL ({V // TILE_V_SMALL}) must be divisible by "
+            f"num_blocks_per_state_small ({num_blocks_per_state_small})"
+        )
 
     compiled_kernel = _get_compiled_kernel(
         N,
@@ -441,6 +450,11 @@ def _try_fast_dense_packed_decode(
             use_small_batch and dense_small_hv_parallel_head_threshold >= H and N <= DENSE_SMALL_HV_PARALLEL_MAX_N
         )
     num_blocks_per_state_small = _select_small_blocks_per_state(N, H, HV, V)
+    if use_small_batch:
+        assert (V // TILE_V_SMALL) % num_blocks_per_state_small == 0, (
+            f"V // TILE_V_SMALL ({V // TILE_V_SMALL}) must be divisible by "
+            f"num_blocks_per_state_small ({num_blocks_per_state_small})"
+        )
 
     compiled_kernel = _get_compiled_packed_kernel(
         N,
@@ -2619,6 +2633,11 @@ def kda_packed_decode(
             use_small_batch and dense_small_hv_parallel_head_threshold >= H and N <= DENSE_SMALL_HV_PARALLEL_MAX_N
         )
     num_blocks_per_state_small = _select_small_blocks_per_state(N, H, HV, V)
+    if use_small_batch:
+        assert (V // TILE_V_SMALL) % num_blocks_per_state_small == 0, (
+            f"V // TILE_V_SMALL ({V // TILE_V_SMALL}) must be divisible by "
+            f"num_blocks_per_state_small ({num_blocks_per_state_small})"
+        )
 
     compiled_kernel = _get_compiled_packed_kernel(
         N,

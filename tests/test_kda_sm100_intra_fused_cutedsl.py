@@ -7,13 +7,14 @@ import torch.nn.functional as F
 
 from cula.ops.kda.sm100.intra_fused import chunk_kda_fwd_intra_sm100_from_gk
 from cula.ops.kda.sm100.recompute_wu import recompute_w_u_fwd
+from cula.utils import is_blackwell
 
 pytestmark = pytest.mark.cula_slow
 
 
 def _requires_sm100():
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
-        pytest.skip("SM100 CUDA device required")
+    if not torch.cuda.is_available() or not is_blackwell():
+        pytest.skip("SM100 or SM103 CUDA device required")
 
 
 def _chunk_fp64_oracle(q, k, v, gk, beta, scale, chunk_size):

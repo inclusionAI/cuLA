@@ -107,6 +107,8 @@ $$o = \text{scale} \cdot (q \odot 2^g) @ h + \text{tril}(A_{qk}) @ v$$
 6. **CUDA warps**: T2R 读 acc_qh 和 acc_av → 计算 `o = scale * qh + av` → 转 BF16 → R2S 写 sO → signal Store
 7. **Store warp**: TMA S2G 写 o 到 GMEM
 
+两个输出累加器占用不同的 TMEM 区域，但共用一个 `acc_done` 槽。MMA warp 在 QH 写入前取得该槽，在 AV 完成后一起发布。CUDA 线程等待 `acc_done` 后执行 `tcgen05_fence_after()`，两次 T2R 都完成后再执行 `tcgen05_fence_before()` 并归还槽。
+
 ## Persistent / Varlen 支持
 
 ### Persistent 模式 (occ=1)
@@ -115,7 +117,7 @@ $$o = \text{scale} \cdot (q \odot 2^g) @ h + \text{tril}(A_{qk}) @ v$$
 
 ### Non-Persistent 模式 (occ=2)
 - 所有 pipeline 降为 1-stage
-- Grid = (num_v_tiles, NT, B×H)
+- 定长模式的 grid 为 `(num_v_tiles, NT, B×HV)`。变长模式使用一维 grid，每个 CTA 根据 block 索引解码一个 WU。
 
 ### Varlen
 - `domain_offset` 偏移 TMA tensor，使用 `cu_seqlens` 和 `chunk_indices` 解码 work unit

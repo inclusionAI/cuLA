@@ -119,6 +119,12 @@ KV MMA 按 K 维度分块累加 (`ACCUMULATE = kp != 0`)。
 
 每个 WU = 一个 BV tile × 一个 sequence (所有 chunks):
 
+### TMEM 交接
+
+`delta_h` 和 SM100 CP 预扫描都复用 WH 和 KV 累加器。CUDA 线程取得状态或 v_new 槽后执行 `tcgen05_fence_after()`，写入 TMEM，等待 `tcgen05.wait::st` 完成，再执行 `tcgen05_fence_before()` 并发布。MMA warp 等到输入和目标槽都就绪后，再执行 `tcgen05_fence_after()` 并发起 MMA。
+
+CUDA 线程等待 MMA 完成后执行 `tcgen05_fence_after()`，读出累加器并等待 `tcgen05.wait::ld`，最后执行 `tcgen05_fence_before()` 并归还槽。每个 chunk 都要遵循这一顺序。
+
 ### Per-Chunk 迭代:
 
 1. **Phase 1 — 发布 h state**:

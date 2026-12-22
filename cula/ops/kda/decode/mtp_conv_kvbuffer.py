@@ -138,7 +138,7 @@ def _conv_channel_segment(
             for w in cutlass.range_constexpr(W - 2):
                 r_hist[w] = r_hist[w + 1]
             r_hist[W - 2] = x_new
-            if save_window:
+            if save_window and iw_idx >= 0:
                 for w in cutlass.range_constexpr(W - 1):
                     inter_conv_window[iw_idx, i_t, channel, w] = r_hist[w]
 
@@ -267,7 +267,7 @@ def kda_conv_mtp_tensor_core_kvbuffer_kernel(
     ppw_tc: cutlass.Constexpr[int] = (2 * T * T + num_warps - 1) // num_warps
     r_red = cute.make_rmem_tensor(cute.make_layout((ppw_tc,), stride=(1,)), cutlass.Float32)
 
-    if cache_idx >= 0:
+    if cache_idx >= 0 and cs_idx >= 0:
         # Produce the K and Q width-4 conv results in separate warp groups.
         k_start = lane_id * vec_size
         flat_state_idx = cache_idx * HV + i_hv

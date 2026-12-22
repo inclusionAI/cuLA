@@ -198,12 +198,18 @@ def chunk_kda_fwd_full_sm100_from_gk(q, k, v, gk, beta, scale):
         raise NotImplementedError("the single-dispatch SM100 full port currently requires batch size >= 2")
     if length % (4 * BT):
         raise NotImplementedError("the full-port fast path requires T to be divisible by 256")
+    q = q.contiguous()
+    k = k.contiguous()
+    v = v.contiguous()
+    gk = gk.contiguous()
+    beta = beta.contiguous()
 
-    cu_seqlens, chunk_indices = _get_full_metadata(q.device)
-    compiled = _compile_full_port(q.device, batch, length, h_qk, h_v, beta.dtype, scale)
-    Aqk, Akk, Akk_workspace = _allocate_intra_outputs(q.device, batch, length, h_v)
-    w = q.new_empty((batch, length, h_v, K_DIM))
-    u = v.new_empty(v.shape)
-    kg = torch.empty_like(w)
-    compiled(q, k, v, gk, beta, Aqk, Akk_workspace, Akk, w, u, kg, cu_seqlens, chunk_indices)
+    with torch.cuda.device(q.device):
+        cu_seqlens, chunk_indices = _get_full_metadata(q.device)
+        compiled = _compile_full_port(q.device, batch, length, h_qk, h_v, beta.dtype, scale)
+        Aqk, Akk, Akk_workspace = _allocate_intra_outputs(q.device, batch, length, h_v)
+        w = q.new_empty((batch, length, h_v, K_DIM))
+        u = v.new_empty(v.shape)
+        kg = torch.empty_like(w)
+        compiled(q, k, v, gk, beta, Aqk, Akk_workspace, Akk, w, u, kg, cu_seqlens, chunk_indices)
     return w, u, None, kg, Aqk, Akk
