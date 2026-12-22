@@ -26,48 +26,56 @@ def single_entry_tensor_cache(fn: Callable[..., Any]) -> Callable[..., Any]:
     CUDA tensor merely to build a key.
     """
 
-    entry: tuple[tuple[Any, ...], dict[str, Any], tuple[int | None, ...], Any] | None = None
-
-    def tensor_versions(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[int | None, ...]:
-        versions = []
-        for value in (*args, *kwargs.values()):
-            if not isinstance(value, torch.Tensor):
-                versions.append(None)
-                continue
-            try:
-                versions.append(value._version)
-            except RuntimeError:
-                # Inference tensors do not expose a version counter. Treat
-                # them as uncacheable rather than risking stale metadata.
-                versions.append(None)
-        return tuple(versions)
+    entry = None
 
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
         nonlocal entry
+        # Even normal inputs can produce inference tensors. Also keep CUDA
+        # results local to their producing stream until that work completes.
+        inference = torch.is_inference_mode_enabled()
+        versions = []
+        for value in (*args, *kwargs.values()):
+            if isinstance(value, torch.Tensor):
+                if value.is_inference():
+                    # No version counter to invalidate stale metadata.
+                    return fn(*args, **kwargs)
+                stream = torch.cuda.current_stream(value.device).cuda_stream if value.is_cuda else None
+                versions.append((value._version, stream))
+
         cached = entry
         if cached is not None:
-            cached_args, cached_kwargs, cached_versions, cached_result = cached
+            cached_inference, cached_args, cached_kwargs, cached_versions, cached_result = cached
             same_args = len(args) == len(cached_args) and all(
                 arg is cached_arg for arg, cached_arg in zip(args, cached_args, strict=True)
             )
             same_kwargs = len(kwargs) == len(cached_kwargs) and all(
                 key in cached_kwargs and value is cached_kwargs[key] for key, value in kwargs.items()
             )
-            versions = tensor_versions(args, kwargs)
-            versions_available = all(
-                version is not None
-                for value, version in zip((*args, *kwargs.values()), versions, strict=True)
-                if isinstance(value, torch.Tensor)
-            )
-            if same_args and same_kwargs and versions_available and versions == cached_versions:
+            if same_args and same_kwargs and inference == cached_inference and versions == cached_versions:
                 return cached_result
 
         result = fn(*args, **kwargs)
-        entry = (args, kwargs, tensor_versions(args, kwargs), result)
+        entry = (inference, args, kwargs, versions, result)
         return result
 
     return wrapper
+
+
+@single_entry_tensor_cache
+def validated_cu_seqlens_cpu(cu_seqlens: torch.Tensor, cu_seqlens_cpu: torch.Tensor | None) -> torch.Tensor:
+    """Validate packed offsets once. A CPU mirror avoids a device synchronization."""
+    if cu_seqlens.ndim != 1 or cu_seqlens.numel() < 2:
+        raise ValueError("cu_seqlens must be a vector with at least two offsets")
+    if cu_seqlens_cpu is None:
+        cu_seqlens_cpu = cu_seqlens.cpu()
+    if cu_seqlens_cpu.device.type != "cpu" or cu_seqlens_cpu.shape != cu_seqlens.shape:
+        raise ValueError("cu_seqlens_cpu must be a CPU tensor with the same shape as cu_seqlens")
+    if cu_seqlens_cpu.dtype not in (torch.int32, torch.int64):
+        raise TypeError("cu_seqlens_cpu must contain int32 or int64 offsets")
+    if cu_seqlens_cpu[0].item() != 0 or (cu_seqlens_cpu[1:] < cu_seqlens_cpu[:-1]).any():
+        raise ValueError("cu_seqlens must start at zero and be nondecreasing")
+    return cu_seqlens_cpu
 
 
 @single_entry_tensor_cache

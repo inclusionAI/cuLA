@@ -36,6 +36,7 @@ __all__ = [
 ]
 
 _LAZY = {
+    "chunk_kda": ("cula.kda.chunk", "chunk_kda"),
     "chunk_kda_fwd_intra": ("cula.kda.chunk_intra", "chunk_kda_fwd_intra"),
     "flashkda_prefill": ("cula.kda.flashkda", "cula_kda_prefill"),
     "kda_prefill": ("cula.kda.prefill", "kda_prefill"),
@@ -85,4 +86,5 @@ def __getattr__(name):
 
 
 def __dir__():
-    return sorted(__all__)
+    # Explicit imports can opt into training without making wildcard imports load Triton.
+    return sorted(_LAZY)

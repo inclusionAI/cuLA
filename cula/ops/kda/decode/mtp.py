@@ -25,6 +25,7 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import from_dlpack
 
+from cula._device import get_device_sm
 from cula.ops.kda.decode.cute import (
     NUM_THREADS,
     TILE_K,
@@ -1038,8 +1039,7 @@ def kda_decode_mtp_recurrent_ws(
 
     # packed F32x2 FMA exists only on SM100+ (Blackwell）
     if use_packed_fma is None:
-        major, _ = torch.cuda.get_device_capability(q.device)
-        use_packed_fma = major >= 10
+        use_packed_fma = get_device_sm(q.device) >= 100
     # The packed path only exists in the ilp=4 kernel branch; ilp=2 is scalar.
     if ilp_rows != 4:
         use_packed_fma = False

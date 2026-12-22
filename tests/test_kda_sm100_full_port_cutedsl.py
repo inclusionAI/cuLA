@@ -10,13 +10,14 @@ from cula.kda.chunk_intra import chunk_kda_fwd_intra
 from cula.ops.kda.sm100.full_port import chunk_kda_fwd_full_sm100_from_gk
 from cula.ops.kda.sm100.intra_fused import chunk_kda_fwd_intra_sm100_from_gk
 from cula.ops.kda.sm100.recompute_wu import recompute_w_u_fwd
+from cula.utils import is_blackwell
 
 pytestmark = pytest.mark.cula_slow
 
 
 def _requires_sm100():
-    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (10, 0):
-        pytest.skip("SM100 CUDA device required")
+    if not torch.cuda.is_available() or not is_blackwell():
+        pytest.skip("SM100 or SM103 CUDA device required")
 
 
 def _inputs(seed, h_qk=4, h_v=4):
@@ -65,7 +66,7 @@ def test_full_port_keeps_live_outputs_disjoint():
 
 
 def test_full_port_keeps_detached_aliases_disjoint():
-    """A detached result must keep its pooled storage from being reused."""
+    """A detached result must keep its storage from being reused."""
     _requires_sm100()
     first = chunk_kda_fwd_full_sm100_from_gk(*_inputs(181), 128**-0.5)
     w_alias = first[0].detach()
@@ -90,6 +91,8 @@ def test_full_port_isolates_concurrent_streams():
     reference_b = _separate(inputs_b)
     stream_a = torch.cuda.Stream()
     stream_b = torch.cuda.Stream()
+    stream_a.wait_stream(torch.cuda.current_stream())
+    stream_b.wait_stream(torch.cuda.current_stream())
     with torch.cuda.stream(stream_a):
         actual_a = chunk_kda_fwd_full_sm100_from_gk(*inputs_a, 128**-0.5)
     with torch.cuda.stream(stream_b):
@@ -131,4 +134,30 @@ def test_public_batch_one_dispatch_uses_stable_modular_path():
     inputs = (q, k, v, gk, beta)
     actual = chunk_kda_fwd_intra(q, k, v, gk, beta, safe_gate=True)
     expected = _separate(inputs)
+    _assert_bitwise(expected, actual)
+
+
+@pytest.mark.parametrize("packed", [False, True])
+def test_intra_observes_current_stream_writes(packed):
+    _requires_sm100()
+    q, k, _, gk, beta = _inputs(22, h_qk=1, h_v=1)
+    q, k, gk, beta = (x[:1] for x in (q, k, gk, beta))
+    cu = torch.tensor([0, 193, 512], device=q.device, dtype=torch.int32) if packed else None
+
+    def run(q, k):
+        return chunk_kda_fwd_intra_sm100_from_gk(q, k, gk, beta, cu_seqlens=cu)
+
+    expected = run(q, k)
+    q1, k1 = torch.zeros_like(q), torch.zeros_like(k)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        # Warm the CUDA allocator so an allocation cannot hide a missing
+        # dependency by synchronizing the device.
+        run(q1, k1)
+        torch.cuda._sleep(100_000_000)
+        q1.copy_(q)
+        k1.copy_(k)
+        actual = run(q1, k1)
+    stream.synchronize()
     _assert_bitwise(expected, actual)

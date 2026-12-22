@@ -14,7 +14,7 @@ CuTeDSL runtime from FLA. It reflects upstream `main` as inspected on
 | SM100 KDA prefill | **Keep as an alternative** | FlashInfer has CuTeDSL/Cake prefill and can dispatch to cuDNN; cuDNN FROST is the native full-operator implementation on SM100/SM103. | cuLA remains smaller, source-readable, and supports explicit atomic composition and CP experiments. It should not claim broad backend superiority without shape-by-shape data. |
 | SM100 modular `intra`, `recompute_w_u`, `delta_h`, `fwd_o` | **Yes — primitives** | Their combined mathematical operator is covered by cuDNN FROST KDA forward/backward. | Stable, individually benchmarkable building blocks are valuable for algorithm research, precision regression, scheduling experiments, and embedding into a larger fused pipeline. |
 | KDA WY backward primitives | **Research only** | cuDNN documents KDA forward and backward, with checkpoint recomputation; FlashInfer intentionally moved training ownership to cuDNN Frontend. | Retain only while they provide measurable value for kernel research or a needed boundary that cuDNN does not expose. Do not position them as a complete training stack. |
-| FLA/Triton orchestration and vendored FLA submodule | **Remove** | FLA was framework glue and a reference implementation rather than a CuTeDSL kernel. | It made the runtime import graph larger and obscured which code was actually owned by cuLA. Reference comparisons can install FLA separately. |
+| KDA training and context parallelism | **Optional** | The training wrapper combines cuLA kernels with a small MIT-licensed subset of FLA. | Isolating Triton behind the training API keeps standalone operators usable without an external FLA install or a git submodule. |
 
 ## Upstream evidence
 

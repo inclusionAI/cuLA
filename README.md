@@ -12,7 +12,7 @@
 
 Linear attention mechanisms reformulate standard attention to use linear-time state updates instead of quadratic pairwise interactions, making them well suited for long-context LLM workloads. Recent variants such as [GLA](https://arxiv.org/abs/2312.06635), [KDA](http://arxiv.org/abs/2510.26692), [GDN](https://arxiv.org/abs/2412.06464), and [Lightning Attention](https://arxiv.org/abs/2405.17381) further improve expressiveness with gating, delta-style updates, and chunkwise decomposition.
 
-**cuLA** provides hand-tuned CuTeDSL implementations of these linear attention variants, targeting NVIDIA Blackwell (SM10X) and Hopper (SM90) GPUs. The runtime is a standalone kernel library: it does not import or vendor FLA, Triton, or a C++/CUDA extension. Complete operators and deliberately exposed atomic kernels are available through `cula.kernels`.
+**cuLA** provides hand-tuned CuTeDSL implementations of these linear attention variants, targeting NVIDIA Blackwell (SM10X) and Hopper (SM90) GPUs. The standalone operators and primitives in `cula.kernels` use CuTeDSL without a C++ extension or an external FLA package. [Optional KDA training](cula/kda/README.md#training) uses Triton and a private, MIT-licensed subset of FLA for autograd and context parallelism.
 
 > **⚠️ Early Stage:** cuLA is in its early development phase. Many kernels still have significant room for optimization, and the API may evolve. We warmly welcome contributions from the community — whether it's performance tuning, new algorithm support, bug fixes, or architectural improvements. Every contribution helps push the boundaries of linear attention on modern GPUs!
 
@@ -136,7 +136,7 @@ print(f'Final state shape: {final_state.shape}')  # [2, 32, 128, 128]
 ```
 
 **Notes:**
-- `kda_prefill` is forward-only. The modular SM100 training primitives are exposed separately rather than hidden behind an FLA autograd wrapper.
+- `kda_prefill` is forward-only. Use `cula.kda.chunk_kda` for training or call the SM100 primitives directly.
 - `safe_gate=True` is required by this path.
 - `beta` supports both `float32` and `bfloat16`; `initial_state` must be `float32`.
 - `cu_seqlens` (for variable-length sequences) must be `int32`.
@@ -156,7 +156,7 @@ planning, query routing and result restoration for downstream frameworks.
 
 Benchmarks run on a single **NVIDIA GB200/H200** GPU with **PyTorch 2.9.1**, **Triton 3.5.1**.
 
-Historical result files use FLA as an external baseline. FLA is not a runtime or source-tree dependency.
+Historical result files use FLA as an external baseline. Only reference comparisons require a separate FLA installation.
 
 **Blackwell (SM10X)**
 
@@ -178,8 +178,7 @@ Blackwell KDA command is an intra-kernel microbenchmark; it does not reproduce
 the historical full-KDA headline numbers above, which used different shapes
 and included the complete operator pipeline.
 
-The comparison commands below require FLA to be installed separately; FLA is
-not imported by the cuLA runtime package.
+Install FLA separately to run the comparison commands below.
 
 ```bash
 # Blackwell (SM10X)

@@ -6,7 +6,15 @@ from pathlib import Path
 import pytest
 import torch
 
+from cula._device import _device_sm
 from cula.kda._flashkda_arch import assert_flashkda_supported, is_flashkda_supported
+
+
+@pytest.fixture(autouse=True)
+def clear_sm_cache():
+    _device_sm.cache_clear()
+    yield
+    _device_sm.cache_clear()
 
 
 @pytest.mark.parametrize(
@@ -20,7 +28,7 @@ from cula.kda._flashkda_arch import assert_flashkda_supported, is_flashkda_suppo
 )
 def test_flashkda_supported_compute_capabilities(monkeypatch, capability, supported):
     monkeypatch.setattr(torch.cuda, "get_device_capability", lambda device=None: capability)
-    device = torch.device("cuda")
+    device = torch.device("cuda", 0)
 
     assert is_flashkda_supported(device) is supported
     if supported:

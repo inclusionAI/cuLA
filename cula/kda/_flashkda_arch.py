@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import torch
 
-_SUPPORTED_COMPUTE_CAPABILITIES = frozenset({(9, 0), (10, 0)})
+from cula._device import get_device_sm
+
+_SUPPORTED_SMS = frozenset({90, 100})
 
 
 def is_flashkda_supported(device: torch.device) -> bool:
@@ -17,15 +19,13 @@ def is_flashkda_supported(device: torch.device) -> bool:
     is also executable on SM100 Blackwell GPUs. SM103 is intentionally not
     enabled until it has equivalent hardware validation.
     """
-    return device.type == "cuda" and torch.cuda.get_device_capability(device) in _SUPPORTED_COMPUTE_CAPABILITIES
+    return device.type == "cuda" and get_device_sm(device) in _SUPPORTED_SMS
 
 
 def assert_flashkda_supported(device: torch.device) -> None:
     """Raise unless *device* is an SM90 or SM100 CUDA device."""
     if device.type != "cuda":
         raise RuntimeError(f"FlashKDA requires a CUDA device, got {device}.")
-    major, minor = torch.cuda.get_device_capability(device)
-    if (major, minor) not in _SUPPORTED_COMPUTE_CAPABILITIES:
-        raise RuntimeError(
-            f"FlashKDA requires an SM90 (Hopper) or SM100 (Blackwell) device, got compute capability sm_{major}{minor}."
-        )
+    sm = get_device_sm(device)
+    if sm not in _SUPPORTED_SMS:
+        raise RuntimeError(f"FlashKDA requires an SM90 (Hopper) or SM100 (Blackwell) device, got compute capability sm_{sm}.")
