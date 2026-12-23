@@ -9,7 +9,7 @@ import pytest
 import torch
 from lightning_attn_reference import chunkwise_lightning_reference, packed_tokenwise_lightning_reference
 
-from cula.lightning import lightning_attn_fwd, lightning_attn_fwd_varlen
+from cula.lightning import LinearAttentionChunkwiseDecay, lightning_attn_fwd, lightning_attn_fwd_varlen
 from cula.ops.lightning import prefill as dispatch
 
 pytestmark = pytest.mark.skipif(
@@ -185,3 +185,26 @@ def test_sm80_packed_duplicate_slot_processes_first_sequence_only() -> None:
     assert torch.allclose(out[:, :8].float(), ref_out.float(), atol=2e-2, rtol=2e-2)
     assert (updated[0] - ref_pool[0]).abs().max().item() < 0.02 * ref_pool[0].abs().max().item() + 1e-6
     assert torch.equal(updated[1], initial_pool[1])
+
+
+def test_sm80_chunkwise_decay_module_matches_reference() -> None:
+    q, k, v, decay = _inputs(1, 70, 1, 2, seed=4)
+    init = torch.randn(1, 2, HEAD_DIM, HEAD_DIM, dtype=torch.float32, device="cuda") * 0.1
+    module = LinearAttentionChunkwiseDecay(H=1, HV=2, scale=0.7, has_initial_state=True, output_final_state=True)
+    out, state = module(q, k, v, decay, initial_state=init)
+    ref_out, ref_state = chunkwise_lightning_reference(q, k, v, decay, scale=0.7, initial_state=init, output_final_state=True)
+    assert (out.float() - ref_out).abs().max().item() < 0.02 * ref_out.abs().max().item() + 1e-6
+    assert (state - ref_state).abs().max().item() < 0.02 * ref_state.abs().max().item() + 1e-6
+
+    q, k, v, decay = _inputs(1, 7 + 64 + 130, 1, 2, seed=5)
+    cu = torch.tensor([0, 7, 71, 201], dtype=torch.int32, device="cuda")
+    pool = torch.randn(5, 2, HEAD_DIM, HEAD_DIM, dtype=torch.float32, device="cuda") * 0.1
+    indices = torch.tensor([2, 3, 4], dtype=torch.int32, device="cuda")
+    initial_pool = pool.clone()
+    varlen_module = LinearAttentionChunkwiseDecay(H=1, HV=2, scale=0.7, is_varlen=True, persistent=False)
+    out, updated_pool = varlen_module(q, k, v, decay, cu_seqlens=cu, state_pool=pool, initial_state_indices=indices)
+    ref_out, ref_pool = packed_tokenwise_lightning_reference(
+        q, k, v, decay, cu, scale=0.7, state_pool=initial_pool, initial_state_indices=indices
+    )
+    assert (out.float() - ref_out).abs().max().item() < 0.02 * ref_out.abs().max().item() + 1e-6
+    assert (updated_pool - ref_pool).abs().max().item() < 0.02 * ref_pool.abs().max().item() + 1e-6

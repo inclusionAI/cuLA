@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import functools
 import importlib
+import math
 
+import cutlass
 import torch
 
 SM100_FIXED_BACKEND_IDENTITY = "cula.lightning.sm100.cutedsl.prefill.fixed"
@@ -157,7 +159,130 @@ def lightning_attn_fwd_varlen(
     )
 
 
+class LinearAttentionChunkwiseDecay:
+    """Torch-callable chunkwise Lightning Attention with per-head decay.
+
+    This is the architecture-dispatched module API.  Fixed-length calls go to
+    ``lightning_attn_fwd``; packed calls (``is_varlen=True`` with
+    ``cu_seqlens``) go to ``lightning_attn_fwd_varlen``.  On SM80 both route
+    to the existing fused prefill kernel; SM90/SM100 keep their own backends.
+    """
+
+    def __init__(
+        self,
+        chunk_size: int = 64,
+        acc_dtype: type[cutlass.Numeric] = cutlass.Float32,
+        io_dtype: type[cutlass.Numeric] = cutlass.BFloat16,
+        has_initial_state: bool = False,
+        output_final_state: bool = False,
+        H: int = 64,
+        HV: int | None = None,
+        K: int = 128,
+        V: int = 128,
+        scale: float = 1.0,
+        is_varlen: bool = False,
+        persistent: bool = True,
+        use_fast_math: bool = True,
+    ):
+        if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0:
+            raise ValueError("chunk_size must be a positive integer")
+        if K != 128 or V != 128:
+            raise ValueError(f"K and V must both be 128, got K={K}, V={V}")
+        if isinstance(H, bool) or not isinstance(H, int) or H <= 0:
+            raise ValueError("H must be a positive integer")
+        HV = H if HV is None else HV
+        if isinstance(HV, bool) or not isinstance(HV, int) or HV < H or HV % H:
+            raise ValueError(f"HV ({HV}) must be >= H ({H}) and divisible by H")
+        if acc_dtype is not cutlass.Float32 or io_dtype is not cutlass.BFloat16:
+            raise ValueError("LinearAttentionChunkwiseDecay supports acc_dtype=Float32 and io_dtype=BFloat16")
+        for name, value in (
+            ("has_initial_state", has_initial_state),
+            ("output_final_state", output_final_state),
+            ("is_varlen", is_varlen),
+            ("persistent", persistent),
+            ("use_fast_math", use_fast_math),
+        ):
+            if not isinstance(value, bool):
+                raise TypeError(f"{name} must be boolean")
+        if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(float(scale)):
+            raise ValueError("scale must be a finite Python number")
+
+        self.chunk_size = chunk_size
+        self.acc_dtype = acc_dtype
+        self.io_dtype = io_dtype
+        self.is_varlen = is_varlen
+        self.persistent = persistent if is_varlen else False
+        self.has_initial_state = True if is_varlen else has_initial_state
+        self.output_final_state = True if is_varlen else output_final_state
+        self.H = H
+        self.HV = HV
+        self.K = K
+        self.V = V
+        self.scale = scale
+        self.use_fast_math = use_fast_math
+
+    def __call__(
+        self,
+        Q: torch.Tensor,
+        K: torch.Tensor,
+        V: torch.Tensor,
+        decay: torch.Tensor,
+        *,
+        initial_state: torch.Tensor | None = None,
+        cu_seqlens: torch.Tensor | None = None,
+        state_pool: torch.Tensor | None = None,
+        initial_state_indices: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        if Q.ndim != 4 or K.ndim != 4 or V.ndim != 4:
+            raise ValueError("Q, K and V must be rank-4 BTHD tensors")
+        if K.shape != Q.shape:
+            raise ValueError(f"K must have the same shape as Q, got K={tuple(K.shape)}, Q={tuple(Q.shape)}")
+        B, S, H, D = Q.shape
+        if H != self.H or D != self.K:
+            raise ValueError(f"Q head geometry {(H, D)} does not match configured {(self.H, self.K)}")
+        if V.shape != (B, S, self.HV, self.V):
+            raise ValueError(f"V must have shape {(B, S, self.HV, self.V)}, got {tuple(V.shape)}")
+
+        if self.is_varlen:
+            if cu_seqlens is None:
+                raise ValueError("varlen LinearAttentionChunkwiseDecay requires cu_seqlens")
+            if B != 1:
+                raise ValueError("varlen LinearAttentionChunkwiseDecay requires B == 1")
+            if initial_state is not None:
+                raise ValueError("varlen LinearAttentionChunkwiseDecay uses state_pool, not initial_state")
+            return lightning_attn_fwd_varlen(
+                Q,
+                K,
+                V,
+                decay,
+                cu_seqlens,
+                scale=self.scale,
+                state_pool=state_pool,
+                initial_state_indices=initial_state_indices,
+                chunk_size=self.chunk_size,
+                persistent=self.persistent,
+            )
+
+        if cu_seqlens is not None:
+            raise ValueError("fixed LinearAttentionChunkwiseDecay does not accept cu_seqlens; set is_varlen=True")
+        if (initial_state is not None) != self.has_initial_state:
+            raise ValueError("initial_state presence must match has_initial_state")
+        if state_pool is not None or initial_state_indices is not None:
+            raise ValueError("fixed LinearAttentionChunkwiseDecay does not accept state_pool or initial_state_indices")
+        return lightning_attn_fwd(
+            Q,
+            K,
+            V,
+            decay,
+            scale=self.scale,
+            initial_state=initial_state,
+            output_final_state=self.output_final_state,
+            chunk_size=self.chunk_size,
+        )
+
+
 __all__ = [
+    "LinearAttentionChunkwiseDecay",
     "get_lightning_attn_prefill_backend_identity",
     "lightning_attn_fwd",
     "lightning_attn_fwd_varlen",
