@@ -1,0 +1,150 @@
+# Copyright 2025-2026 Ant Group Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+import pytest
+import torch
+
+from cula.kda import flashkda_prefill as cula_kda_prefill
+from cula.ops.kda.sm90 import fwd as sm90_fwd
+
+
+def _is_sm90() -> bool:
+    return torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0)
+
+
+def _make_varlen_inputs(T: int = 32, H: int = 2, D: int = 128, seed: int = 0):
+    torch.manual_seed(seed)
+    B = 1
+    q = torch.randn(B, T, H, D, dtype=torch.bfloat16, device="cuda")
+    k = torch.randn(B, T, H, D, dtype=torch.bfloat16, device="cuda")
+    v = torch.randn(B, T, H, D, dtype=torch.bfloat16, device="cuda")
+    g = torch.randn(B, T, H, D, dtype=torch.bfloat16, device="cuda")
+    beta = torch.randn(B, T, H, dtype=torch.float32, device="cuda").sigmoid().to(torch.bfloat16)
+    A_log = torch.randn(H, dtype=torch.float32, device="cuda")
+    dt_bias = torch.randn(H * D, dtype=torch.float32, device="cuda")
+    return q, k, v, g, beta, A_log, dt_bias
+
+
+@pytest.mark.skipif(not _is_sm90(), reason="SM90 KDA prefill requires Hopper GPU")
+def test_sm90_varlen_inference_cu_seqlens_inplace_mutation():
+    q, k, v, g, beta, A_log, dt_bias = _make_varlen_inputs(T=32, H=2, D=128, seed=0)
+    cu_before = [0, 16, 32]
+    cu_after = [0, 8, 32]
+
+    def call(cu, cu_cpu=None):
+        return cula_kda_prefill(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            cu_seqlens=cu,
+            cu_seqlens_cpu=cu_cpu,
+            output_final_state=True,
+            safe_gate=True,
+            lower_bound=-5.0,
+        )
+
+    with torch.inference_mode():
+        cu = torch.tensor(cu_before, dtype=torch.int32, device="cuda")
+        assert torch.is_inference(cu)
+        o_before, _ = call(cu)
+        cu.copy_(torch.tensor(cu_after, dtype=torch.int32, device="cuda"))
+        o_after, _ = call(cu)
+        fresh = torch.tensor(cu_after, dtype=torch.int32, device="cuda")
+        o_fresh, _ = call(fresh)
+
+    assert not torch.equal(o_before, o_fresh)
+    torch.testing.assert_close(o_after, o_fresh, atol=1e-3, rtol=1e-3)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+def test_sm90_varlen_inference_cpu_mirror_caches_by_values_and_tracks_mutation():
+    sm90_fwd._VARLEN_METADATA_CACHE.clear()
+    sm90_fwd._VARLEN_VALUES_METADATA_CACHE.clear()
+
+    with torch.inference_mode():
+        cu_gpu = torch.tensor([0, 16, 32], dtype=torch.int32, device="cuda")
+        cu_cpu = torch.tensor([0, 16, 32], dtype=torch.int32, device="cpu")
+        assert torch.is_inference(cu_gpu)
+
+        meta1 = sm90_fwd._get_or_build_varlen_metadata(cu_gpu, cu_seqlens_cpu=cu_cpu)
+        meta2 = sm90_fwd._get_or_build_varlen_metadata(cu_gpu, cu_seqlens_cpu=cu_cpu)
+        assert meta2 is meta1
+        assert not torch.is_inference(meta1.tile_starts)
+
+        cu_gpu.copy_(torch.tensor([0, 8, 32], dtype=torch.int32, device="cuda"))
+        cu_cpu.copy_(torch.tensor([0, 8, 32], dtype=torch.int32, device="cpu"))
+        meta3 = sm90_fwd._get_or_build_varlen_metadata(cu_gpu, cu_seqlens_cpu=cu_cpu)
+        assert meta3 is not meta1
+        assert meta3.seq_lens == (8, 24)
+
+
+@pytest.mark.skipif(not _is_sm90(), reason="SM90 KDA prefill requires Hopper GPU")
+def test_sm90_varlen_inference_cuda_graph_capture_with_cpu_mirror():
+    q, k, v, g, beta, A_log, dt_bias = _make_varlen_inputs(T=32, H=2, D=128, seed=1)
+    cu_vals = [0, 10, 32]  # non-chunk-aligned to exercise tile_starts / tile_actual_lens & padding layout
+
+    sm90_fwd._VARLEN_METADATA_CACHE.clear()
+    sm90_fwd._VARLEN_VALUES_METADATA_CACHE.clear()
+
+    capture_stream = torch.cuda.Stream()
+    with torch.inference_mode():
+        cu_gpu = torch.tensor(cu_vals, dtype=torch.int32, device="cuda")
+        cu_cpu = torch.tensor(cu_vals, dtype=torch.int32, device="cpu")
+        out_graph = torch.empty_like(v)
+        final_state_graph = torch.empty(2, 2, 128, 128, dtype=torch.float32, device="cuda")
+
+        # Warm up on the capture stream so value-keyed metadata, layout, and workspaces are cached.
+        torch.cuda.synchronize()
+        with torch.cuda.stream(capture_stream):
+            out_ref, state_ref = cula_kda_prefill(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                cu_seqlens=cu_gpu,
+                cu_seqlens_cpu=cu_cpu,
+                output_final_state=True,
+                safe_gate=True,
+                lower_bound=-5.0,
+                out=out_graph.clone(),
+                final_state=final_state_graph.clone(),
+            )
+            warmed_meta = sm90_fwd._get_or_build_varlen_metadata(cu_gpu, cu_seqlens_cpu=cu_cpu)
+        capture_stream.synchronize()
+
+        # Capture with unchanged boundaries: must reuse warmed metadata with zero D2H sync.
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=capture_stream):
+            out_captured, state_captured = cula_kda_prefill(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                cu_seqlens=cu_gpu,
+                cu_seqlens_cpu=cu_cpu,
+                output_final_state=True,
+                safe_gate=True,
+                lower_bound=-5.0,
+                out=out_graph,
+                final_state=final_state_graph,
+            )
+            captured_meta = sm90_fwd._get_or_build_varlen_metadata(cu_gpu, cu_seqlens_cpu=cu_cpu)
+
+        assert captured_meta is warmed_meta
+        out_graph.zero_()
+        final_state_graph.zero_()
+        graph.replay()
+        torch.cuda.synchronize()
+
+        torch.testing.assert_close(out_captured, out_ref, atol=0.0, rtol=0.0)
+        torch.testing.assert_close(state_captured, state_ref, atol=0.0, rtol=0.0)

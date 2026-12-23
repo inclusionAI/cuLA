@@ -191,6 +191,7 @@ def _validate_launch_options(q, out, lower_bound, use_gate_in_kernel) -> None:
 
 _VARLEN_LAYOUT_CACHE: dict = {}
 _VARLEN_METADATA_CACHE: dict[tuple, tuple[weakref.ReferenceType[torch.Tensor], tuple, _VarlenMetadata]] = {}
+_VARLEN_VALUES_METADATA_CACHE: dict[tuple[tuple[int, ...], tuple[str, int], torch.dtype], _VarlenMetadata] = {}
 _K1_SYMBOLS = None
 _K2_LAUNCHER = None
 
@@ -280,63 +281,88 @@ def _get_or_build_varlen_layout(seq_lens: tuple[int, ...], device, cu_dtype):
 
 
 def _get_or_build_varlen_metadata(cu_seqlens: torch.Tensor, cu_seqlens_cpu: torch.Tensor | None = None) -> _VarlenMetadata:
-    """Cache varlen metadata (seq_lens, tile offsets, padding flags) for cu_seqlens."""
-    cache_key = (id(cu_seqlens), _stream_key(cu_seqlens.device))
-    version = 0 if torch.is_inference(cu_seqlens) else int(cu_seqlens._version)
-    attrs = (
-        cu_seqlens.data_ptr(),
-        tuple(cu_seqlens.shape),
-        str(cu_seqlens.device),
-        cu_seqlens.dtype,
-        version,
-    )
-    cached = _VARLEN_METADATA_CACHE.get(cache_key)
-    if cached is not None:
-        tensor_ref, cached_attrs, meta = cached
-        if tensor_ref() is cu_seqlens and cached_attrs == attrs:
-            return meta
-        _VARLEN_METADATA_CACHE.pop(cache_key, None)
+    """Cache varlen metadata (seq_lens, tile offsets, padding flags) for cu_seqlens.
+
+    Non-inference tensors cache by ``(id(cu_seqlens), stream)`` validated with
+    ``_version``. Inference tensors do not track ``_version``, so they bypass
+    the tensor-identity cache to avoid returning stale metadata after in-place
+    mutations; instead, derived metadata is cached by
+    ``(cu_values, stream, dtype)``.
+
+    For CUDA Graph capture with inference tensors, pass ``cu_seqlens_cpu`` (a
+    CPU mirror of ``cu_seqlens``) and warm up on the capture stream so capture
+    hits the value cache without device-to-host synchronization or new device
+    allocations.
+    """
+    stream_key = _stream_key(cu_seqlens.device)
+    is_inference = torch.is_inference(cu_seqlens)
+    cache_key = None
+    attrs = None
+    if not is_inference:
+        cache_key = (id(cu_seqlens), stream_key)
+        attrs = (
+            cu_seqlens.data_ptr(),
+            tuple(cu_seqlens.shape),
+            str(cu_seqlens.device),
+            cu_seqlens.dtype,
+            int(cu_seqlens._version),
+        )
+        cached = _VARLEN_METADATA_CACHE.get(cache_key)
+        if cached is not None:
+            tensor_ref, cached_attrs, meta = cached
+            if tensor_ref() is cu_seqlens and cached_attrs == attrs:
+                return meta
+            _VARLEN_METADATA_CACHE.pop(cache_key, None)
 
     src_cpu = cu_seqlens_cpu if cu_seqlens_cpu is not None else cu_seqlens.detach().to("cpu")
     cu_values = tuple(int(v) for v in src_cpu.tolist())
-    seq_lens = tuple(cu_values[i + 1] - cu_values[i] for i in range(len(cu_values) - 1))
-    total_tiles = _compute_total_tiles(seq_lens)
-    needs_padding = any((sl % CHUNK) != 0 for sl in seq_lens)
-    aligned_lens = tuple(((sl + CHUNK - 1) // CHUNK) * CHUNK for sl in seq_lens)
-    total_aligned = sum(aligned_lens)
-    tile_starts_list: list[int] = []
-    tile_actual_lens_list: list[int] = []
-    for bos, sl in zip(cu_values[:-1], seq_lens):
-        for offset in range(0, sl, CHUNK):
-            tile_starts_list.append(bos + offset)
-            tile_actual_lens_list.append(min(CHUNK, sl - offset))
-    tile_starts = torch.tensor(tile_starts_list, dtype=torch.int32, device=cu_seqlens.device)
-    tile_actual_lens = torch.tensor(tile_actual_lens_list, dtype=torch.int32, device=cu_seqlens.device)
-    cu_tiles = None
-    if not needs_padding:
-        cu_tiles = torch.tensor(
-            [v // CHUNK for v in cu_values],
-            dtype=torch.int32,
-            device=cu_seqlens.device,
-        )
+    values_key = (cu_values, stream_key, cu_seqlens.dtype)
+    meta = _VARLEN_VALUES_METADATA_CACHE.get(values_key)
+    if meta is None:
+        seq_lens = tuple(cu_values[i + 1] - cu_values[i] for i in range(len(cu_values) - 1))
+        total_tiles = _compute_total_tiles(seq_lens)
+        needs_padding = any((sl % CHUNK) != 0 for sl in seq_lens)
+        aligned_lens = tuple(((sl + CHUNK - 1) // CHUNK) * CHUNK for sl in seq_lens)
+        total_aligned = sum(aligned_lens)
+        tile_starts_list: list[int] = []
+        tile_actual_lens_list: list[int] = []
+        for bos, sl in zip(cu_values[:-1], seq_lens):
+            for offset in range(0, sl, CHUNK):
+                tile_starts_list.append(bos + offset)
+                tile_actual_lens_list.append(min(CHUNK, sl - offset))
+        with torch.inference_mode(False), torch.no_grad():
+            tile_starts = torch.tensor(tile_starts_list, dtype=torch.int32, device=cu_seqlens.device)
+            tile_actual_lens = torch.tensor(tile_actual_lens_list, dtype=torch.int32, device=cu_seqlens.device)
+            cu_tiles = None
+            if not needs_padding:
+                cu_tiles = torch.tensor(
+                    [v // CHUNK for v in cu_values],
+                    dtype=torch.int32,
+                    device=cu_seqlens.device,
+                )
 
-    meta = _VarlenMetadata(
-        cu_values=cu_values,
-        seq_lens=seq_lens,
-        total_tiles=total_tiles,
-        needs_padding=needs_padding,
-        total_aligned=total_aligned,
-        cu_tiles=cu_tiles,
-        tile_starts=tile_starts,
-        tile_actual_lens=tile_actual_lens,
-    )
-    if len(_VARLEN_METADATA_CACHE) >= _VARLEN_LAYOUT_CACHE_MAXSIZE:
-        for k, (ref, _a, _m) in list(_VARLEN_METADATA_CACHE.items()):
-            if ref() is None:
-                _VARLEN_METADATA_CACHE.pop(k, None)
-    if len(_VARLEN_METADATA_CACHE) >= _VARLEN_LAYOUT_CACHE_MAXSIZE:
-        _VARLEN_METADATA_CACHE.pop(next(iter(_VARLEN_METADATA_CACHE)))
-    _VARLEN_METADATA_CACHE[cache_key] = (weakref.ref(cu_seqlens), attrs, meta)
+        meta = _VarlenMetadata(
+            cu_values=cu_values,
+            seq_lens=seq_lens,
+            total_tiles=total_tiles,
+            needs_padding=needs_padding,
+            total_aligned=total_aligned,
+            cu_tiles=cu_tiles,
+            tile_starts=tile_starts,
+            tile_actual_lens=tile_actual_lens,
+        )
+        if len(_VARLEN_VALUES_METADATA_CACHE) >= _VARLEN_LAYOUT_CACHE_MAXSIZE:
+            _VARLEN_VALUES_METADATA_CACHE.pop(next(iter(_VARLEN_VALUES_METADATA_CACHE)))
+        _VARLEN_VALUES_METADATA_CACHE[values_key] = meta
+
+    if not is_inference:
+        if len(_VARLEN_METADATA_CACHE) >= _VARLEN_LAYOUT_CACHE_MAXSIZE:
+            for k, (ref, _a, _m) in list(_VARLEN_METADATA_CACHE.items()):
+                if ref() is None:
+                    _VARLEN_METADATA_CACHE.pop(k, None)
+        if len(_VARLEN_METADATA_CACHE) >= _VARLEN_LAYOUT_CACHE_MAXSIZE:
+            _VARLEN_METADATA_CACHE.pop(next(iter(_VARLEN_METADATA_CACHE)))
+        _VARLEN_METADATA_CACHE[cache_key] = (weakref.ref(cu_seqlens), attrs, meta)
     return meta
 
 
@@ -394,7 +420,10 @@ def flash_kda_fwd(
         final_state: [N, H, D, D] bf16/fp32 or None (written in-place).
         cu_seqlens: [N+1] int32/int64 for variable-length, or None.
         cu_seqlens_cpu: optional CPU copy of cu_seqlens (same values) to skip the
-            GPU->host sync when first building varlen metadata.
+            GPU->host sync when building varlen metadata. Required when capturing
+            a CUDA Graph with inference-tensor ``cu_seqlens`` (after warming up on
+            the capture stream) so cached metadata is reused without host sync or
+            device allocation during capture.
         state_transposed: False -> [N,H,V,K] (default), True -> [N,H,K,V].
     """
     if _problem is None:
