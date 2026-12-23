@@ -310,3 +310,78 @@ def test_public_import_and_package_discovery_cover_sm90_without_eager_kernel_imp
     assert "from cula.ops.lightning.prefill_sm100 import (" not in public_source
     assert "cula.ops.lightning.sm90" in packages
     assert dispatch.lightning_attn_fwd.__module__ == "cula.ops.lightning.prefill"
+
+
+def test_chunkwise_decay_module_delegates_fixed_and_varlen(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls = []
+
+    def fixed(*args, **kwargs):
+        calls.append(("fixed", args, kwargs))
+        return "fixed-output", "fixed-state"
+
+    def varlen(*args, **kwargs):
+        calls.append(("varlen", args, kwargs))
+        return "varlen-output", "state-pool"
+
+    monkeypatch.setattr(dispatch, "lightning_attn_fwd", fixed)
+    monkeypatch.setattr(dispatch, "lightning_attn_fwd_varlen", varlen)
+    q = torch.empty(1, 2, 2, 128, device="meta", dtype=torch.bfloat16)
+    k = torch.empty_like(q)
+    v = torch.empty(1, 2, 4, 128, device="meta", dtype=torch.bfloat16)
+    decay = torch.empty(4, device="meta", dtype=torch.float32)
+    init = torch.empty(1, 4, 128, 128, device="meta", dtype=torch.float32)
+    cu = torch.empty(3, device="meta", dtype=torch.int32)
+    pool = torch.empty(4, 4, 128, 128, device="meta", dtype=torch.float32)
+    indices = torch.empty(2, device="meta", dtype=torch.int32)
+
+    fixed_module = dispatch.LinearAttentionChunkwiseDecay(
+        H=2, HV=4, scale=0.7, has_initial_state=True, output_final_state=True
+    )
+    assert fixed_module(q, k, v, decay, initial_state=init) == ("fixed-output", "fixed-state")
+    assert calls[0][0] == "fixed"
+    assert calls[0][2] == {
+        "scale": 0.7,
+        "initial_state": init,
+        "output_final_state": True,
+        "chunk_size": 64,
+    }
+
+    varlen_module = dispatch.LinearAttentionChunkwiseDecay(H=2, HV=4, scale=0.5, is_varlen=True, persistent=False)
+    assert varlen_module(q, k, v, decay, cu_seqlens=cu, state_pool=pool, initial_state_indices=indices) == (
+        "varlen-output",
+        "state-pool",
+    )
+    assert calls[1][0] == "varlen"
+    assert calls[1][2] == {
+        "scale": 0.5,
+        "state_pool": pool,
+        "initial_state_indices": indices,
+        "chunk_size": 64,
+        "persistent": False,
+    }
+
+
+def test_chunkwise_decay_module_validates_configuration_and_runtime_modes() -> None:
+    with pytest.raises(ValueError, match="K and V"):
+        dispatch.LinearAttentionChunkwiseDecay(K=64)
+    with pytest.raises(ValueError, match="HV"):
+        dispatch.LinearAttentionChunkwiseDecay(H=2, HV=3)
+    with pytest.raises(ValueError, match="positive integer"):
+        dispatch.LinearAttentionChunkwiseDecay(chunk_size=0)
+    with pytest.raises(ValueError, match="scale must be a finite Python number"):
+        dispatch.LinearAttentionChunkwiseDecay(scale=float("inf"))
+
+    q = torch.empty(1, 2, 2, 128, device="meta", dtype=torch.bfloat16)
+    k = torch.empty_like(q)
+    v = torch.empty(1, 2, 4, 128, device="meta", dtype=torch.bfloat16)
+    decay = torch.empty(4, device="meta", dtype=torch.float32)
+    module = dispatch.LinearAttentionChunkwiseDecay(H=2, HV=4)
+    with pytest.raises(ValueError, match="Q head geometry"):
+        q_bad = torch.empty(1, 2, 1, 128, device="meta", dtype=torch.bfloat16)
+        module(q_bad, torch.empty_like(q_bad), v, decay)
+    with pytest.raises(ValueError, match="requires cu_seqlens"):
+        dispatch.LinearAttentionChunkwiseDecay(H=2, HV=4, is_varlen=True)(q, k, v, decay)
+    with pytest.raises(ValueError, match="does not accept cu_seqlens"):
+        module(q, k, v, decay, cu_seqlens=torch.empty(3, device="meta", dtype=torch.int32))
+    with pytest.raises(ValueError, match="initial_state presence"):
+        module(q, k, v, decay, initial_state=torch.empty(1, 4, 128, 128, device="meta", dtype=torch.float32))
