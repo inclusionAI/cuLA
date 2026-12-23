@@ -49,7 +49,7 @@ Inputs are BF16, `H=64`, `D=128`, `safe_gate=True`, no initial state; 25 warmup 
 
 Across all 28 fixed-length and variable-length configs, the arithmetic mean of the per-row speedups is **1.53x** over FLA (geometric mean **1.45x**; minimum **1.15x**, maximum **4.08x**).
 
-Parity vs FLA on the same inputs: max |o diff| = 9.77e-04, max |ht diff| = 2.27e-02 (ht compared after cuLA VK→FLA KV transpose).
+Parity vs FLA on the same inputs: max |o diff| = 9.77e-04, max |ht diff| = 2.27e-02 (ht compared after cuLA VK→FLA KV transpose). H=64 long-T `ht` parity remains an open follow-up, so this sampled maximum should not be read as covering that case.
 
 Sanitizer on A100-40GB: compute-sanitizer memcheck 0 errors; racecheck 0 hazards in K1 on full dense, dense tail (`T=15`), and packed varlen tail (`cu_seqlens=[0,15,32,63]`) cases. The two warp-level WAR hazards on `sM_bf16` in `_inv_fwd_subst_16` were fixed with `cute.arch.sync_warp()` after each ldmatrix read before the buffer is overwritten.
 

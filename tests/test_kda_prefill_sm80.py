@@ -24,6 +24,9 @@ import torch
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from cula.kda import kda_prefill
+from cula.ops.kda.sm80.fwd import CHUNK as _KDA_CHUNK
+from cula.ops.kda.sm80.fwd import D as _KDA_D
+from cula.ops.kda.sm80.fwd import _check_workspace_extents
 
 pytestmark = [
     pytest.mark.kda_fast,
@@ -398,3 +401,51 @@ def test_rejects_invalid_varlen_offsets_before_expansion(cu, match):
             output_final_state=False,
             cu_seqlens=cu_t,
         )
+
+
+def _shape_workspace_stats(total_tiles: int, total_tokens: int, H: int):
+    return (
+        total_tiles * H * _KDA_CHUNK * _KDA_D,
+        total_tiles * H * _KDA_CHUNK * _KDA_CHUNK,
+        total_tiles * H * _KDA_D,
+        total_tokens * H,
+    )
+
+
+def test_workspace_addressability_accepts_last_aligned_shape_below_2gib() -> None:
+    total_tiles = 16383
+    total_tokens = total_tiles * _KDA_CHUNK
+    n_qk, _n_cc, _n_gt, _n_beta = _shape_workspace_stats(total_tiles, total_tokens, 64)
+    assert n_qk <= (1 << 31) - 1
+    _check_workspace_extents(total_tiles, total_tokens, 64)
+    # One more full tile makes n_qk exactly 2**31, the first unaddressable extent.
+    boundary_tiles = total_tiles + 1
+    boundary_tokens = boundary_tiles * _KDA_CHUNK
+    assert _shape_workspace_stats(boundary_tiles, boundary_tokens, 64)[0] == 1 << 31
+    with pytest.raises(ValueError, match="32-bit workspace addressing"):
+        _check_workspace_extents(boundary_tiles, boundary_tokens, 64)
+
+
+def test_workspace_addressability_rejects_dense_token_offset_overflow_shape_only() -> None:
+    # B=1, T=262160, H=64, D=128: last full tile starts at the 2**31-element
+    # boundary; the padded n_qk extent is 2,147,614,720 (> INT32_MAX).
+    B, T, H = 1, 262160, 64
+    total_tiles = B * ((T + _KDA_CHUNK - 1) // _KDA_CHUNK)
+    n_qk, *_ = _shape_workspace_stats(total_tiles, B * T, H)
+    assert n_qk == 2_147_614_720
+    with pytest.raises(ValueError, match="32-bit workspace addressing"):
+        _check_workspace_extents(total_tiles, B * T, H)
+
+
+def test_workspace_addressability_rejects_padded_packed_short_workspace_shape_only() -> None:
+    # 16,385 one-token packed sequences at H=64: raw q is only 134,225,920
+    # elements, but CHUNK=16 rounding makes each Q/K scratch view exceed 2**31.
+    seqs, H = 16385, 64
+    total_tiles = seqs  # one tile per one-token sequence
+    total_tokens = seqs * _KDA_CHUNK  # padded total_aligned used for workspaces
+    raw_q_numel = seqs * H * _KDA_D
+    assert raw_q_numel < (1 << 31)
+    n_qk, *_ = _shape_workspace_stats(total_tiles, total_tokens, H)
+    assert n_qk > (1 << 31) - 1
+    with pytest.raises(ValueError, match="32-bit workspace addressing"):
+        _check_workspace_extents(total_tiles, total_tokens, H)

@@ -34,8 +34,31 @@ from cula.ops.kda.sm90._common import _stream_key
 
 CHUNK: int = 16
 D: int = 128  # only 128 supported
+_INT32_MAX = (1 << 31) - 1
 
 _VARLEN_LAYOUT_CACHE_MAXSIZE = 64
+
+
+def _check_workspace_extents(total_tiles: int, T_total: int, H: int) -> None:
+    """Reject shapes whose padded K1/K2 workspace exceeds 32-bit addressing.
+
+    K1/K2 use Int32 symbolic workspace extents and 32-bit token/workspace
+    offsets.  Check the padded token count before padding or workspace
+    allocation so an unsupported shape cannot install an oversized arena.
+    """
+    n_qk = total_tiles * H * CHUNK * D
+    n_cc = total_tiles * H * CHUNK * CHUNK
+    n_gt = total_tiles * H * D
+    n_beta = T_total * H
+    extents = (("n_qk", n_qk), ("n_cc", n_cc), ("n_gt", n_gt), ("n_beta", n_beta))
+    over = [(name, value) for name, value in extents if value > _INT32_MAX]
+    if over:
+        detail = ", ".join(f"{name}={value}" for name, value in over)
+        raise ValueError(
+            f"SM80 KDA prefill shape exceeds 32-bit workspace addressing ({detail}; "
+            f"max {_INT32_MAX}, total_tiles={total_tiles}, T_total={T_total}, H={H}). "
+            "Reduce batch/sequence length or the number of sequences."
+        )
 
 
 def _compute_total_tiles(seq_lens: list[int] | tuple[int, ...]) -> int:
@@ -416,9 +439,9 @@ def flash_kda_fwd(
         A_log: [H] fp32.
         dt_bias: [H, D] fp32.
         lower_bound: gate floor (negative).
-        initial_state: [N, H, D, D] bf16/fp32 or None.
-        final_state: [N, H, D, D] bf16/fp32 or None (written in-place).
-        cu_seqlens: [N+1] int32/int64 for variable-length, or None.
+        initial_state: [N, H, D, D] float32 or None.
+        final_state: [N, H, D, D] float32 or None (written in-place).
+        cu_seqlens: [N+1] int32 for variable-length, or None.
         cu_seqlens_cpu: optional CPU copy of cu_seqlens (same values) to skip the
             GPU->host sync when first building varlen metadata.
         state_transposed: False -> [N,H,V,K] (default), True -> [N,H,K,V].
@@ -471,6 +494,16 @@ def _dispatch_cute(
 
     T_orig = problem.T
     need_t_pad = (not problem.is_varlen) and (T_orig % K1_CHUNK != 0)
+    if problem.is_varlen:
+        meta = problem.varlen_meta
+        assert meta is not None
+        check_tiles = meta.total_tiles if meta.needs_padding else problem.total_tiles
+        check_T_total = meta.total_aligned if meta.needs_padding else problem.T
+    else:
+        check_T_pad = ((T_orig + K1_CHUNK - 1) // K1_CHUNK) * K1_CHUNK
+        check_tiles = problem.B * (check_T_pad // K1_CHUNK)
+        check_T_total = problem.B * check_T_pad
+    _check_workspace_extents(check_tiles, check_T_total, problem.H)
     if need_t_pad:
         T_pad = ((T_orig + K1_CHUNK - 1) // K1_CHUNK) * K1_CHUNK
         B, H = problem.B, problem.H
