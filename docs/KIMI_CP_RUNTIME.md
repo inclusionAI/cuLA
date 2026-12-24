@@ -102,25 +102,36 @@ release is published, use the tested source revision
 `9e056425989e75f406a5ce3ad58cb563e4dff8b5` as shown in `USAGE.md`; the runtime
 also checks the required call signatures and fails early on older builds.
 
-### Hopper (SM90) compatibility backend
+### Hopper (SM90) native summary and state-probe backends
 
 cuDNN Hopper exposes ordinary FP32 `initial_state`, `final_state`,
 `d_final_state`, and `d_initial_state` ports, but not the FROST summary graph.
-`cudnn_kda_cp(backend="auto")` therefore selects a state-probe backend on
-SM90 and the native summary backend on SM100 and newer. KDA is affine in its
-initial state: a zero-state evaluation gives `H`, while an embedded-identity
-evaluation gives `H + M`. cuLA subtracts the two FP32 final states, composes
-the selected rank chain in FP32, and supplies the result through the ordinary
-state ports. Backward obtains the local `G` from `d_initial_state`, uses
-`M^T`, and composes following ranks in reverse causal order.
-The external composition rejects an enabled PyTorch TF32 matmul policy; callers
-must retain `torch.backends.cuda.matmul.allow_tf32 = False` so the advertised
-FP32 boundary contract cannot silently change with a process-global setting.
+`cudnn_kda_cp(backend="auto")` therefore selects `hopper-native-summary` on
+SM90 for standard canonical training shapes (`K = V = 128`, BF16 `q/k/v`, FP32
+`g`) and `frost-summary` on SM100 and newer:
 
-This is a correctness-first compatibility backend and performs two additional
-boundary-state evaluations. It is not presented as the final SM90 performance
-path. A dedicated pre-scan may replace only the summary provider after it has
-equivalent compile-cache, CUDA Graph, accuracy, and fwd+bwd coverage.
+- **`hopper-native-summary` (SM90 default)**: Pure-Python CuTeDSL WGMMA
+  (`BT=64`) kernels (`cula/ops/kda/sm90/cp/summary_fwd.py` and
+  `summary_bwd.py`) compute FP32 `(H, M)` in one forward pass over the last
+  local boundary span and FP32 `(G, M^T)` in one reverse pass over the first
+  local boundary span. Both stages use 2-CTA/SM 8-warp K1 preprocessing (with
+  a single-pass fast path for standard decays and automatic overflow-free
+  fallback for extreme decays such as `g = -8.0`), Hopper asynchronous WGMMA
+  (`m64n128k16`/`m64n64k16`) with dynamic warpgroup register reallocation
+  (`32/240` regs), zero-transpose `K_SW128 <-> MN_SW128` SMEM duality,
+  persistent FP32 register accumulators, wave-aligned segment splitting with
+  bounded macro-strips for long spans, config-only `(device, H)` compile
+  caching, and CUDA Graph capture safety.
+- **`hopper-state-probe` (SM90 compatibility fallback)**: Evaluates zero and
+  embedded-identity initial states through ordinary `kimi_delta_attention` and
+  subtracts the two FP32 final states (`H + M - H`), plus a first-span
+  `kimi_delta_attention_bwd` for `G`. Retained for explicit comparison, GVA
+  (`H_v != H_k`), and non-128 head-dimension fallback.
+
+Both SM90 backends compose the selected rank chain in strict IEEE FP32 and
+reject an enabled PyTorch TF32 matmul policy; callers must retain
+`torch.backends.cuda.matmul.allow_tf32 = False` so the advertised FP32 boundary
+contract cannot silently change with a process-global setting.
 
 The Hopper backward engine requires canonical inputs: normalized q/k,
 post-sigmoid beta, and log-space g. Framework adapters must apply q/k

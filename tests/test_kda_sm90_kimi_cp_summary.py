@@ -1,0 +1,418 @@
+# Copyright 2025-2026 Ant Group Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Hopper SM90 native Kimi-CP forward and backward summary kernel tests."""
+
+from __future__ import annotations
+
+import math
+
+import pytest
+import torch
+
+from cula.ops.kda.sm90.cp import summary_bwd as sb
+from cula.ops.kda.sm90.cp import summary_fwd as sf
+
+
+def _rel_err(actual: torch.Tensor, expected: torch.Tensor) -> float:
+    return ((actual.float() - expected.float()).norm() / expected.float().norm().clamp_min(1e-8)).item()
+
+
+def _ref_summary_fwd(
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    *,
+    allow_neg_eigval: bool = False,
+    gate_domain: str = "log",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    T, H, K = k.shape
+    V = v.shape[-1]
+    device = k.device
+    kf, vf = k.double(), v.double()
+    gf = g.double() * (math.log(2.0) if gate_domain == "log2" else 1.0)
+    bf = beta.double() * (2.0 if allow_neg_eigval else 1.0)
+    S = torch.zeros(H, V, K, dtype=torch.float64, device=device)
+    M = torch.eye(K, dtype=torch.float64, device=device).unsqueeze(0).expand(H, K, K).clone()
+    for t in range(T):
+        decay = torch.exp(gf[t])
+        kt, vt, bt = kf[t], vf[t], bf[t].unsqueeze(-1)
+        S_dec = S * decay.unsqueeze(1)
+        M_dec = M * decay.unsqueeze(1)
+        sk = torch.einsum("hvk,hk->hv", S_dec, kt)
+        S = S_dec + torch.einsum("hv,hk->hvk", (vt - sk) * bt, kt)
+        mk = torch.einsum("hjk,hk->hj", M_dec, kt)
+        M = M_dec - torch.einsum("hj,hk->hjk", mk * bt, kt)
+    return S.float(), M.float()
+
+
+def _ref_summary_bwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    dO: torch.Tensor,
+    *,
+    scale: float,
+    allow_neg_eigval: bool = False,
+    gate_domain: str = "log",
+) -> tuple[torch.Tensor, torch.Tensor]:
+    T, H, K = k.shape
+    V = dO.shape[-1]
+    device = k.device
+    qf, kf, dof = q.double() * float(scale), k.double(), dO.double()
+    gf = g.double() * (math.log(2.0) if gate_domain == "log2" else 1.0)
+    bf = beta.double() * (2.0 if allow_neg_eigval else 1.0)
+    G = torch.zeros(H, V, K, dtype=torch.float64, device=device)
+    MT = torch.eye(K, dtype=torch.float64, device=device).unsqueeze(0).expand(H, K, K).clone()
+    for t in range(T - 1, -1, -1):
+        decay = torch.exp(gf[t])
+        kt, qt, dot, bt = kf[t], qf[t], dof[t], bf[t].unsqueeze(-1)
+        G = G + torch.einsum("hv,hk->hvk", dot, qt)
+        gk = torch.einsum("hvk,hk->hv", G, kt)
+        G = (G - torch.einsum("hv,hk->hvk", gk * bt, kt)) * decay.unsqueeze(1)
+        mk = torch.einsum("hjk,hk->hj", MT, kt)
+        MT = (MT - torch.einsum("hj,hk->hjk", mk * bt, kt)) * decay.unsqueeze(1)
+    return G.float(), MT.float()
+
+
+@pytest.fixture
+def ieee_fp32_matmul():
+    prev = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
+    try:
+        yield
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev
+
+
+@pytest.mark.sm90_only
+@pytest.mark.cula_fast
+@pytest.mark.parametrize(
+    "T,allow_neg,decay_mode,gate_domain,num_segments,scale",
+    [
+        (1, False, "normal", "log", 1, None),
+        (7, False, "normal", "log", 1, None),
+        (15, False, "weak01", "log", 1, None),
+        (16, False, "normal", "log", 1, 0.125),
+        (17, True, "normal", "log", 1, None),
+        (33, False, "weak01", "log", 1, None),
+        (33, True, "weak01", "log", 1, None),
+        (33, False, "normal", "log2", 1, None),
+        (33, False, "strong", "log", 1, None),
+        (127, False, "weak0001", "log", 1, None),
+        (257, False, "weak01", "log", 4, None),
+        (257, True, "weak01", "log", 4, None),
+    ],
+)
+def test_sm90_kimi_cp_summaries_match_fp64_oracle(
+    ieee_fp32_matmul, T, allow_neg, decay_mode, gate_domain, num_segments, scale
+):
+    del ieee_fp32_matmul
+    device = torch.device("cuda")
+    H, D = 4, 128
+    torch.manual_seed(202612 + T + (100 if allow_neg else 0))
+    q = torch.nn.functional.normalize(torch.randn(T, H, D, device=device), dim=-1).bfloat16()
+    k = torch.nn.functional.normalize(torch.randn(T, H, D, device=device), dim=-1).bfloat16()
+    v = torch.randn(T, H, D, device=device, dtype=torch.bfloat16)
+    dO = torch.randn(T, H, D, device=device, dtype=torch.bfloat16)
+    if decay_mode == "normal":
+        g = -(0.01 + 0.04 * torch.rand(T, H, D, device=device))
+    elif decay_mode == "weak01":
+        g = -0.01 * torch.ones(T, H, D, device=device)
+    elif decay_mode == "weak0001":
+        g = -0.0001 * torch.ones(T, H, D, device=device)
+    else:
+        g = -8.0 * torch.ones(T, H, D, device=device)
+    beta = torch.sigmoid(torch.randn(T, H, device=device))
+
+    H_out, M_out = sf.kda_summary_fwd_sm90(
+        k, v, g, beta, allow_neg_eigval=allow_neg, gate_domain=gate_domain, num_segments=num_segments
+    )
+    H_ref, M_ref = _ref_summary_fwd(k, v, g, beta, allow_neg_eigval=allow_neg, gate_domain=gate_domain)
+    assert H_out.dtype == M_out.dtype == torch.float32
+    assert torch.isfinite(H_out).all() and torch.isfinite(M_out).all()
+    assert _rel_err(H_out, H_ref) < 1.5e-2
+    assert _rel_err(M_out, M_ref) < 1.5e-2
+
+    sc = D**-0.5 if scale is None else scale
+    G_out, MT_out = sb.kda_summary_bwd_sm90(
+        q, k, g, beta, dO, scale=scale, allow_neg_eigval=allow_neg, gate_domain=gate_domain, num_segments=num_segments
+    )
+    G_ref, MT_ref = _ref_summary_bwd(q, k, g, beta, dO, scale=sc, allow_neg_eigval=allow_neg, gate_domain=gate_domain)
+    assert G_out.dtype == MT_out.dtype == torch.float32
+    assert torch.isfinite(G_out).all() and torch.isfinite(MT_out).all()
+    assert _rel_err(G_out, G_ref) < 1.5e-2
+    assert _rel_err(MT_out, MT_ref) < 1.5e-2
+    assert _rel_err(MT_out, M_out.transpose(-1, -2)) < 1.5e-2
+
+
+@pytest.mark.sm90_only
+@pytest.mark.cula_fast
+def test_sm90_kimi_cp_summaries_compile_cache_invariant_to_span_length(ieee_fp32_matmul):
+    del ieee_fp32_matmul
+    device = torch.device("cuda")
+    H, D = 6, 128
+
+    def run_for_len(T, neg, gdom):
+        q = torch.nn.functional.normalize(torch.randn(T, H, D, device=device), dim=-1).bfloat16()
+        k = torch.nn.functional.normalize(torch.randn(T, H, D, device=device), dim=-1).bfloat16()
+        v = torch.randn(T, H, D, device=device, dtype=torch.bfloat16)
+        dO = torch.randn(T, H, D, device=device, dtype=torch.bfloat16)
+        g = -(0.01 + 0.04 * torch.rand(T, H, D, device=device))
+        beta = torch.sigmoid(torch.randn(T, H, device=device))
+        sf.kda_summary_fwd_sm90(k, v, g, beta, allow_neg_eigval=neg, gate_domain=gdom)
+        sb.kda_summary_bwd_sm90(q, k, g, beta, dO, allow_neg_eigval=neg, gate_domain=gdom)
+
+    run_for_len(17, False, "log")
+    fwd_k1_n, fwd_scan_n = len(sf._K1_CACHE), len(sf._SCAN_CACHE)
+    bwd_k1_n, bwd_scan_n = len(sb._K1_CACHE), len(sb._SCAN_CACHE)
+    for T, neg, gdom in ((1, False, "log"), (64, True, "log2"), (257, False, "log"), (1024, True, "log")):
+        run_for_len(T, neg, gdom)
+    assert (len(sf._K1_CACHE), len(sf._SCAN_CACHE)) == (fwd_k1_n, fwd_scan_n)
+    assert (len(sb._K1_CACHE), len(sb._SCAN_CACHE)) == (bwd_k1_n, bwd_scan_n)
+
+
+@pytest.mark.sm90_only
+@pytest.mark.cula_fast
+def test_sm90_kimi_cp_summaries_cuda_graph_capture_and_replay(ieee_fp32_matmul):
+    del ieee_fp32_matmul
+    device = torch.device("cuda")
+    T, H, D = 1024, 4, 128
+    torch.manual_seed(909)
+    q = torch.nn.functional.normalize(torch.randn(T, H, D, device=device), dim=-1).bfloat16()
+    k = torch.nn.functional.normalize(torch.randn(T, H, D, device=device), dim=-1).bfloat16()
+    v = torch.randn(T, H, D, device=device, dtype=torch.bfloat16)
+    g = -(0.01 + 0.04 * torch.rand(T, H, D, device=device))
+    beta = torch.sigmoid(torch.randn(T, H, device=device))
+    dO = torch.randn(T, H, D, device=device, dtype=torch.bfloat16)
+
+    H_eager, M_eager = sf.kda_summary_fwd_sm90(k, v, g, beta)
+    G_eager, MT_eager = sb.kda_summary_bwd_sm90(q, k, g, beta, dO)
+
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        for _ in range(2):
+            sf.kda_summary_fwd_sm90(k, v, g, beta)
+            sb.kda_summary_bwd_sm90(q, k, g, beta, dO)
+    torch.cuda.current_stream().wait_stream(s)
+
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=s):
+        H_g, M_g = sf.kda_summary_fwd_sm90(k, v, g, beta)
+        G_g, MT_g = sb.kda_summary_bwd_sm90(q, k, g, beta, dO)
+    graph.replay()
+    torch.cuda.synchronize()
+
+    torch.testing.assert_close(H_g, H_eager, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(M_g, M_eager, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(G_g, G_eager, rtol=1e-5, atol=1e-5)
+    torch.testing.assert_close(MT_g, MT_eager, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.sm90_only
+@pytest.mark.cula_fast
+def test_sm90_kimi_cp_summaries_reject_tf32_composition():
+    device = torch.device("cuda")
+    T, H, D = 16, 2, 128
+    q = torch.randn(T, H, D, device=device, dtype=torch.bfloat16)
+    g = -0.01 * torch.ones(T, H, D, device=device, dtype=torch.float32)
+    beta = torch.full((T, H), 0.5, device=device, dtype=torch.float32)
+    prev = torch.backends.cuda.matmul.allow_tf32
+    try:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        with pytest.raises(RuntimeError, match="IEEE FP32"):
+            sf.kda_summary_fwd_sm90(q, q, g, beta)
+        with pytest.raises(RuntimeError, match="IEEE FP32"):
+            sb.kda_summary_bwd_sm90(q, q, g, beta, q)
+    finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev
+
+
+@pytest.mark.sm90_only
+@pytest.mark.cula_fast
+def test_sm90_kimi_cp_summaries_mixed_extreme_decay_fallback(ieee_fp32_matmul):
+    """Same-tile mix of strong (-8.0) and ultra-weak (-1e-4) channels triggers overflow-free fallback."""
+    del ieee_fp32_matmul
+    device = torch.device("cuda")
+    T, H, D = 193, 4, 128
+    torch.manual_seed(202699)
+    q = torch.nn.functional.normalize(torch.randn(T, H, D, device=device), dim=-1).bfloat16()
+    k = torch.nn.functional.normalize(torch.randn(T, H, D, device=device), dim=-1).bfloat16()
+    v = torch.randn(T, H, D, device=device, dtype=torch.bfloat16)
+    dO = torch.randn(T, H, D, device=device, dtype=torch.bfloat16)
+    g = torch.full((T, H, D), -1e-4, device=device, dtype=torch.float32)
+    g[:, :, :32] = -8.0
+    beta = torch.sigmoid(torch.randn(T, H, device=device))
+
+    H_out, M_out = sf.kda_summary_fwd_sm90(k, v, g, beta, num_segments=2)
+    H_ref, M_ref = _ref_summary_fwd(k, v, g, beta)
+    assert torch.isfinite(H_out).all() and torch.isfinite(M_out).all()
+    assert _rel_err(H_out, H_ref) < 1.5e-2
+    assert _rel_err(M_out, M_ref) < 1.5e-2
+
+    sc = D**-0.5
+    G_out, MT_out = sb.kda_summary_bwd_sm90(q, k, g, beta, dO, scale=sc, num_segments=2)
+    G_ref, MT_ref = _ref_summary_bwd(q, k, g, beta, dO, scale=sc)
+    assert torch.isfinite(G_out).all() and torch.isfinite(MT_out).all()
+    assert _rel_err(G_out, G_ref) < 1.5e-2
+    assert _rel_err(MT_out, MT_ref) < 1.5e-2
+    assert _rel_err(MT_out, M_out.transpose(-1, -2)) < 1.5e-2
+
+
+@pytest.mark.sm90_only
+@pytest.mark.cula_fast
+@pytest.mark.parametrize("H", [1, 3, 8, 12, 24, 32, 48, 64])
+def test_sm90_kimi_cp_summaries_arbitrary_heads_noncontig_and_bf16_beta(ieee_fp32_matmul, H):
+    """Cover odd/multi-wave head counts (incl. H=24 dual-chain), non-contiguous views, and BF16 beta."""
+    del ieee_fp32_matmul
+    device = torch.device("cuda")
+    T = 1025 if H == 24 else 129
+    D = 128
+    torch.manual_seed(3000 + H)
+    # Create strided non-contiguous views via slicing (step 2 along T)
+    q_full = torch.nn.functional.normalize(torch.randn(2 * T, H, D, device=device), dim=-1).bfloat16()
+    k_full = torch.nn.functional.normalize(torch.randn(2 * T, H, D, device=device), dim=-1).bfloat16()
+    v_full = torch.randn(2 * T, H, D, device=device, dtype=torch.bfloat16)
+    do_full = torch.randn(2 * T, H, D, device=device, dtype=torch.bfloat16)
+    g_full = -(0.01 + 0.04 * torch.rand(2 * T, H, D, device=device))
+    b_full = torch.sigmoid(torch.randn(2 * T, H, device=device)).bfloat16()
+
+    q, k, v, dO, g, beta = q_full[::2], k_full[::2], v_full[::2], do_full[::2], g_full[::2], b_full[::2]
+    assert not k.is_contiguous() and beta.dtype == torch.bfloat16
+
+    H_out, M_out = sf.kda_summary_fwd_sm90(k, v, g, beta)
+    G_out, MT_out = sb.kda_summary_bwd_sm90(q, k, g, beta, dO)
+    assert H_out.shape == (H, D, D) and M_out.shape == (H, D, D)
+    assert G_out.shape == (H, D, D) and MT_out.shape == (H, D, D)
+    assert torch.isfinite(H_out).all() and torch.isfinite(M_out).all()
+    assert torch.isfinite(G_out).all() and torch.isfinite(MT_out).all()
+    assert _rel_err(MT_out, M_out.transpose(-1, -2)) < 1.5e-2
+    if H <= 8:
+        H_ref, M_ref = _ref_summary_fwd(k, v, g, beta)
+        G_ref, MT_ref = _ref_summary_bwd(q, k, g, beta, dO, scale=D**-0.5)
+        assert _rel_err(H_out, H_ref) < 1.5e-2
+        assert _rel_err(M_out, M_ref) < 1.5e-2
+        assert _rel_err(G_out, G_ref) < 1.5e-2
+        assert _rel_err(MT_out, MT_ref) < 1.5e-2
+
+
+@pytest.mark.sm90_only
+@pytest.mark.cula_fast
+@pytest.mark.parametrize("decay_val", [-0.01, -0.001, -0.0001])
+def test_sm90_kimi_cp_summaries_64_rank_weak_decay_cascade(ieee_fp32_matmul, decay_val):
+    """64-rank CP cascade composition in IEEE FP32 must match exact FP64 monolithic oracle."""
+    del ieee_fp32_matmul
+    device = torch.device("cuda")
+    ranks, chunk_t, H, D = 64, 16, 4, 128
+    T = ranks * chunk_t
+    torch.manual_seed(6400 + int(-decay_val * 1e5))
+    q = torch.nn.functional.normalize(torch.randn(T, H, D, device=device), dim=-1).bfloat16()
+    k = torch.nn.functional.normalize(torch.randn(T, H, D, device=device), dim=-1).bfloat16()
+    v = torch.randn(T, H, D, device=device, dtype=torch.bfloat16) * 0.1
+    dO = torch.randn(T, H, D, device=device, dtype=torch.bfloat16) * 0.1
+    g = torch.full((T, H, D), decay_val, device=device, dtype=torch.float32)
+    beta = torch.rand(T, H, device=device, dtype=torch.float32) * 0.3 + 0.05
+
+    # Forward left-to-right 64-rank cascade
+    H_acc, M_acc = sf.kda_summary_fwd_sm90(k[:chunk_t], v[:chunk_t], g[:chunk_t], beta[:chunk_t])
+    for r in range(1, ranks):
+        s, e = r * chunk_t, (r + 1) * chunk_t
+        Hr, Mr = sf.kda_summary_fwd_sm90(k[s:e], v[s:e], g[s:e], beta[s:e])
+        H_acc = torch.matmul(H_acc, Mr) + Hr
+        M_acc = torch.matmul(M_acc, Mr)
+
+    # Backward right-to-left 64-rank cascade
+    sc = D**-0.5
+    s0, e0 = (ranks - 1) * chunk_t, T
+    G_acc, MT_acc = sb.kda_summary_bwd_sm90(q[s0:e0], k[s0:e0], g[s0:e0], beta[s0:e0], dO[s0:e0], scale=sc)
+    for r in range(ranks - 2, -1, -1):
+        s, e = r * chunk_t, (r + 1) * chunk_t
+        Gr, MTr = sb.kda_summary_bwd_sm90(q[s:e], k[s:e], g[s:e], beta[s:e], dO[s:e], scale=sc)
+        G_acc = torch.matmul(G_acc, MTr) + Gr
+        MT_acc = torch.matmul(MT_acc, MTr)
+
+    H_ref, M_ref = _ref_summary_fwd(k, v, g, beta)
+    G_ref, MT_ref = _ref_summary_bwd(q, k, g, beta, dO, scale=sc)
+    assert _rel_err(H_acc, H_ref) < 2.5e-2
+    assert _rel_err(M_acc, M_ref) < 2.5e-2
+    assert _rel_err(G_acc, G_ref) < 2.5e-2
+    assert _rel_err(MT_acc, MT_ref) < 2.5e-2
+    assert _rel_err(MT_acc, M_acc.transpose(-1, -2)) < 2.5e-2
+
+
+@pytest.mark.sm90_only
+@pytest.mark.cula_fast
+def test_sm90_kimi_cp_summaries_multistream_and_multigraph_isolation(ieee_fp32_matmul):
+    """Concurrent CUDA streams and multi-T CUDA Graphs must be race-free and bitwise deterministic."""
+    del ieee_fp32_matmul
+    device = torch.device("cuda")
+    H, D = 8, 128
+    torch.manual_seed(777)
+
+    def make_inputs(T):
+        q = torch.nn.functional.normalize(torch.randn(T, H, D, device=device), dim=-1).bfloat16()
+        k = torch.nn.functional.normalize(torch.randn(T, H, D, device=device), dim=-1).bfloat16()
+        v = torch.randn(T, H, D, device=device, dtype=torch.bfloat16)
+        dO = torch.randn(T, H, D, device=device, dtype=torch.bfloat16)
+        g = -(0.01 + 0.04 * torch.rand(T, H, D, device=device))
+        beta = torch.sigmoid(torch.randn(T, H, device=device))
+        return q, k, v, g, beta, dO
+
+    in_a = make_inputs(257)
+    in_b = make_inputs(1025)
+
+    # Eager reference + bitwise determinism check
+    Ha_1, Ma_1 = sf.kda_summary_fwd_sm90(in_a[1], in_a[2], in_a[3], in_a[4])
+    Ha_2, Ma_2 = sf.kda_summary_fwd_sm90(in_a[1], in_a[2], in_a[3], in_a[4])
+    Ga_1, MTa_1 = sb.kda_summary_bwd_sm90(in_a[0], in_a[1], in_a[3], in_a[4], in_a[5])
+    Ga_2, MTa_2 = sb.kda_summary_bwd_sm90(in_a[0], in_a[1], in_a[3], in_a[4], in_a[5])
+    assert torch.equal(Ha_1, Ha_2) and torch.equal(Ma_1, Ma_2)
+    assert torch.equal(Ga_1, Ga_2) and torch.equal(MTa_1, MTa_2)
+
+    Hb_ref, Mb_ref = sf.kda_summary_fwd_sm90(in_b[1], in_b[2], in_b[3], in_b[4])
+    Gb_ref, MTb_ref = sb.kda_summary_bwd_sm90(in_b[0], in_b[1], in_b[3], in_b[4], in_b[5])
+
+    # Concurrent 2-stream execution
+    s1, s2 = torch.cuda.Stream(), torch.cuda.Stream()
+    s1.wait_stream(torch.cuda.current_stream())
+    s2.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s1):
+        Ha_s, Ma_s = sf.kda_summary_fwd_sm90(in_a[1], in_a[2], in_a[3], in_a[4])
+        Ga_s, MTa_s = sb.kda_summary_bwd_sm90(in_a[0], in_a[1], in_a[3], in_a[4], in_a[5])
+    with torch.cuda.stream(s2):
+        Hb_s, Mb_s = sf.kda_summary_fwd_sm90(in_b[1], in_b[2], in_b[3], in_b[4])
+        Gb_s, MTb_s = sb.kda_summary_bwd_sm90(in_b[0], in_b[1], in_b[3], in_b[4], in_b[5])
+    torch.cuda.synchronize()
+    assert torch.equal(Ha_s, Ha_1) and torch.equal(Ma_s, Ma_1)
+    assert torch.equal(Ga_s, Ga_1) and torch.equal(MTa_s, MTa_1)
+    assert torch.equal(Hb_s, Hb_ref) and torch.equal(Mb_s, Mb_ref)
+    assert torch.equal(Gb_s, Gb_ref) and torch.equal(MTb_s, MTb_ref)
+
+    # Multi-graph capture on the SAME stream with differing T_span (A=257, then B=1025, replay A after B)
+    sg = torch.cuda.Stream()
+    sg.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(sg):
+        sf.kda_summary_fwd_sm90(in_a[1], in_a[2], in_a[3], in_a[4])
+        sb.kda_summary_bwd_sm90(in_a[0], in_a[1], in_a[3], in_a[4], in_a[5])
+        sf.kda_summary_fwd_sm90(in_b[1], in_b[2], in_b[3], in_b[4])
+        sb.kda_summary_bwd_sm90(in_b[0], in_b[1], in_b[3], in_b[4], in_b[5])
+    torch.cuda.current_stream().wait_stream(sg)
+
+    g_a, g_b = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_a, stream=sg):
+        Ha_g, Ma_g = sf.kda_summary_fwd_sm90(in_a[1], in_a[2], in_a[3], in_a[4])
+        Ga_g, MTa_g = sb.kda_summary_bwd_sm90(in_a[0], in_a[1], in_a[3], in_a[4], in_a[5])
+    with torch.cuda.graph(g_b, stream=sg):
+        Hb_g, Mb_g = sf.kda_summary_fwd_sm90(in_b[1], in_b[2], in_b[3], in_b[4])
+        Gb_g, MTb_g = sb.kda_summary_bwd_sm90(in_b[0], in_b[1], in_b[3], in_b[4], in_b[5])
+
+    g_b.replay()
+    g_a.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(Ha_g, Ha_1) and torch.equal(Ma_g, Ma_1)
+    assert torch.equal(Ga_g, Ga_1) and torch.equal(MTa_g, MTa_1)
+    assert torch.equal(Hb_g, Hb_ref) and torch.equal(Mb_g, Mb_ref)
+    assert torch.equal(Gb_g, Gb_ref) and torch.equal(MTb_g, MTb_ref)

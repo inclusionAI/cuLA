@@ -22,6 +22,8 @@ def test_cudnn_kda_cp_matches_monolithic_forward_backward():
         pytest.skip("launch this deterministic fixture with at least two processes")
     local_rank = int(os.environ["LOCAL_RANK"])
     torch.cuda.set_device(local_rank)
+    prev_allow_tf32 = torch.backends.cuda.matmul.allow_tf32
+    torch.backends.cuda.matmul.allow_tf32 = False
     dist.init_process_group("nccl")
     try:
         cudnn_la = pytest.importorskip("cudnn.linear_attention")
@@ -107,6 +109,7 @@ def test_cudnn_kda_cp_matches_monolithic_forward_backward():
             assert _relative_rms(actual.grad, expected.grad[start:end]).item() < 5e-2
         dist.barrier()
     finally:
+        torch.backends.cuda.matmul.allow_tf32 = prev_allow_tf32
         dist.destroy_process_group()
 
 

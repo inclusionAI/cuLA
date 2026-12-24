@@ -292,7 +292,7 @@ def test_hopper_state_probe_rejects_in_kernel_backward_transforms():
 def test_kimi_cp_backend_resolution(monkeypatch):
     device = torch.device("cuda", 0)
     monkeypatch.setattr(cp.torch.cuda, "get_device_capability", lambda unused: (9, 0))
-    assert cp._resolve_kimi_cp_backend("auto", device) == "hopper-state-probe"
+    assert cp._resolve_kimi_cp_backend("auto", device) == "hopper-native-summary"
     monkeypatch.setattr(cp.torch.cuda, "get_device_capability", lambda unused: (10, 0))
     assert cp._resolve_kimi_cp_backend("auto", device) == "frost-summary"
     monkeypatch.setattr(cp.torch.cuda, "get_device_capability", lambda unused: (8, 0))
@@ -303,7 +303,7 @@ def test_kimi_cp_backend_resolution(monkeypatch):
     else:
         raise AssertionError("unsupported architectures must not select a Kimi CP backend")
 
-    for backend in ("frost-summary", "hopper-state-probe"):
+    for backend in ("frost-summary", "hopper-native-summary", "hopper-state-probe"):
         assert cp._resolve_kimi_cp_backend(backend, device) == backend
     try:
         cp._resolve_kimi_cp_backend("unknown", device)
@@ -311,6 +311,129 @@ def test_kimi_cp_backend_resolution(monkeypatch):
         assert "backend" in str(error)
     else:
         raise AssertionError("an unknown Kimi CP backend was accepted")
+
+
+@pytest.mark.parametrize("multiple_documents", [False, True])
+def test_hopper_native_summary_autograd_avoids_state_probes_and_redundant_bwd(monkeypatch, multiple_documents):
+    plan = _transport_plan(rank=2, pre=2, post=1)
+    if multiple_documents:
+        plan = replace(plan, last_sequence=1, local_cu_seqlens=(0, 2, 4), first_boundary_end=2, last_boundary_start=2)
+    heads, key_dim, value_dim = 2, 4, 4
+    q = torch.zeros(4, heads, key_dim)
+    k = torch.zeros_like(q)
+    v = torch.zeros(4, heads, value_dim)
+    g = torch.zeros_like(q)
+    beta = torch.zeros(4, heads)
+    cu = torch.tensor(plan.local_cu_seqlens, dtype=torch.int32)
+    options = cp._KdaOptions(
+        scale=0.5,
+        use_qk_l2norm_in_kernel=False,
+        use_beta_sigmoid_in_kernel=False,
+        allow_neg_eigval=True,
+        safe_gate=False,
+        lower_bound=None,
+        gate_domain="log",
+        batch_invariant=True,
+        checkpoint_every_n_tokens=16,
+        plan_name="kda_hopper",
+        summary_plan_name=None,
+    )
+    counts = {"summary_fwd": 0, "summary_bwd": 0, "attention": 0, "backward": 0}
+    observed = {}
+
+    class Transport:
+        def boundary_summaries(self, h, transition, *, plan, group, reverse):
+            rows = plan.post_num_ranks if reverse else plan.pre_num_ranks
+            return h.unsqueeze(0).expand(rows, *h.shape).contiguous(), transition.unsqueeze(0).expand(
+                rows, *transition.shape
+            ).contiguous()
+
+    class Context:
+        def save_for_backward(self, *tensors):
+            self.saved_tensors = tensors
+
+    def fake_summary_fwd(k_span, v_span, g_span, beta_span, **kwargs):
+        counts["summary_fwd"] += 1
+        observed["fwd_span_len"] = k_span.shape[0]
+        observed["fwd_kwargs"] = kwargs
+        return (
+            torch.ones(heads, value_dim, key_dim, dtype=torch.float32),
+            torch.eye(key_dim, dtype=torch.float32).unsqueeze(0).expand(heads, key_dim, key_dim).contiguous(),
+        )
+
+    def fake_summary_bwd(q_span, k_span, g_span, beta_span, do_span, **kwargs):
+        counts["summary_bwd"] += 1
+        observed["bwd_span_len"] = q_span.shape[0]
+        observed["bwd_kwargs"] = kwargs
+        return (
+            torch.full((heads, value_dim, key_dim), 2.0, dtype=torch.float32),
+            torch.eye(key_dim, dtype=torch.float32).unsqueeze(0).expand(heads, key_dim, key_dim).contiguous(),
+        )
+
+    def fake_attention(q_in, k_in, v_in, g_in, beta_in, cu_in, **kwargs):
+        counts["attention"] += 1
+        observed["init_shape"] = tuple(kwargs["initial_state"].shape)
+        return torch.ones_like(v_in), torch.empty(0), torch.full((1, heads, value_dim, key_dim), 3.0)
+
+    def fake_backward(do_in, q_in, k_in, v_in, g_in, beta_in, cu_in, scale, **kwargs):
+        counts["backward"] += 1
+        observed["d_final_shape"] = tuple(kwargs["d_final_state"].shape)
+        observed["bwd_allow_neg"] = kwargs["allow_neg_eigval"]
+        return (
+            torch.ones_like(q_in),
+            torch.ones_like(k_in),
+            torch.ones_like(v_in),
+            torch.ones_like(g_in),
+            torch.ones_like(beta_in),
+            torch.empty(0),
+            torch.empty(0),
+            torch.empty(0),
+        )
+
+    monkeypatch.setattr(cp, "_load_cudnn_kda_ops", lambda: (fake_attention, fake_backward))
+    monkeypatch.setattr(cp, "_load_hopper_native_summary_ops", lambda: (fake_summary_fwd, fake_summary_bwd))
+    ctx = Context()
+    output = cp._CudnnKdaCPHopperNative.forward(ctx, q, k, v, g, beta, cu, plan, "cp", options, Transport())
+    grads = cp._CudnnKdaCPHopperNative.backward(ctx, torch.ones_like(output))
+
+    assert counts == {"summary_fwd": 1, "summary_bwd": 1, "attention": 1, "backward": 1}
+    assert observed["fwd_span_len"] == plan.last_boundary_tokens
+    assert observed["bwd_span_len"] == plan.first_boundary_tokens
+    assert observed["fwd_kwargs"] == {"allow_neg_eigval": True, "gate_domain": "log"}
+    assert observed["bwd_kwargs"] == {"scale": 0.5, "allow_neg_eigval": True, "gate_domain": "log"}
+    assert observed["init_shape"] == (plan.num_local_sequences, heads, value_dim, key_dim)
+    assert observed["d_final_shape"] == (plan.num_local_sequences, heads, value_dim, key_dim)
+    assert observed["bwd_allow_neg"] is True
+    assert len(grads) == 10
+
+
+def test_hopper_native_summary_support_guard_rejects_gva_and_bad_beta():
+    options = cp._KdaOptions(
+        scale=None,
+        use_qk_l2norm_in_kernel=False,
+        use_beta_sigmoid_in_kernel=False,
+        allow_neg_eigval=False,
+        safe_gate=False,
+        lower_bound=None,
+        gate_domain="log",
+        batch_invariant=True,
+        checkpoint_every_n_tokens=0,
+        plan_name=None,
+        summary_plan_name=None,
+    )
+    q = torch.zeros(16, 4, 128, dtype=torch.bfloat16)
+    k = torch.zeros(16, 4, 128, dtype=torch.bfloat16)
+    v = torch.zeros(16, 4, 128, dtype=torch.bfloat16)
+    g = torch.zeros(16, 4, 128, dtype=torch.float32)
+    beta_f32 = torch.zeros(16, 4, dtype=torch.float32)
+    beta_bf16 = torch.zeros(16, 4, dtype=torch.bfloat16)
+    beta_f16 = torch.zeros(16, 4, dtype=torch.float16)
+    v_gva = torch.zeros(16, 8, 128, dtype=torch.bfloat16)
+
+    assert cp._supports_hopper_native_summary(q, k, v, g, beta_f32, options) is True
+    assert cp._supports_hopper_native_summary(q, k, v, g, beta_bf16, options) is True
+    assert cp._supports_hopper_native_summary(q, k, v_gva, g, beta_f32, options) is False
+    assert cp._supports_hopper_native_summary(q, k, v, g, beta_f16, options) is False
 
 
 def _transport_plan(*, rank=2, pre=2, post=1):
@@ -634,6 +757,7 @@ def test_independent_shards_call_native_attention_export(monkeypatch, world, maj
         (4, 9, "auto", True),
         (4, 10, "auto", False),
         (1, 9, "auto", False),
+        (4, 10, "hopper-native-summary", True),
         (4, 10, "hopper-state-probe", True),
         (4, 9, "frost-summary", False),
     ],

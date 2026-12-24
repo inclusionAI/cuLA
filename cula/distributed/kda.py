@@ -487,6 +487,163 @@ def _state_probe_summary(
     return state_update, transition
 
 
+@cache
+def _load_hopper_native_summary_ops():
+    from cula.ops.kda.sm90.cp.summary_bwd import kda_summary_bwd_sm90
+    from cula.ops.kda.sm90.cp.summary_fwd import kda_summary_fwd_sm90
+
+    return kda_summary_fwd_sm90, kda_summary_bwd_sm90
+
+
+def _supports_hopper_native_summary(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    g: torch.Tensor,
+    beta: torch.Tensor,
+    options: _KdaOptions,
+) -> bool:
+    return (
+        k.shape[-1] == 128
+        and v.shape[-1] == 128
+        and q.shape == k.shape
+        and v.shape == k.shape
+        and g.shape == k.shape
+        and beta.shape == k.shape[:2]
+        and q.dtype == torch.bfloat16
+        and k.dtype == torch.bfloat16
+        and v.dtype == torch.bfloat16
+        and g.dtype == torch.float32
+        and beta.dtype in (torch.float32, torch.bfloat16)
+        and options.gate_domain in ("log", "log2")
+    )
+
+
+class _CudnnKdaCPHopperNative(torch.autograd.Function):
+    """SM90 CP using native CuTeDSL boundary summaries with cuDNN Hopper apply.
+
+    Forward summarizes only the last local boundary span in one pass; backward
+    summarizes only the first local boundary span in one reverse pass,
+    eliminating the 2x/4x state-probe forwards and redundant first-span
+    backward of :class:`_CudnnKdaCPHopper`.
+    """
+
+    @staticmethod
+    def forward(
+        ctx,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        g: torch.Tensor,
+        beta: torch.Tensor,
+        cu_seqlens: torch.Tensor,
+        plan: KimiCPPlan,
+        group: dist.ProcessGroup | None,
+        options: _KdaOptions,
+        boundary_transport: KimiCPBoundaryTransport,
+    ) -> torch.Tensor:
+        _validate_hopper_state_probe_options(options)
+        kimi_delta_attention, _ = _load_cudnn_kda_ops()
+        summary_fwd, _ = _load_hopper_native_summary_ops()
+
+        last_start = plan.last_boundary_start
+        h_last, transition_last = summary_fwd(
+            k[last_start:],
+            v[last_start:],
+            g[last_start:],
+            beta[last_start:],
+            allow_neg_eigval=options.allow_neg_eigval,
+            gate_domain=options.gate_domain,
+        )
+        _validate_local_boundary_summaries(h_last, transition_last)
+        preceding_h, preceding_transition = _validate_boundary_summaries(
+            boundary_transport.boundary_summaries(h_last, transition_last, plan=plan, group=group, reverse=False),
+            h_last,
+            transition_last,
+            rows=plan.pre_num_ranks,
+        )
+        incoming_state = _compose_affine_summaries(preceding_h, preceding_transition, reverse=False)
+        initial_state = incoming_state.new_zeros((plan.num_local_sequences, *incoming_state.shape))
+        initial_state[0].copy_(incoming_state)
+
+        outputs = kimi_delta_attention(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            cu_seqlens,
+            scale=options.scale,
+            initial_state=initial_state,
+            output_final_state=False,
+            plan_name=options.plan_name,
+            **options.attention_kwargs(None, None),
+        )
+        output = outputs[0]
+        state_checkpoints = outputs[2] if len(outputs) > 2 else q.new_empty(0)
+        ctx.plan = plan
+        ctx.group = group
+        ctx.options = options
+        ctx.boundary_transport = boundary_transport
+        ctx.save_for_backward(q, k, v, g, beta, cu_seqlens, incoming_state, state_checkpoints)
+        return output
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_output: torch.Tensor):
+        _, kimi_delta_attention_bwd = _load_cudnn_kda_ops()
+        _, summary_bwd = _load_hopper_native_summary_ops()
+        q, k, v, g, beta, cu_seqlens, incoming_state, state_checkpoints = ctx.saved_tensors
+        plan = ctx.plan
+        options = ctx.options
+        _validate_ieee_fp32_composition(q.device)
+        initial_state = incoming_state.new_zeros((plan.num_local_sequences, *incoming_state.shape))
+        initial_state[0].copy_(incoming_state)
+        grad_output = grad_output.contiguous()
+        scale = options.scale if options.scale is not None else q.shape[-1] ** -0.5
+
+        first_end = plan.first_boundary_end
+        g_local, transition_backward = summary_bwd(
+            q[:first_end],
+            k[:first_end],
+            g[:first_end],
+            beta[:first_end],
+            grad_output[:first_end],
+            scale=float(scale),
+            allow_neg_eigval=options.allow_neg_eigval,
+            gate_domain=options.gate_domain,
+        )
+        _validate_local_boundary_summaries(g_local, transition_backward)
+        following_h, following_transition = _validate_boundary_summaries(
+            ctx.boundary_transport.boundary_summaries(g_local, transition_backward, plan=plan, group=ctx.group, reverse=True),
+            g_local,
+            transition_backward,
+            rows=plan.post_num_ranks,
+        )
+        outgoing_grad = _compose_affine_summaries(following_h, following_transition, reverse=True)
+        d_final_state = initial_state.new_zeros(initial_state.shape)
+        d_final_state[-1].copy_(outgoing_grad)
+
+        dq, dk, dv, dg, dbeta, _, _, _ = kimi_delta_attention_bwd(
+            grad_output,
+            q,
+            k,
+            v,
+            g,
+            beta,
+            cu_seqlens,
+            float(scale),
+            initial_state=initial_state,
+            d_final_state=d_final_state,
+            state_checkpoints=state_checkpoints if state_checkpoints.numel() else None,
+            checkpoint_every_n_tokens=options.checkpoint_every_n_tokens,
+            batch_invariant=options.batch_invariant,
+            allow_neg_eigval=options.allow_neg_eigval,
+            plan_name=options.plan_name,
+        )
+        return dq, dk, dv, dg, dbeta, None, None, None, None, None
+
+
 class _CudnnKdaCPHopper(torch.autograd.Function):
     """SM90 CP using ordinary Hopper state inputs instead of FROST summaries."""
 
@@ -824,14 +981,17 @@ def _validate_inputs(
         raise ValueError("a_log and dt_bias are accepted only with safe_gate=True; canonicalize non-safe gates upstream")
 
 
+_VALID_BACKENDS = ("auto", "frost-summary", "hopper-native-summary", "hopper-state-probe")
+
+
 def _resolve_kimi_cp_backend(backend: str, device: torch.device) -> str:
-    if backend not in ("auto", "frost-summary", "hopper-state-probe"):
-        raise ValueError("backend must be 'auto', 'frost-summary', or 'hopper-state-probe'")
+    if backend not in _VALID_BACKENDS:
+        raise ValueError("backend must be 'auto', 'frost-summary', 'hopper-native-summary', or 'hopper-state-probe'")
     if backend != "auto":
         return backend
     major, _ = torch.cuda.get_device_capability(device)
     if major == 9:
-        return "hopper-state-probe"
+        return "hopper-native-summary"
     if major >= 10:
         return "frost-summary"
     raise RuntimeError(f"cuDNN Kimi CP does not support CUDA compute capability {major}.x")
@@ -896,8 +1056,8 @@ def cudnn_kda_cp(
 
     if not isinstance(plan, KimiCPPlan):
         raise TypeError("plan must be a KimiCPPlan")
-    if backend not in ("auto", "frost-summary", "hopper-state-probe"):
-        raise ValueError("backend must be 'auto', 'frost-summary', or 'hopper-state-probe'")
+    if backend not in _VALID_BACKENDS:
+        raise ValueError("backend must be 'auto', 'frost-summary', 'hopper-native-summary', or 'hopper-state-probe'")
     resolved_transport = _DEFAULT_BOUNDARY_TRANSPORT if boundary_transport is None else boundary_transport
     if not isinstance(resolved_transport, KimiCPBoundaryTransport):
         raise TypeError("boundary_transport must implement KimiCPBoundaryTransport")
@@ -933,7 +1093,10 @@ def cudnn_kda_cp(
         # independent native recurrence as CP1, including native autograd;
         # no forward or backward state can cross ranks. The plan flag is
         # identical on all peers, so no rank skips a required collective.
-        if plan.world_size > 1 and _resolve_kimi_cp_backend(backend, q.device) == "hopper-state-probe":
+        if plan.world_size > 1 and _resolve_kimi_cp_backend(backend, q.device) in (
+            "hopper-native-summary",
+            "hopper-state-probe",
+        ):
             _validate_hopper_state_probe_options(options, a_log, dt_bias)
         kimi_delta_attention, _ = _load_cudnn_kda_ops()
         attention_outputs = kimi_delta_attention(
@@ -951,6 +1114,33 @@ def cudnn_kda_cp(
         )
         return attention_outputs[0]
     resolved_backend = _resolve_kimi_cp_backend(backend, q.device)
+    if resolved_backend == "hopper-native-summary":
+        if not _supports_hopper_native_summary(q, k, v, g, beta, options):
+            if backend == "auto":
+                resolved_backend = "hopper-state-probe"
+            else:
+                raise ValueError(
+                    "backend='hopper-native-summary' requires matching non-GVA q/k/v/g shapes "
+                    f"with K=V=128, BF16 q/k/v, FP32 g, FP32/BF16 beta, and gate_domain in ('log', 'log2'); "
+                    f"got q={tuple(q.shape)}({q.dtype}), k={tuple(k.shape)}({k.dtype}), "
+                    f"v={tuple(v.shape)}({v.dtype}), g={tuple(g.shape)}({g.dtype}), "
+                    f"beta={tuple(beta.shape)}({beta.dtype}), gate_domain={options.gate_domain!r}"
+                )
+    if resolved_backend == "hopper-native-summary":
+        _validate_hopper_state_probe_options(options, a_log, dt_bias)
+        _validate_ieee_fp32_composition(q.device)
+        return _CudnnKdaCPHopperNative.apply(
+            q.contiguous(),
+            k.contiguous(),
+            v.contiguous(),
+            g.contiguous(),
+            beta.contiguous(),
+            cu_seqlens.contiguous(),
+            plan,
+            group,
+            options,
+            resolved_transport,
+        )
     if resolved_backend == "hopper-state-probe":
         _validate_hopper_state_probe_options(options, a_log, dt_bias)
         _validate_ieee_fp32_composition(q.device)
