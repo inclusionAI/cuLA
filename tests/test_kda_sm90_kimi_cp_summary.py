@@ -528,3 +528,103 @@ def test_sm90_kimi_cp_summaries_multistrip_seed_parity(ieee_fp32_matmul):
     g_fast, mt_none = sb.kda_summary_bwd_sm90(q, k, g, beta, dO, compute_transition=False)
     assert mt_none is None and mt_full.norm().item() > 1.0
     assert _rel_err(g_fast, g_full) < 1e-3
+
+
+@pytest.mark.sm90_only
+@pytest.mark.cula_fast
+@pytest.mark.parametrize("case", ["zero_g", "pos_g", "zero_beta"])
+def test_sm90_kimi_cp_summaries_edge_gates_and_beta(ieee_fp32_matmul, case):
+    """Edge cases: g=0.0, positive g=+0.01 (safe-path trigger), and beta=0.0 (pure decay)."""
+    del ieee_fp32_matmul
+    device = torch.device("cuda")
+    T, H, D = 131, 4, 128
+    torch.manual_seed(9500 + hash(case) % 100)
+    q = torch.nn.functional.normalize(torch.randn(T, H, D, device=device), dim=-1).bfloat16()
+    k = torch.nn.functional.normalize(torch.randn(T, H, D, device=device), dim=-1).bfloat16()
+    v = torch.randn(T, H, D, device=device, dtype=torch.bfloat16) * 0.2
+    dO = torch.randn(T, H, D, device=device, dtype=torch.bfloat16) * 0.2
+    if case == "zero_g":
+        g = torch.zeros((T, H, D), device=device, dtype=torch.float32)
+        beta = torch.sigmoid(torch.randn(T, H, device=device)) * 0.5
+    elif case == "pos_g":
+        g = torch.full((T, H, D), 0.01, device=device, dtype=torch.float32)
+        beta = torch.sigmoid(torch.randn(T, H, device=device)) * 0.5
+    else:
+        g = -(0.01 + 0.03 * torch.rand(T, H, D, device=device))
+        beta = torch.zeros((T, H), device=device, dtype=torch.float32)
+
+    H_out, M_out = sf.kda_summary_fwd_sm90(k, v, g, beta)
+    H_ref, M_ref = _ref_summary_fwd(k, v, g, beta)
+    assert torch.isfinite(H_out).all() and torch.isfinite(M_out).all()
+    if case == "zero_beta":
+        assert H_out.abs().max().item() == 0.0
+    else:
+        assert _rel_err(H_out, H_ref) < 1.5e-2
+    assert _rel_err(M_out, M_ref) < 1.5e-2
+
+    sc_val = D**-0.5
+    G_out, MT_out = sb.kda_summary_bwd_sm90(q, k, g, beta, dO, scale=sc_val)
+    G_ref, MT_ref = _ref_summary_bwd(q, k, g, beta, dO, scale=sc_val)
+    assert torch.isfinite(G_out).all() and torch.isfinite(MT_out).all()
+    assert _rel_err(G_out, G_ref) < 1.5e-2
+    assert _rel_err(MT_out, MT_ref) < 1.5e-2
+    assert _rel_err(MT_out, M_out.transpose(-1, -2)) < 1.5e-2
+
+
+@pytest.mark.sm90_only
+@pytest.mark.cula_fast
+@pytest.mark.parametrize("H", [1, 19, 20, 64])
+def test_sm90_kimi_cp_compose_head_boundaries_and_noncontig(ieee_fp32_matmul, H):
+    """Cover adaptive BM=32/64 boundary (H=19 vs 20), H=1/64, and non-contiguous input views."""
+    del ieee_fp32_matmul
+    device = torch.device("cuda")
+    R, D = 9, 128
+    torch.manual_seed(9600 + H)
+    su_full = torch.randn(2 * R, H, D, D, device=device, dtype=torch.float32) * 0.1
+    tr_full = torch.randn(2 * R, H, D, D, device=device, dtype=torch.float32) * 0.08
+    su = su_full[::2]
+    tr = tr_full[::2].transpose(-1, -2)
+    assert not su.is_contiguous() and not tr.is_contiguous()
+
+    for reverse in (False, True):
+        got = sc.compose_affine_summaries_sm90(su, tr, reverse=reverse)
+        order = list(range(R - 1, -1, -1)) if reverse else list(range(R))
+        acc = su[order[0]].contiguous().clone()
+        for idx in order[1:]:
+            acc = torch.matmul(acc, tr[idx].contiguous()) + su[idx].contiguous()
+        assert torch.isfinite(got).all()
+        assert _rel_err(got, acc) < 1e-5
+
+
+@pytest.mark.sm90_only
+@pytest.mark.cula_fast
+def test_sm90_kimi_cp_summaries_multidevice_cache_and_arena_isolation(ieee_fp32_matmul):
+    """Running summaries and composer on cuda:0 and cuda:1 must isolate compile caches and arenas."""
+    del ieee_fp32_matmul
+    if torch.cuda.device_count() < 2:
+        pytest.skip("requires at least 2 CUDA devices")
+    T, H, D = 193, 4, 128
+    torch.manual_seed(9700)
+    q0 = torch.nn.functional.normalize(torch.randn(T, H, D, device="cuda:0"), dim=-1).bfloat16()
+    k0 = torch.nn.functional.normalize(torch.randn(T, H, D, device="cuda:0"), dim=-1).bfloat16()
+    v0 = torch.randn(T, H, D, device="cuda:0", dtype=torch.bfloat16) * 0.2
+    do0 = torch.randn(T, H, D, device="cuda:0", dtype=torch.bfloat16) * 0.2
+    g0 = -(0.01 + 0.03 * torch.rand(T, H, D, device="cuda:0"))
+    b0 = torch.sigmoid(torch.randn(T, H, device="cuda:0"))
+    su0 = torch.randn(5, H, D, D, device="cuda:0", dtype=torch.float32) * 0.1
+    tr0 = torch.randn(5, H, D, D, device="cuda:0", dtype=torch.float32) * 0.08
+
+    H0, M0 = sf.kda_summary_fwd_sm90(k0, v0, g0, b0)
+    G0, MT0 = sb.kda_summary_bwd_sm90(q0, k0, g0, b0, do0)
+    C0 = sc.compose_affine_summaries_sm90(su0, tr0, reverse=False)
+
+    q1, k1, v1, do1, g1, b1 = (t.to("cuda:1") for t in (q0, k0, v0, do0, g0, b0))
+    su1, tr1 = su0.to("cuda:1"), tr0.to("cuda:1")
+    H1, M1 = sf.kda_summary_fwd_sm90(k1, v1, g1, b1)
+    G1, MT1 = sb.kda_summary_bwd_sm90(q1, k1, g1, b1, do1)
+    C1 = sc.compose_affine_summaries_sm90(su1, tr1, reverse=False)
+
+    assert H1.device == torch.device("cuda:1") and C1.device == torch.device("cuda:1")
+    assert torch.equal(H0.cpu(), H1.cpu()) and torch.equal(M0.cpu(), M1.cpu())
+    assert torch.equal(G0.cpu(), G1.cpu()) and torch.equal(MT0.cpu(), MT1.cpu())
+    assert torch.equal(C0.cpu(), C1.cpu())

@@ -830,7 +830,7 @@ class _CudnnKdaCPHopper(torch.autograd.Function):
             transition_backward,
             rows=plan.post_num_ranks,
         )
-        outgoing_grad = _compose_affine_summaries(following_h, following_transition, reverse=True, use_sm90_kernel=True)
+        outgoing_grad = _compose_affine_summaries(following_h, following_transition, reverse=True)
         d_final_state = initial_state.new_zeros(initial_state.shape)
         d_final_state[-1].copy_(outgoing_grad)
 

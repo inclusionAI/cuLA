@@ -11,14 +11,17 @@ composition of ``R`` dense FP32 boundary summaries:
         S = S @ transitions[r] + state_updates[r]
 
 Architecture (Hopper SM90, K=V=128, strictly IEEE FP32 ``FFMA``):
-  - Adaptive CTA tiling keyed by head count ``H``: ``BM = 64, 256 threads``
-    (2 CTAs/head, 64 CTAs at ``H = 32`` = 1 full wave on 78-SM H20) for
-    ``H >= 20``, and ``BM = 32, 128 threads`` (4 CTAs/head, 64 CTAs at
-    ``H = 16``) for ``H < 20``. Both shapes execute the same ``4 x 8`` FP32
-    outer-product micro-tile per thread with 2 warps/scheduler at ``BM = 64``.
+  - Unified 128-thread (4-warp = 1 warp/SMSP) CTA with ``4 x 8`` square warp
+    tiling and adaptive ``BM`` keyed by head count ``H``: ``BM = 64`` (2 CTAs/
+    head, ``8 x 8`` register-double-buffered micro-tile, 64 CTAs at ``H = 32``)
+    for ``H >= 20``, and ``BM = 32`` (4 CTAs/head, ``4 x 8`` register-double-
+    buffered micro-tile, 64 CTAs at ``H = 16``) for ``H < 20``. Square warp
+    tiling plus register double-buffering achieves 100% vectorized ``LDS.128``
+    / ``STS.128`` SMEM traffic with zero register spills and minimal SMEM
+    pressure.
   - Transposed padded state ``sS_T[D, BM + 4]`` stays resident in SMEM across
     all ``R`` ranks (zero HBM state round-trips, 16-byte aligned bank-conflict-
-    free ``LDS.128`` on both ``A`` and ``B``).
+    free ``LDS.128`` on both ``A`` and ``B``, only 2 CTA barriers per rank).
   - Full-matrix ``128 x 128`` double-buffered TMA ``sM[2]`` + overlapped TMA
     ``sH`` prefetch across ranks -> zero barriers inside the 128-K GEMM loop
     and 100% TMA global memory traffic (G2S loads + S2G epilogue store).
@@ -59,16 +62,26 @@ def compose_affine_sm90_kernel(
     num_ranks: cutlass.Int32,
     reverse: cutlass.Int32,
 ):
-    """Persistent IEEE-FP32 state composer: grid=(D // BM, H, 1), block=(BM * 4, 1, 1)."""
+    """Persistent IEEE-FP32 state composer: grid=(D // BM, H, 1), block=(128, 1, 1)."""
     row_tile, head_idx, _ = cute.arch.block_idx()
     tidx, _, _ = cute.arch.thread_idx()
     warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+    lane = tidx & cutlass.Int32(31)
 
-    ty = tidx >> cutlass.Int32(4)  # 0..(BM/4 - 1) -> owns 4 rows: ty*4 + (0..3)
-    tx = tidx & cutlass.Int32(15)  # 0..15 -> owns 8 cols: tx*4 + (0..3) and 64 + tx*4 + (0..3)
-    m_lo = ty * cutlass.Int32(4)
-    n_lo = tx * cutlass.Int32(4)
-    n_hi = cutlass.Int32(64) + n_lo
+    TWO_M: cutlass.Constexpr[bool] = BM == 64
+    RM_TOT: cutlass.Constexpr[int] = 8 if TWO_M else 4
+
+    # 2x2 warp grid across (BM, 128), 4x8 square lane layout within each warp:
+    # - 4 unique row groups x 4 floats (64B) for sS_T LDS.128 (broadcast across 8 col lanes)
+    # - 8 unique col groups x 4 floats (128B full wave) for sM LDS.128 (broadcast across 4 row lanes)
+    wy = warp_idx >> cutlass.Int32(1)  # 0..1
+    wx = warp_idx & cutlass.Int32(1)  # 0..1
+    ty_w = lane >> cutlass.Int32(3)  # 0..3
+    tx_w = lane & cutlass.Int32(7)  # 0..7
+    m_lo = wy * cutlass.Int32(32 if TWO_M else 16) + ty_w * cutlass.Int32(4)
+    m_hi = m_lo + cutlass.Int32(16)
+    n_lo = wx * cutlass.Int32(64) + tx_w * cutlass.Int32(4)
+    n_hi = n_lo + cutlass.Int32(32)
 
     smem = _make_smem_allocator()
 
@@ -117,12 +130,14 @@ def compose_affine_sm90_kernel(
     TMA_M_BYTES: cutlass.Constexpr[int] = D * D * 4
     TMA_H_BYTES: cutlass.Constexpr[int] = BM * D * 4
 
-    # Persistent 4 x 8 FP32 accumulator registers per thread.
-    acc = cute.make_rmem_tensor(cute.make_layout((4, 8), stride=(8, 1)), cutlass.Float32)
-    ra = cute.make_rmem_tensor(cute.make_layout((4,), stride=(1,)), cutlass.Float32)
-    rb = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), cutlass.Float32)
+    # Persistent FP32 accumulator + double-buffered LDS.128 operand registers per thread.
+    acc = cute.make_rmem_tensor(cute.make_layout((RM_TOT, 8), stride=(8, 1)), cutlass.Float32)
+    ra0 = cute.make_rmem_tensor(cute.make_layout((RM_TOT,), stride=(1,)), cutlass.Float32)
+    rb0 = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), cutlass.Float32)
+    ra1 = cute.make_rmem_tensor(cute.make_layout((RM_TOT,), stride=(1,)), cutlass.Float32)
+    rb1 = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), cutlass.Float32)
 
-    # Prologue: TMA-load state_updates[first_r] into sH, transpose into sS_T.
+    # Prologue: TMA-load state_updates[first_r] into sH, transpose into sS_T via LDS.128/STS.128.
     first_r = (num_ranks - cutlass.Int32(1)) if reverse != cutlass.Int32(0) else cutlass.Int32(0)
     slot0 = first_r * cutlass.Int32(H) + head_idx
     if warp_idx == 0:
@@ -133,10 +148,24 @@ def compose_affine_sm90_kernel(
     phase_h = cutlass.Int32(1)
 
     for rm in cutlass.range_constexpr(4):
-        r_loc = m_lo + cutlass.Int32(rm)
+        r0 = m_lo + cutlass.Int32(rm)
         for j in cutlass.range_constexpr(4):
-            sS_T[n_lo + cutlass.Int32(j), r_loc] = sH[r_loc, n_lo + cutlass.Int32(j)]
-            sS_T[n_hi + cutlass.Int32(j), r_loc] = sH[r_loc, n_hi + cutlass.Int32(j)]
+            acc[rm, j] = sH[r0, n_lo + cutlass.Int32(j)]
+            acc[rm, 4 + j] = sH[r0, n_hi + cutlass.Int32(j)]
+        if cutlass.const_expr(TWO_M):
+            r1 = m_hi + cutlass.Int32(rm)
+            for j in cutlass.range_constexpr(4):
+                acc[4 + rm, j] = sH[r1, n_lo + cutlass.Int32(j)]
+                acc[4 + rm, 4 + j] = sH[r1, n_hi + cutlass.Int32(j)]
+    for j in cutlass.range_constexpr(4):
+        c0 = n_lo + cutlass.Int32(j)
+        c1 = n_hi + cutlass.Int32(j)
+        for rm in cutlass.range_constexpr(4):
+            sS_T[c0, m_lo + cutlass.Int32(rm)] = acc[rm, j]
+            sS_T[c1, m_lo + cutlass.Int32(rm)] = acc[rm, 4 + j]
+            if cutlass.const_expr(TWO_M):
+                sS_T[c0, m_hi + cutlass.Int32(rm)] = acc[4 + rm, j]
+                sS_T[c1, m_hi + cutlass.Int32(rm)] = acc[4 + rm, 4 + j]
     cute.arch.barrier()
 
     # Prefetch step = 0: M[r1] into sM[0] and state_updates[r1] into sH.
@@ -174,11 +203,16 @@ def compose_affine_sm90_kernel(
         cute.arch.mbarrier_wait(sMbarH_ptr, phase_h)
         phase_h = phase_h ^ cutlass.Int32(1)
         for rm in cutlass.range_constexpr(4):
-            r_loc = m_lo + cutlass.Int32(rm)
+            r0 = m_lo + cutlass.Int32(rm)
             for j in cutlass.range_constexpr(4):
-                acc[rm, j] = sH[r_loc, n_lo + cutlass.Int32(j)]
-                acc[rm, 4 + j] = sH[r_loc, n_hi + cutlass.Int32(j)]
-        # Guarantees all threads finished reading sH (current step) and sM[next_s] (previous step).
+                acc[rm, j] = sH[r0, n_lo + cutlass.Int32(j)]
+                acc[rm, 4 + j] = sH[r0, n_hi + cutlass.Int32(j)]
+            if cutlass.const_expr(TWO_M):
+                r1 = m_hi + cutlass.Int32(rm)
+                for j in cutlass.range_constexpr(4):
+                    acc[4 + rm, j] = sH[r1, n_lo + cutlass.Int32(j)]
+                    acc[4 + rm, 4 + j] = sH[r1, n_hi + cutlass.Int32(j)]
+        # Synchronizes sH reads, previous-step sM[next_s] reads, AND previous-step sS_T writes!
         cute.arch.barrier()
 
         # 2. Immediately prefetch next rank's full M and H into sM[next_s] and sH!
@@ -209,41 +243,94 @@ def compose_affine_sm90_kernel(
                     tma_bar_ptr=sMbarH_ptr,
                 )
 
-        # 3. Wait for current rank's M[r_idx] and run uninterrupted 128-K IEEE-FP32 GEMM!
+        # 3. Wait for current rank's M[r_idx] and run register-double-buffered 128-K IEEE-FP32 GEMM!
         cute.arch.mbarrier_wait(sMbarM_ptr + cur_s, phase_m)
 
-        for k_outer in cutlass.range(0, D, 8, unroll=1):
-            for kk in cutlass.range_constexpr(8):
-                k_col = k_outer + cutlass.Int32(kk)
-                for j in cutlass.range_constexpr(4):
-                    ra[j] = sS_T[k_col, m_lo + cutlass.Int32(j)]
-                    rb[j] = sM[k_col, n_lo + cutlass.Int32(j), cur_s]
-                    rb[4 + j] = sM[k_col, n_hi + cutlass.Int32(j), cur_s]
-                for rm in cutlass.range_constexpr(4):
-                    a_val = ra[rm]
-                    for cn in cutlass.range_constexpr(8):
-                        acc[rm, cn] = a_val * rb[cn] + acc[rm, cn]
+        for j in cutlass.range_constexpr(4):
+            ra0[j] = sS_T[cutlass.Int32(0), m_lo + cutlass.Int32(j)]
+            if cutlass.const_expr(TWO_M):
+                ra0[4 + j] = sS_T[cutlass.Int32(0), m_hi + cutlass.Int32(j)]
+            rb0[j] = sM[cutlass.Int32(0), n_lo + cutlass.Int32(j), cur_s]
+            rb0[4 + j] = sM[cutlass.Int32(0), n_hi + cutlass.Int32(j), cur_s]
 
-        # 4. Update sS_T in-place for the next rank (zero HBM round-trips!).
+        for k_outer in cutlass.range(0, D, 4, unroll=1):
+            k1 = k_outer + cutlass.Int32(1)
+            for j in cutlass.range_constexpr(4):
+                ra1[j] = sS_T[k1, m_lo + cutlass.Int32(j)]
+                if cutlass.const_expr(TWO_M):
+                    ra1[4 + j] = sS_T[k1, m_hi + cutlass.Int32(j)]
+                rb1[j] = sM[k1, n_lo + cutlass.Int32(j), cur_s]
+                rb1[4 + j] = sM[k1, n_hi + cutlass.Int32(j), cur_s]
+            for rm in cutlass.range_constexpr(RM_TOT):
+                a_val = ra0[rm]
+                for cn in cutlass.range_constexpr(8):
+                    acc[rm, cn] = a_val * rb0[cn] + acc[rm, cn]
+
+            k2 = k_outer + cutlass.Int32(2)
+            for j in cutlass.range_constexpr(4):
+                ra0[j] = sS_T[k2, m_lo + cutlass.Int32(j)]
+                if cutlass.const_expr(TWO_M):
+                    ra0[4 + j] = sS_T[k2, m_hi + cutlass.Int32(j)]
+                rb0[j] = sM[k2, n_lo + cutlass.Int32(j), cur_s]
+                rb0[4 + j] = sM[k2, n_hi + cutlass.Int32(j), cur_s]
+            for rm in cutlass.range_constexpr(RM_TOT):
+                a_val = ra1[rm]
+                for cn in cutlass.range_constexpr(8):
+                    acc[rm, cn] = a_val * rb1[cn] + acc[rm, cn]
+
+            k3 = k_outer + cutlass.Int32(3)
+            for j in cutlass.range_constexpr(4):
+                ra1[j] = sS_T[k3, m_lo + cutlass.Int32(j)]
+                if cutlass.const_expr(TWO_M):
+                    ra1[4 + j] = sS_T[k3, m_hi + cutlass.Int32(j)]
+                rb1[j] = sM[k3, n_lo + cutlass.Int32(j), cur_s]
+                rb1[4 + j] = sM[k3, n_hi + cutlass.Int32(j), cur_s]
+            for rm in cutlass.range_constexpr(RM_TOT):
+                a_val = ra0[rm]
+                for cn in cutlass.range_constexpr(8):
+                    acc[rm, cn] = a_val * rb0[cn] + acc[rm, cn]
+
+            k4 = k_outer + cutlass.Int32(4)
+            if k4 < cutlass.Int32(D):
+                for j in cutlass.range_constexpr(4):
+                    ra0[j] = sS_T[k4, m_lo + cutlass.Int32(j)]
+                    if cutlass.const_expr(TWO_M):
+                        ra0[4 + j] = sS_T[k4, m_hi + cutlass.Int32(j)]
+                    rb0[j] = sM[k4, n_lo + cutlass.Int32(j), cur_s]
+                    rb0[4 + j] = sM[k4, n_hi + cutlass.Int32(j), cur_s]
+            for rm in cutlass.range_constexpr(RM_TOT):
+                a_val = ra1[rm]
+                for cn in cutlass.range_constexpr(8):
+                    acc[rm, cn] = a_val * rb1[cn] + acc[rm, cn]
+
+        # 4. Update sS_T in-place via STS.128 (next iteration's step-1 barrier guards sS_T reads!).
         cute.arch.barrier()
         if step + cutlass.Int32(1) < num_steps:
-            for rm in cutlass.range_constexpr(4):
-                r_loc = m_lo + cutlass.Int32(rm)
-                for j in cutlass.range_constexpr(4):
-                    sS_T[n_lo + cutlass.Int32(j), r_loc] = acc[rm, j]
-                    sS_T[n_hi + cutlass.Int32(j), r_loc] = acc[rm, 4 + j]
-            cute.arch.barrier()
+            for j in cutlass.range_constexpr(4):
+                c0 = n_lo + cutlass.Int32(j)
+                c1 = n_hi + cutlass.Int32(j)
+                for rm in cutlass.range_constexpr(4):
+                    sS_T[c0, m_lo + cutlass.Int32(rm)] = acc[rm, j]
+                    sS_T[c1, m_lo + cutlass.Int32(rm)] = acc[rm, 4 + j]
+                    if cutlass.const_expr(TWO_M):
+                        sS_T[c0, m_hi + cutlass.Int32(rm)] = acc[4 + rm, j]
+                        sS_T[c1, m_hi + cutlass.Int32(rm)] = acc[4 + rm, 4 + j]
 
         cur_s = next_s
         if cur_s == cutlass.Int32(0):
             phase_m = phase_m ^ cutlass.Int32(1)
 
-    # Epilogue: stage final acc [BM, D] directly into idle sH and TMA S2G store!
+    # Epilogue: stage final acc [BM, D] directly into idle sH via STS.128 and TMA S2G store!
     for rm in cutlass.range_constexpr(4):
-        r_loc = m_lo + cutlass.Int32(rm)
+        r0 = m_lo + cutlass.Int32(rm)
         for j in cutlass.range_constexpr(4):
-            sH[r_loc, n_lo + cutlass.Int32(j)] = acc[rm, j]
-            sH[r_loc, n_hi + cutlass.Int32(j)] = acc[rm, 4 + j]
+            sH[r0, n_lo + cutlass.Int32(j)] = acc[rm, j]
+            sH[r0, n_hi + cutlass.Int32(j)] = acc[rm, 4 + j]
+        if cutlass.const_expr(TWO_M):
+            r1 = m_hi + cutlass.Int32(rm)
+            for j in cutlass.range_constexpr(4):
+                sH[r1, n_lo + cutlass.Int32(j)] = acc[4 + rm, j]
+                sH[r1, n_hi + cutlass.Int32(j)] = acc[4 + rm, 4 + j]
     cute.arch.fence_view_async_shared()
     cute.arch.barrier()
     if warp_idx == 0:
@@ -302,7 +389,7 @@ def run_compose_affine_sm90(
         reverse,
     ).launch(
         grid=(D // BM, H, 1),
-        block=[BM * 4, 1, 1],
+        block=[128, 1, 1],
         smem=smem_bytes,
         stream=stream,
     )
