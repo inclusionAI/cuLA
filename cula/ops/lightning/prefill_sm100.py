@@ -2847,7 +2847,7 @@ def _normalize_gva_decay(decay: torch.Tensor, H: int, HV: int) -> torch.Tensor:
     raise ValueError(f"decay must have shape ({HV},) or ({H},), got {tuple(decay.shape)}")
 
 
-def _compile_single_variant(has_initial_state, output_final_state, H, HV, D, scale, chunk_size):
+def _compile_single_variant(has_initial_state, output_final_state, H, HV, D, scale, chunk_size, use_fast_math=USE_FAST_MATH):
     """Compile one kernel variant. Returns the compiled TVM-FFI callable.
 
     Uses make_fake_compact_tensor and make_fake_stream for compilation with
@@ -2866,7 +2866,7 @@ def _compile_single_variant(has_initial_state, output_final_state, H, HV, D, sca
         K=D,
         V=D,
         scale=scale,
-        use_fast_math=USE_FAST_MATH,
+        use_fast_math=use_fast_math,
     )
 
     sym_b = cute.sym_int()
@@ -2970,7 +2970,16 @@ def _compile_single_variant(has_initial_state, output_final_state, H, HV, D, sca
     return compiled_fn
 
 
-def _get_compiled_kernel(has_initial_state, output_final_state, H, HV, D, scale, chunk_size):
+def _get_compiled_kernel(
+    has_initial_state,
+    output_final_state,
+    H,
+    HV,
+    D,
+    scale,
+    chunk_size,
+    use_fast_math=USE_FAST_MATH,
+):
     """Get a compiled kernel with on-demand (lazy) compilation.
 
     Each variant is compiled exactly once and cached.  Compilation is deferred
@@ -2981,7 +2990,7 @@ def _get_compiled_kernel(has_initial_state, output_final_state, H, HV, D, scale,
 
     Cache key: (has_initial_state, output_final_state, H, HV, D, scale, chunk_size, USE_FAST_MATH)
     """
-    key = (has_initial_state, output_final_state, H, HV, D, scale, chunk_size, USE_FAST_MATH)
+    key = (has_initial_state, output_final_state, H, HV, D, scale, chunk_size, use_fast_math)
     if key not in _kernel_cache:
         _kernel_cache[key] = _compile_single_variant(
             has_initial_state,
@@ -2991,6 +3000,7 @@ def _get_compiled_kernel(has_initial_state, output_final_state, H, HV, D, scale,
             D,
             scale,
             chunk_size,
+            use_fast_math,
         )
     return _kernel_cache[key]
 
@@ -3004,6 +3014,7 @@ def lightning_attn_fwd(
     initial_state: torch.Tensor = None,
     output_final_state: bool = False,
     chunk_size: int = 64,
+    use_fast_math: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Lightning Attention forward pass with compile cache and TVM-FFI.
@@ -3028,6 +3039,9 @@ def lightning_attn_fwd(
     Returns:
         (O, ht): output tensor (B,S,HV,D) bf16, final state (B,HV,D,D) f32 in BHVK layout or None
     """
+    if use_fast_math is not None and not isinstance(use_fast_math, bool):
+        raise TypeError("use_fast_math must be boolean or None")
+    fast_math = USE_FAST_MATH if use_fast_math is None else use_fast_math
     B, S, H, D = Q.shape
     if K.shape != Q.shape:
         raise ValueError(f"K must have the same shape as Q, got K={tuple(K.shape)}, Q={tuple(Q.shape)}")
@@ -3059,6 +3073,7 @@ def lightning_attn_fwd(
         D,
         scale,
         chunk_size,
+        fast_math,
     )
 
     if output_final_state:
@@ -3097,7 +3112,7 @@ def lightning_attn_fwd(
 _varlen_kernel_cache: dict = {}
 
 
-def _compile_single_variant_varlen(H, HV, D, scale, chunk_size, persistent=True):
+def _compile_single_variant_varlen(H, HV, D, scale, chunk_size, persistent=True, use_fast_math=USE_FAST_MATH):
     """Compile one varlen kernel variant. Returns the compiled TVM-FFI callable.
 
     Varlen kernel always has initial state and output_final_state (INPLACE_UPDATE).
@@ -3115,7 +3130,7 @@ def _compile_single_variant_varlen(H, HV, D, scale, chunk_size, persistent=True)
         scale=scale,
         is_varlen=True,
         persistent=persistent,
-        use_fast_math=USE_FAST_MATH,
+        use_fast_math=use_fast_math,
     )
 
     sym_n = cute.sym_int()  # N: number of sequences
@@ -3211,12 +3226,12 @@ def _compile_single_variant_varlen(H, HV, D, scale, chunk_size, persistent=True)
     return compiled_fn
 
 
-def _get_compiled_kernel_varlen(H, HV, D, scale, chunk_size, persistent=True):
+def _get_compiled_kernel_varlen(H, HV, D, scale, chunk_size, persistent=True, use_fast_math=USE_FAST_MATH):
     """Get a compiled varlen kernel with on-demand compilation.
 
     Cache key: (H, HV, D, scale, chunk_size, persistent, USE_FAST_MATH)
     """
-    key = (H, HV, D, scale, chunk_size, persistent, USE_FAST_MATH)
+    key = (H, HV, D, scale, chunk_size, persistent, use_fast_math)
     if key not in _varlen_kernel_cache:
         _varlen_kernel_cache[key] = _compile_single_variant_varlen(
             H,
@@ -3225,6 +3240,7 @@ def _get_compiled_kernel_varlen(H, HV, D, scale, chunk_size, persistent=True):
             scale,
             chunk_size,
             persistent=persistent,
+            use_fast_math=use_fast_math,
         )
     return _varlen_kernel_cache[key]
 
@@ -3240,6 +3256,7 @@ def lightning_attn_fwd_varlen(
     initial_state_indices: torch.Tensor = None,
     chunk_size: int = 64,
     persistent: bool = True,
+    use_fast_math: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Lightning Attention forward pass with varlen (packed variable-length sequences).
@@ -3268,6 +3285,9 @@ def lightning_attn_fwd_varlen(
     Returns:
         (O, state_pool): output tensor (1,T,HV,D) bf16, updated state pool (pool_size,HV,D,D) f32
     """
+    if use_fast_math is not None and not isinstance(use_fast_math, bool):
+        raise TypeError("use_fast_math must be boolean or None")
+    fast_math = USE_FAST_MATH if use_fast_math is None else use_fast_math
     _, T, H, D = Q.shape
     if K.shape != Q.shape:
         raise ValueError(f"K must have the same shape as Q, got K={tuple(K.shape)}, Q={tuple(Q.shape)}")
@@ -3280,21 +3300,33 @@ def lightning_attn_fwd_varlen(
     N = cu_seqlens.shape[0] - 1
     O = torch.zeros_like(V)
 
+    if initial_state_indices is not None and tuple(initial_state_indices.shape) != (N,):
+        raise ValueError(f"initial_state_indices must have shape ({N},), got {tuple(initial_state_indices.shape)}")
+
     # Allocate state pool if not provided
     if state_pool is None:
         state_pool = torch.zeros(N, HV, D, D, dtype=torch.float32, device=Q.device)
     elif state_pool.ndim != 4 or state_pool.shape[1:] != (HV, D, D):
         raise ValueError(f"state_pool must have shape (pool_size, {HV}, {D}, {D}), got {tuple(state_pool.shape)}")
+    if state_pool.shape[0] < 1:
+        raise ValueError("state_pool must contain at least one slot")
+    if initial_state_indices is None and state_pool.shape[0] < N:
+        raise ValueError("state_pool must contain at least N slots when initial_state_indices is omitted")
 
     # Default indices: identity mapping
     if initial_state_indices is None:
         initial_state_indices = torch.arange(N, dtype=torch.int32, device=Q.device)
+    elif not initial_state_indices.is_meta and initial_state_indices.numel() > 0:
+        lo = int(initial_state_indices.min().item())
+        hi = int(initial_state_indices.max().item())
+        if lo < 0 or hi >= state_pool.shape[0]:
+            raise ValueError(f"initial_state_indices must be in [0, {state_pool.shape[0]}), got min={lo}, max={hi}")
 
     # Ensure int32 types
     cu_seqlens = cu_seqlens.to(torch.int32)
     initial_state_indices = initial_state_indices.to(torch.int32)
 
-    compiled_fn = _get_compiled_kernel_varlen(H, HV, D, scale, chunk_size, persistent=persistent)
+    compiled_fn = _get_compiled_kernel_varlen(H, HV, D, scale, chunk_size, persistent=persistent, use_fast_math=fast_math)
 
     # Workspace for persistent kernel atomic counter (zeroed before each call)
     workspace = torch.zeros(1, dtype=torch.int32, device=Q.device)

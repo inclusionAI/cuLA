@@ -151,9 +151,13 @@ def test_packed_dispatch_resolves_architecture_policy(
 
     module = SimpleNamespace(lightning_attn_fwd_varlen=varlen)
     monkeypatch.setattr(dispatch, "_backend_module", lambda _: (backend, module))
-    tensors = (object(),) * 5
+    q = torch.empty(1, 2, 2, 128, device="meta", dtype=torch.bfloat16)
+    k = torch.empty_like(q)
+    v = torch.empty(1, 2, 2, 128, device="meta", dtype=torch.bfloat16)
+    decay = torch.empty(2, device="meta", dtype=torch.float32)
+    cu = torch.empty(3, device="meta", dtype=torch.int32)
 
-    assert dispatch.lightning_attn_fwd_varlen(*tensors, persistent=persistent) == ("output", "state")
+    assert dispatch.lightning_attn_fwd_varlen(q, k, v, decay, cu, persistent=persistent) == ("output", "state")
     assert calls == [
         {
             "scale": 1.0,
@@ -172,9 +176,14 @@ def test_packed_dispatch_rejects_invalid_scheduler_policy(
 ) -> None:
     module = SimpleNamespace(lightning_attn_fwd_varlen=lambda *_args, **_kwargs: pytest.fail("unexpected launch"))
     monkeypatch.setattr(dispatch, "_backend_module", lambda _: ("sm90", module))
+    q = torch.empty(1, 2, 2, 128, device="meta", dtype=torch.bfloat16)
+    k = torch.empty_like(q)
+    v = torch.empty(1, 2, 2, 128, device="meta", dtype=torch.bfloat16)
+    decay = torch.empty(2, device="meta", dtype=torch.float32)
+    cu = torch.empty(3, device="meta", dtype=torch.int32)
 
     with pytest.raises(TypeError, match="persistent must be boolean or None"):
-        dispatch.lightning_attn_fwd_varlen(*(object(),) * 5, persistent=persistent)
+        dispatch.lightning_attn_fwd_varlen(q, k, v, decay, cu, persistent=persistent)
 
 
 def test_unsupported_device_is_a_hard_error_before_backend_import(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -204,7 +213,13 @@ def test_public_functions_delegate_with_all_semantic_arguments(monkeypatch: pyte
 
     module = SimpleNamespace(lightning_attn_fwd=fixed, lightning_attn_fwd_varlen=varlen)
     monkeypatch.setattr(dispatch, "_backend_module", lambda _: ("sm90", module))
-    q, k, v, decay, cu, state, indices = (object() for _ in range(7))
+    q = torch.empty(1, 2, 2, 128, device="meta", dtype=torch.bfloat16)
+    k = torch.empty_like(q)
+    v = torch.empty(1, 2, 4, 128, device="meta", dtype=torch.bfloat16)
+    decay = torch.empty(4, device="meta", dtype=torch.float32)
+    cu = torch.empty(3, device="meta", dtype=torch.int32)
+    state = torch.empty(2, 4, 128, 128, device="meta", dtype=torch.float32)
+    indices = torch.empty(2, device="meta", dtype=torch.int32)
 
     assert dispatch.lightning_attn_fwd(
         q,
@@ -306,8 +321,10 @@ def test_public_import_and_package_discovery_cover_sm90_without_eager_kernel_imp
     packages = find_packages(include=["cula", "cula.*"])
 
     assert "from cula.ops.lightning.prefill import" in public_source
+    assert "LinearAttentionChunkwiseDecayModule" in public_source
     assert "get_lightning_attn_prefill_backend_identity" in public_source
     assert "from cula.ops.lightning.prefill_sm100 import (" not in public_source
+    assert "_LAZY_EXPORTS" in public_source
     assert "cula.ops.lightning.sm90" in packages
     assert dispatch.lightning_attn_fwd.__module__ == "cula.ops.lightning.prefill"
 
@@ -334,7 +351,7 @@ def test_chunkwise_decay_module_delegates_fixed_and_varlen(monkeypatch: pytest.M
     pool = torch.empty(4, 4, 128, 128, device="meta", dtype=torch.float32)
     indices = torch.empty(2, device="meta", dtype=torch.int32)
 
-    fixed_module = dispatch.LinearAttentionChunkwiseDecay(
+    fixed_module = dispatch.LinearAttentionChunkwiseDecayModule(
         H=2, HV=4, scale=0.7, has_initial_state=True, output_final_state=True
     )
     assert fixed_module(q, k, v, decay, initial_state=init) == ("fixed-output", "fixed-state")
@@ -346,7 +363,7 @@ def test_chunkwise_decay_module_delegates_fixed_and_varlen(monkeypatch: pytest.M
         "chunk_size": 64,
     }
 
-    varlen_module = dispatch.LinearAttentionChunkwiseDecay(H=2, HV=4, scale=0.5, is_varlen=True, persistent=False)
+    varlen_module = dispatch.LinearAttentionChunkwiseDecayModule(H=2, HV=4, scale=0.5, is_varlen=True, persistent=False)
     assert varlen_module(q, k, v, decay, cu_seqlens=cu, state_pool=pool, initial_state_indices=indices) == (
         "varlen-output",
         "state-pool",
@@ -363,25 +380,115 @@ def test_chunkwise_decay_module_delegates_fixed_and_varlen(monkeypatch: pytest.M
 
 def test_chunkwise_decay_module_validates_configuration_and_runtime_modes() -> None:
     with pytest.raises(ValueError, match="K and V"):
-        dispatch.LinearAttentionChunkwiseDecay(K=64)
+        dispatch.LinearAttentionChunkwiseDecayModule(K=64)
     with pytest.raises(ValueError, match="HV"):
-        dispatch.LinearAttentionChunkwiseDecay(H=2, HV=3)
+        dispatch.LinearAttentionChunkwiseDecayModule(H=2, HV=3)
     with pytest.raises(ValueError, match="positive integer"):
-        dispatch.LinearAttentionChunkwiseDecay(chunk_size=0)
+        dispatch.LinearAttentionChunkwiseDecayModule(chunk_size=0)
+    with pytest.raises(ValueError, match="requires chunk_size=64"):
+        dispatch.LinearAttentionChunkwiseDecayModule(chunk_size=32)
     with pytest.raises(ValueError, match="scale must be a finite Python number"):
-        dispatch.LinearAttentionChunkwiseDecay(scale=float("inf"))
+        dispatch.LinearAttentionChunkwiseDecayModule(scale=float("inf"))
 
     q = torch.empty(1, 2, 2, 128, device="meta", dtype=torch.bfloat16)
     k = torch.empty_like(q)
     v = torch.empty(1, 2, 4, 128, device="meta", dtype=torch.bfloat16)
     decay = torch.empty(4, device="meta", dtype=torch.float32)
-    module = dispatch.LinearAttentionChunkwiseDecay(H=2, HV=4)
+    module = dispatch.LinearAttentionChunkwiseDecayModule(H=2, HV=4)
     with pytest.raises(ValueError, match="Q head geometry"):
         q_bad = torch.empty(1, 2, 1, 128, device="meta", dtype=torch.bfloat16)
         module(q_bad, torch.empty_like(q_bad), v, decay)
     with pytest.raises(ValueError, match="requires cu_seqlens"):
-        dispatch.LinearAttentionChunkwiseDecay(H=2, HV=4, is_varlen=True)(q, k, v, decay)
+        dispatch.LinearAttentionChunkwiseDecayModule(H=2, HV=4, is_varlen=True)(q, k, v, decay)
     with pytest.raises(ValueError, match="does not accept cu_seqlens"):
         module(q, k, v, decay, cu_seqlens=torch.empty(3, device="meta", dtype=torch.int32))
     with pytest.raises(ValueError, match="initial_state presence"):
         module(q, k, v, decay, initial_state=torch.empty(1, 4, 128, 128, device="meta", dtype=torch.float32))
+
+
+def test_packed_state_capacity_index_and_bounds_checked_before_backend(monkeypatch: pytest.MonkeyPatch) -> None:
+    def backend(*_args, **_kwargs):
+        pytest.fail("invalid packed state metadata reached the backend")
+
+    module = SimpleNamespace(lightning_attn_fwd_varlen=backend)
+    monkeypatch.setattr(dispatch, "_backend_module", lambda _: ("sm100", module))
+    q = torch.empty(1, 128, 2, 128, device="meta", dtype=torch.bfloat16)
+    k = torch.empty_like(q)
+    v = torch.empty(1, 128, 4, 128, device="meta", dtype=torch.bfloat16)
+    decay = torch.empty(4, device="meta", dtype=torch.float32)
+    cu = torch.empty(3, device="meta", dtype=torch.int32)
+
+    with pytest.raises(ValueError, match="at least N slots"):
+        dispatch.lightning_attn_fwd_varlen(
+            q, k, v, decay, cu, state_pool=torch.empty(1, 4, 128, 128, device="meta", dtype=torch.float32)
+        )
+    with pytest.raises(ValueError, match=r"shape \(2,\)"):
+        dispatch.lightning_attn_fwd_varlen(
+            q,
+            k,
+            v,
+            decay,
+            cu,
+            state_pool=torch.empty(2, 4, 128, 128, device="meta", dtype=torch.float32),
+            initial_state_indices=torch.empty(1, device="meta", dtype=torch.int32),
+        )
+    from cula.ops.lightning import prefill_sm100
+
+    with pytest.raises(ValueError, match=r"must be in \[0, 2\)"):
+        prefill_sm100.lightning_attn_fwd_varlen(
+            q,
+            k,
+            v,
+            decay,
+            cu,
+            state_pool=torch.empty(2, 4, 128, 128, device="meta", dtype=torch.float32),
+            initial_state_indices=torch.tensor([0, 2], dtype=torch.int32),
+        )
+
+
+@pytest.mark.parametrize("path", ["fixed", "varlen"])
+def test_fast_math_selection_is_forwarded_or_rejected(monkeypatch: pytest.MonkeyPatch, path: str) -> None:
+    calls: list[dict] = []
+
+    def fixed(*args, **kwargs):
+        calls.append(kwargs)
+        return "o", None
+
+    def varlen(*args, **kwargs):
+        calls.append(kwargs)
+        return "o", "state"
+
+    q = torch.empty(1, 2, 2, 128, device="meta", dtype=torch.bfloat16)
+    k = torch.empty_like(q)
+    v = torch.empty_like(q)
+    decay = torch.empty(2, device="meta", dtype=torch.float32)
+    cu = torch.empty(3, device="meta", dtype=torch.int32)
+
+    def call(backend: str, *, use_fast_math) -> None:
+        module = SimpleNamespace(lightning_attn_fwd=fixed, lightning_attn_fwd_varlen=varlen)
+        monkeypatch.setattr(dispatch, "_backend_module", lambda _: (backend, module))
+        if path == "fixed":
+            dispatch.lightning_attn_fwd(q, k, v, decay, use_fast_math=use_fast_math)
+        else:
+            dispatch.lightning_attn_fwd_varlen(q, k, v, decay, cu, use_fast_math=use_fast_math)
+
+    call("sm100", use_fast_math=False)
+    assert calls[-1]["use_fast_math"] is False
+    call("sm90", use_fast_math=False)
+    assert "use_fast_math" not in calls[-1]
+    with pytest.raises(ValueError, match="does not support use_fast_math=True"):
+        call("sm90", use_fast_math=True)
+
+
+def test_public_chunkwise_decay_preserves_lazy_sm100_cute_entrypoint() -> None:
+    import importlib
+    import inspect
+
+    import cula.lightning as public
+
+    sm100 = importlib.import_module("cula.ops.lightning.prefill_sm100")
+    assert public.LinearAttentionChunkwiseDecay is sm100.LinearAttentionChunkwiseDecay
+    assert public.LinearAttentionChunkwiseDecayModule is dispatch.LinearAttentionChunkwiseDecayModule
+    params = list(inspect.signature(public.LinearAttentionChunkwiseDecay.__call__).parameters)
+    assert params[:4] == ["self", "q_in", "k_in", "v_in"]
+    assert "workspace_in" in params and "stream" in params

@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import importlib
+
 from cula.lightning.la_decode_mtp import linear_attention_decode_mtp
 from cula.lightning.la_state_update_kvbuffer import (
     linear_attention_state_update_kvbuffer,
@@ -20,14 +22,29 @@ from cula.lightning.la_state_update_kvbuffer import (
 from cula.lightning.la_verify_kvbuffer import linear_attention_verify_kvbuffer
 from cula.ops.lightning.decode import linear_attention_decode
 from cula.ops.lightning.prefill import (
-    LinearAttentionChunkwiseDecay,
+    LinearAttentionChunkwiseDecayModule,
     get_lightning_attn_prefill_backend_identity,
     lightning_attn_fwd,
     lightning_attn_fwd_varlen,
 )
 
+_LAZY_EXPORTS = {
+    "LinearAttentionChunkwiseDecay": "cula.ops.lightning.prefill_sm100",
+}
+
+
+def __getattr__(name: str):
+    module_name = _LAZY_EXPORTS.get(name)
+    if module_name is not None:
+        value = getattr(importlib.import_module(module_name), name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
     "LinearAttentionChunkwiseDecay",
+    "LinearAttentionChunkwiseDecayModule",
     "get_lightning_attn_prefill_backend_identity",
     "lightning_attn_fwd",
     "lightning_attn_fwd_varlen",
