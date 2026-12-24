@@ -511,18 +511,29 @@ def test_zero_state_semantics_cover_all_length_boundaries(sequence_length: int) 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
 def test_sm90_prefill_reuses_compiled_kernel_across_fixed_and_varlen_shapes() -> None:
     from cula.ops.lightning import prefill_sm90 as p90
+    from cula.utils import get_device_sm_count
 
     torch.manual_seed(7)
     H, HV, D = 4, 8, 128
     decay = torch.linspace(0.02, 0.2, HV, device="cuda", dtype=torch.float32)
 
+    def _assert_close_nontrivial(actual: torch.Tensor, ref: torch.Tensor, *, atol: float, rtol: float, rel_tol: float) -> None:
+        ref_f = ref.float()
+        act_f = actual.float()
+        assert ref_f.abs().max().item() > 10.0 * atol, (
+            f"reference signal too small ({ref_f.abs().max().item():.3e}) for atol={atol}"
+        )
+        torch.testing.assert_close(act_f, ref_f, atol=atol, rtol=rtol)
+        rel_l2 = (act_f - ref_f).norm().item() / ref_f.norm().item()
+        assert rel_l2 < rel_tol, f"relative L2 error {rel_l2:.4e} >= {rel_tol}"
+
     # Fixed-length reuse across multiple (B, T) shapes including singleton-stride views.
     p90._compiled_fixed_variants.clear()
     for i, (B, T) in enumerate(((1, 1), (1, 64), (2, 129), (4, 256))):
-        q = (torch.randn(B, T, H, D, device="cuda") * 0.05).to(torch.bfloat16)
-        k = (torch.randn(B, T, H, D, device="cuda") * 0.05).to(torch.bfloat16)
-        v = (torch.randn(B, T, HV, D, device="cuda") * 0.05).to(torch.bfloat16)
-        s0 = torch.randn(B, HV, D, D, device="cuda", dtype=torch.float32) * 0.05
+        q = (torch.randn(B, T, H, D, device="cuda") * 0.2).to(torch.bfloat16)
+        k = (torch.randn(B, T, H, D, device="cuda") * 0.2).to(torch.bfloat16)
+        v = (torch.randn(B, T, HV, D, device="cuda") * 0.2).to(torch.bfloat16)
+        s0 = torch.randn(B, HV, D, D, device="cuda", dtype=torch.float32) * 0.2
         if i == 0:
             q = torch.cat([q, q], dim=0)[::2]
             k = torch.cat([k, k], dim=0)[::2]
@@ -532,21 +543,33 @@ def test_sm90_prefill_reuses_compiled_kernel_across_fixed_and_varlen_shapes() ->
         ref_o, ref_s = chunkwise_lightning_reference(
             q.cpu(), k.cpu(), v.cpu(), decay.cpu(), scale=D**-0.5, initial_state=s0.cpu()
         )
-        torch.testing.assert_close(out.float().cpu(), ref_o.float(), atol=5e-2, rtol=5e-2)
-        torch.testing.assert_close(sf.float().cpu(), ref_s.float(), atol=5e-2, rtol=5e-2)
+        _assert_close_nontrivial(out.cpu(), ref_o, atol=5e-3, rtol=2e-2, rel_tol=1e-2)
+        _assert_close_nontrivial(sf.cpu(), ref_s, atol=5e-3, rtol=2e-2, rel_tol=1e-2)
     assert len(p90._compiled_fixed_variants) == 1
 
-    # Packed varlen reuse across varying total_T, num_sequences, pool_size, and persistent CTAs.
+    # Packed varlen reuse across varying total_T, num_sequences, pool_size, and persistent CTAs,
+    # including a pack with more (sequence, HV) work units than device SMs to exercise work_stride.
+    sm_count = get_device_sm_count(decay.device)
+    multi_wave_n = max(4, sm_count // HV + 3)
+    multi_wave_lens = [17 + (j * 13) % 79 for j in range(multi_wave_n)]
+    assert multi_wave_n * HV > sm_count
+
     for persistent in (True, False):
         p90._compiled_varlen_variants.clear()
-        for seq_lens, pool_size in (([1, 65], 4), ([128, 73, 19, 256], 8), ([33], 2)):
+        packs = (
+            ([1, 65], 4),
+            ([128, 73, 19, 256], 8),
+            (multi_wave_lens, multi_wave_n + 4),
+            ([33], 2),
+        )
+        for seq_lens, pool_size in packs:
             total_t = sum(seq_lens)
             n_seqs = len(seq_lens)
             cu = torch.tensor([0] + [sum(seq_lens[: j + 1]) for j in range(n_seqs)], dtype=torch.int32, device="cuda")
-            q = (torch.randn(1, total_t, H, D, device="cuda") * 0.05).to(torch.bfloat16)
-            k = (torch.randn(1, total_t, H, D, device="cuda") * 0.05).to(torch.bfloat16)
-            v = (torch.randn(1, total_t, HV, D, device="cuda") * 0.05).to(torch.bfloat16)
-            pool = torch.randn(pool_size, HV, D, D, device="cuda", dtype=torch.float32) * 0.05
+            q = (torch.randn(1, total_t, H, D, device="cuda") * 0.2).to(torch.bfloat16)
+            k = (torch.randn(1, total_t, H, D, device="cuda") * 0.2).to(torch.bfloat16)
+            v = (torch.randn(1, total_t, HV, D, device="cuda") * 0.2).to(torch.bfloat16)
+            pool = torch.randn(pool_size, HV, D, D, device="cuda", dtype=torch.float32) * 0.2
             pool_orig = pool.clone()
             idx = torch.arange(pool_size - n_seqs, pool_size, dtype=torch.int32, device="cuda")
             out, out_pool = p90.lightning_attn_fwd_varlen(
@@ -563,6 +586,6 @@ def test_sm90_prefill_reuses_compiled_kernel_across_fixed_and_varlen_shapes() ->
                     scale=D**-0.5,
                     initial_state=pool_orig[slot : slot + 1].cpu(),
                 )
-                torch.testing.assert_close(out[:, bos:eos].float().cpu(), ref_o.float(), atol=5e-2, rtol=5e-2)
-                torch.testing.assert_close(out_pool[slot : slot + 1].float().cpu(), ref_s.float(), atol=5e-2, rtol=5e-2)
+                _assert_close_nontrivial(out[:, bos:eos].cpu(), ref_o, atol=5e-3, rtol=2e-2, rel_tol=1e-2)
+                _assert_close_nontrivial(out_pool[slot : slot + 1].cpu(), ref_s, atol=5e-3, rtol=2e-2, rel_tol=1e-2)
         assert len(p90._compiled_varlen_variants) == 1
