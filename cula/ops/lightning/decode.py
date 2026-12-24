@@ -43,7 +43,7 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass.cute.nvgpu import cpasync
-from cutlass.cute.runtime import from_dlpack
+from cutlass.cute.runtime import make_fake_tensor
 
 from cula.utils import USE_FAST_MATH
 
@@ -83,7 +83,6 @@ def la_decode_kernel_small_batch_pretranspose(
     o: cute.Tensor,  # [B, T, HV, V] - output
     h0_indices: cute.Tensor,  # [B] - initial state indices
     scale: cutlass.Constexpr[float],
-    B: cutlass.Constexpr[int],
     T: cutlass.Constexpr[int],
     H: cutlass.Constexpr[int],
     HV: cutlass.Constexpr[int],
@@ -251,7 +250,6 @@ def la_decode_kernel_big_batch_pretranspose(
     o: cute.Tensor,  # [B, T, HV, V] - output
     h0_indices: cute.Tensor,  # [B] - initial state indices
     scale: cutlass.Constexpr[float],
-    B: cutlass.Constexpr[int],
     T: cutlass.Constexpr[int],
     H: cutlass.Constexpr[int],
     HV: cutlass.Constexpr[int],
@@ -414,7 +412,6 @@ def run_la_decode_kernel_big_batch_pretranspose(
     softmax_scale: cutlass.Constexpr[float],
     H: cutlass.Constexpr[int],
     HV: cutlass.Constexpr[int],
-    B: cutlass.Constexpr[int],
     T: cutlass.Constexpr[int],
     K: cutlass.Constexpr[int],
     V: cutlass.Constexpr[int],
@@ -426,6 +423,7 @@ def run_la_decode_kernel_big_batch_pretranspose(
         h0_source.layout.shape[1],
         h0_source.layout.shape[2],
     )
+    B = q.layout.shape[0]
 
     # Create cp.async copy with cache-global mode (bypass L1)
     copy_atom = cute.make_copy_atom(
@@ -471,7 +469,6 @@ def run_la_decode_kernel_big_batch_pretranspose(
         o,
         h0_indices,
         softmax_scale,
-        B,
         T,
         H,
         HV,
@@ -500,7 +497,6 @@ def run_la_decode_kernel_small_batch_pretranspose(
     softmax_scale: cutlass.Constexpr[float],
     H: cutlass.Constexpr[int],
     HV: cutlass.Constexpr[int],
-    B: cutlass.Constexpr[int],
     T: cutlass.Constexpr[int],
     K: cutlass.Constexpr[int],
     V: cutlass.Constexpr[int],
@@ -512,6 +508,7 @@ def run_la_decode_kernel_small_batch_pretranspose(
         h0_source.layout.shape[1],
         h0_source.layout.shape[2],
     )
+    B = q.layout.shape[0]
 
     # Create cp.async copy with cache-global mode (bypass L1)
     copy_atom = cute.make_copy_atom(
@@ -557,7 +554,6 @@ def run_la_decode_kernel_small_batch_pretranspose(
         o,
         h0_indices,
         softmax_scale,
-        B,
         T,
         H,
         HV,
@@ -576,18 +572,17 @@ def run_la_decode_kernel_small_batch_pretranspose(
 
 @functools.cache
 def _get_compiled_kernel(
-    B: int,
+    is_small_batch: bool,
     T: int,
     H: int,
     HV: int,
     K: int,
     V: int,
-    pool_dim0: int,
     softmax_scale: float,
     use_fast_math: bool,
     input_layout: tuple,
 ):
-    """Get or create compiled kernel cache."""
+    """Get or create compiled kernel cache keyed independently of B and pool size."""
     return {}
 
 
@@ -595,9 +590,12 @@ def _get_decode_cache(q, k, v, state, softmax_scale):
     """Share the wrapper's DLPack specialization with direct benchmark launches."""
     B, H, K = q.shape
     _, HV, V = v.shape
-    # Packed QKV slices have a larger batch stride than separate tensors.
+    is_small_batch = B <= 32
+    # Packed QKV slices have a larger batch stride than separate tensors; strides
+    # are independent of B, so one compiled kernel serves all B within the regime
+    # and any state pool size.
     input_layout = (q.device, q.dtype, q.stride(), k.stride(), v.stride())
-    return _get_compiled_kernel(B, 1, H, HV, K, V, state.shape[0], softmax_scale, USE_FAST_MATH, input_layout)
+    return _get_compiled_kernel(is_small_batch, 1, H, HV, K, V, softmax_scale, USE_FAST_MATH, input_layout)
 
 
 def linear_attention_decode(
@@ -704,16 +702,54 @@ def linear_attention_decode(
         v_view = v
         o_view = out
 
-        h0_indices = s_offsets
-
-        # Convert to CuTe format for compilation
-        h0_tensor = from_dlpack(h0_source, assumed_align=16)
-        decay_tensor = from_dlpack(decay_scales, assumed_align=16)
-        q_tensor = from_dlpack(q_view, assumed_align=16)
-        k_tensor = from_dlpack(k_view, assumed_align=16)
-        v_tensor = from_dlpack(v_view, assumed_align=16)
-        o_tensor = from_dlpack(o_view, assumed_align=16)
-        h0_idx_tensor = from_dlpack(h0_indices, assumed_align=16)
+        # Use symbolic batch (B) and state-pool leading dimensions while keeping
+        # static head/feature dims and strides (preserving 128-bit cp.async alignment
+        # and packed QKV batch-stride specialization).
+        q_cute_dtype = cutlass.BFloat16 if q_view.dtype == torch.bfloat16 else cutlass.Float32
+        sym_b = cute.sym_int()
+        sym_pool = cute.sym_int()
+        h0_tensor = make_fake_tensor(
+            cutlass.Float32,
+            (sym_pool, HEAD_DIM, HEAD_DIM),
+            stride=(HEAD_DIM * HEAD_DIM, HEAD_DIM, 1),
+            assumed_align=16,
+        )
+        decay_tensor = make_fake_tensor(
+            cutlass.Float32,
+            (HV,),
+            stride=(1,),
+            assumed_align=16,
+        )
+        q_tensor = make_fake_tensor(
+            q_cute_dtype,
+            (sym_b, H, HEAD_DIM),
+            stride=q_view.stride(),
+            assumed_align=16,
+        )
+        k_tensor = make_fake_tensor(
+            q_cute_dtype,
+            (sym_b, H, HEAD_DIM),
+            stride=k_view.stride(),
+            assumed_align=16,
+        )
+        v_tensor = make_fake_tensor(
+            q_cute_dtype,
+            (sym_b, HV, HEAD_DIM),
+            stride=v_view.stride(),
+            assumed_align=16,
+        )
+        o_tensor = make_fake_tensor(
+            q_cute_dtype,
+            (sym_b, HV, HEAD_DIM),
+            stride=o_view.stride(),
+            assumed_align=16,
+        )
+        h0_idx_tensor = make_fake_tensor(
+            cutlass.Int32,
+            (sym_b,),
+            stride=(1,),
+            assumed_align=16,
+        )
 
         compiled = cute.compile(
             run_func,
@@ -727,7 +763,6 @@ def linear_attention_decode(
             softmax_scale=softmax_scale,
             H=H,
             HV=HV,
-            B=B,
             T=1,
             K=HEAD_DIM,
             V=HEAD_DIM,

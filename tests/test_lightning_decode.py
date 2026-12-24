@@ -375,3 +375,53 @@ def test_prefill_decode_e2e(H, HV):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "--tb=short"])
+
+
+@pytest.mark.cula_fast
+def test_decode_reuses_compiled_kernel_across_batch_and_pool_sizes():
+    """Dynamic B and pool dimensions must reuse one compiled kernel per small/big regime."""
+    from cula.ops.lightning.decode import _get_compiled_kernel, _get_decode_cache
+
+    _get_compiled_kernel.cache_clear()
+    H, HV, D = 4, 8, 128
+    scale = D**-0.5
+    decay = torch.linspace(0.01, 0.2, HV, device="cuda", dtype=torch.float32)
+
+    small_caches = []
+    for B, pool_size in ((1, 8), (3, 16), (17, 32), (32, 48)):
+        q, k, v, state_k = make_inputs(B, H, D, HV=HV, seed=B)
+        pool = torch.zeros(pool_size, HV, D, D, device="cuda", dtype=torch.float32)
+        offsets = torch.arange(B, device="cuda", dtype=torch.int32)
+        pool[offsets] = state_k.transpose(-1, -2)
+        pool_flat = pool.view(pool_size * HV, D, D)
+        out = torch.empty(B, HV, D, device="cuda", dtype=torch.bfloat16)
+
+        linear_attention_decode(q, k, v, pool_flat, out, scale, 0, 0, 0, 0, 0, offsets, decay, D, D, D)
+        small_caches.append(_get_decode_cache(q, k, v, pool_flat, scale))
+
+        o_ref, s_ref = torch_la_decode_ref(q, k, v, state_k, decay, scale)
+        torch.testing.assert_close(out.float(), o_ref.float(), atol=5e-2, rtol=5e-2)
+        actual_state = pool[offsets].transpose(-1, -2)
+        torch.testing.assert_close(actual_state, s_ref, atol=1e-3, rtol=1e-3)
+
+    big_caches = []
+    for B, pool_size in ((33, 48), (48, 64), (64, 96)):
+        q, k, v, state_k = make_inputs(B, H, D, HV=HV, seed=B)
+        pool = torch.zeros(pool_size, HV, D, D, device="cuda", dtype=torch.float32)
+        offsets = torch.arange(B, device="cuda", dtype=torch.int32)
+        pool[offsets] = state_k.transpose(-1, -2)
+        pool_flat = pool.view(pool_size * HV, D, D)
+        out = torch.empty(B, HV, D, device="cuda", dtype=torch.bfloat16)
+
+        linear_attention_decode(q, k, v, pool_flat, out, scale, 0, 0, 0, 0, 0, offsets, decay, D, D, D)
+        big_caches.append(_get_decode_cache(q, k, v, pool_flat, scale))
+
+        o_ref, s_ref = torch_la_decode_ref(q, k, v, state_k, decay, scale)
+        torch.testing.assert_close(out.float(), o_ref.float(), atol=5e-2, rtol=5e-2)
+        actual_state = pool[offsets].transpose(-1, -2)
+        torch.testing.assert_close(actual_state, s_ref, atol=1e-3, rtol=1e-3)
+
+    assert all(c is small_caches[0] for c in small_caches)
+    assert all(c is big_caches[0] for c in big_caches)
+    assert small_caches[0] is not big_caches[0]
+    assert _get_compiled_kernel.cache_info().misses == 2
