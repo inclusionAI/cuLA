@@ -78,6 +78,6 @@ __all__ = [
 
 
 def get_sm90_gdn2_backend_identity() -> str:
-    """Return the stable product backend identity."""
+    """Return the stable SM90a GDN2 backend identity."""
 
     return SM90_BACKEND_ID

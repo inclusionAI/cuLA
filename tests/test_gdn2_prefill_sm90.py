@@ -118,7 +118,7 @@ def _make_inputs(case: _Case) -> dict[str, torch.Tensor | None]:
     }
 
 
-def test_product_identity_contract() -> None:
+def test_backend_identity_contract() -> None:
     assert get_sm90_gdn2_backend() == "dsl"
     assert get_sm90_gdn2_backend_identity() == SM90_BACKEND_ID
     assert SM90_BACKEND_ID == "sm90a_cutedsl_gdn2_prefill_v1"
@@ -154,7 +154,7 @@ def test_gdn2_has_no_gdn_namespace_dependency() -> None:
 @requires_sm90
 @pytest.mark.parametrize("case", _CASES, ids=lambda case: case.case_id)
 @torch.inference_mode()
-def test_product_matches_tokenwise_reference(case: _Case) -> None:
+def test_prefill_matches_tokenwise_reference(case: _Case) -> None:
     inputs = _make_inputs(case)
     read_only_before = {name: tensor.detach().clone() for name, tensor in inputs.items() if isinstance(tensor, torch.Tensor)}
     scale = HEAD_SIZE**-0.5
@@ -1143,7 +1143,7 @@ def test_warmup_and_cuda_graph_100x_replay_single_and_packed() -> None:
 
 @requires_sm90
 @torch.inference_mode()
-def test_k1once_intracard_cp_force_and_auto_match_serial() -> None:
+def test_intracard_cp_force_and_auto_match_serial() -> None:
     # 1. Force CP with paged state pool on T=1024 (GVA2 TP4)
     hq, hv = 4, 8
     q, k, v, g, b, w, cu, init = _make_batch((1024,), hq, hv, cu_dtype=torch.int32, seed=888, normalize_qk=True)

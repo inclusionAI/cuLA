@@ -183,7 +183,7 @@ def _make_inputs(
     return inputs
 
 
-def _product_call(
+def _cula_call(
     inputs: dict[str, torch.Tensor | None],
     row: BenchmarkRow,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
@@ -443,7 +443,7 @@ def main() -> None:
         inputs = _make_inputs(row, device)
         immutable_before = {name: _tensor_sha256(tensor) for name, tensor in inputs.items() if tensor is not None}
         product_timing, product_result = _measure(
-            lambda: _product_call(inputs, row),
+            lambda: _cula_call(inputs, row),
             output_final_state=row.output_final_state,
             warmup=args.warmup,
             iterations=args.iterations,

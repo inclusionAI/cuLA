@@ -107,7 +107,7 @@ def _supported_cutlass_dsl_version() -> str | None:
 
 
 def get_sm90_gdn2_backend() -> str:
-    """Return the only GDN2 v1 backend."""
+    """Return the SM90a GDN2 prefill backend."""
 
     return "dsl"
 
@@ -384,7 +384,7 @@ def _prepare_inputs(
         raise ValueError("head counts must be positive")
     if num_v_heads < num_q_heads:
         raise NotImplementedError(
-            "GQA is outside the GDN2 v1 contract",
+            "GQA is not supported by the SM90a GDN2 prefill backend",
         )
     if num_v_heads % num_q_heads:
         raise ValueError(
@@ -628,7 +628,7 @@ def chunk_gdn2(
     non-contiguous 3D views (``stride[-1] == 1``, 16-byte aligned row/head strides),
     zero-copy paged state pools via ``initial_state_indices`` / ``final_state_indices``
     (where slot ``-1`` denotes zero initial state or skipped final store), and
-    K1-Once intracard context parallelism via ``use_intracard_cp`` (``"auto"``,
+    intracard context parallelism via ``use_intracard_cp`` (``"auto"``,
     ``True``, or ``False``).
     """
 

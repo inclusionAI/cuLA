@@ -46,7 +46,7 @@ def plan_intracard_cp(
     mode: CPMode,
     is_capturing: bool,
 ) -> IntracardCPPlan | None:
-    """Resolve whether to execute K1-Once Intracard Split-T CP."""
+    """Resolve whether to execute intracard split-sequence context parallelism."""
     if mode is CPMode.OFF:
         return None
 
@@ -65,7 +65,7 @@ def plan_intracard_cp(
         num_partitions = min(total_chunks, target_p)
     else:
         # CPMode.AUTO: engage only when single-sequence recurrence under-fills SMs
-        # and K1-Once Split-T CP beats serial K1+K2 on H20 (TP4 Hv <= 8, T >= 4096).
+        # and intracard CP beats serial two-stage execution (e.g. Hv <= 8, T >= 4096).
         if is_capturing or num_sequences != 1:
             return None
         if total_tokens < _AUTO_MIN_TOKENS or total_chunks < 8:
@@ -168,7 +168,7 @@ def _get_plan_meta(device: torch.device, plan: IntracardCPPlan) -> dict[str, obj
     return meta
 
 
-def run_k1once_intracard_cp(
+def run_intracard_cp(
     *,
     v: torch.Tensor,
     w: torch.Tensor,
@@ -187,7 +187,7 @@ def run_k1once_intracard_cp(
     sm_count: int,
     compile_k2_fn,
 ) -> None:
-    """Execute K1-Once Split-T CP consuming already-computed K1 workspaces."""
+    """Execute intracard split-sequence CP consuming already-computed Stage 1 workspaces."""
     device = v.device
     main_s = torch.cuda.current_stream(device)
     main_cu = cuda.CUstream(main_s.cuda_stream)
@@ -199,7 +199,7 @@ def run_k1once_intracard_cp(
     n_mid = p - 2
     gva = num_v_heads // num_q_heads
     meta = _get_plan_meta(device, plan)
-    ws_q, ws_e, ws_kt, ws_aqk, ws_akk, ws_gd, ws_ge = ws
+    ws_q_bar, ws_erase_bar, ws_key_tail, ws_aqk, ws_akk, ws_gs_delta, ws_gamma_end = ws
 
     cu_p1 = meta["cu_p1"]
     so_p1 = meta["so_p1"]
@@ -303,13 +303,13 @@ def run_k1once_intracard_cp(
     k2_p1(
         v_p1,
         w_p1,
-        ws_q,
-        ws_e,
-        ws_kt,
+        ws_q_bar,
+        ws_erase_bar,
+        ws_key_tail,
         ws_aqk,
         ws_akk,
-        ws_gd,
-        ws_ge,
+        ws_gs_delta,
+        ws_gamma_end,
         cu_p1,
         so_p1,
         p1_init_idx,
@@ -332,13 +332,13 @@ def run_k1once_intracard_cp(
             k2_mid(
                 zvw,
                 zvw,
-                ws_q,
-                ws_e,
-                ws_kt,
+                ws_q_bar,
+                ws_erase_bar,
+                ws_key_tail,
                 ws_aqk,
                 ws_akk,
-                ws_gd,
-                ws_ge,
+                ws_gs_delta,
+                ws_gamma_end,
                 cu_mid,
                 so_mid,
                 cu_mid,
@@ -359,13 +359,13 @@ def run_k1once_intracard_cp(
                 k2_mid(
                     zvw,
                     zvw,
-                    ws_q,
-                    ws_e,
-                    ws_kt,
+                    ws_q_bar,
+                    ws_erase_bar,
+                    ws_key_tail,
                     ws_aqk,
                     ws_akk,
-                    ws_gd,
-                    ws_ge,
+                    ws_gs_delta,
+                    ws_gamma_end,
                     cu_mid,
                     so_mid,
                     cu_mid,
@@ -446,13 +446,13 @@ def run_k1once_intracard_cp(
     k2_p2(
         v_p2,
         w_p2,
-        ws_q,
-        ws_e,
-        ws_kt,
+        ws_q_bar,
+        ws_erase_bar,
+        ws_key_tail,
         ws_aqk,
         ws_akk,
-        ws_gd,
-        ws_ge,
+        ws_gs_delta,
+        ws_gamma_end,
         cu_p2,
         so_p2,
         cu_p2,

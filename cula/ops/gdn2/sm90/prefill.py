@@ -32,7 +32,7 @@ from . import (
     SUPPORTED_GVA_RATIOS,
     CPMode,
 )
-from .cp_driver import plan_intracard_cp, run_k1once_intracard_cp
+from .cp_driver import plan_intracard_cp, run_intracard_cp
 from .gdn2_k1_kernel import GDN2ChunkMetaKernel, GDN2K1Kernel
 from .gdn2_k2_kernel import GDN2K2Kernel
 
@@ -313,7 +313,7 @@ def _compile_k1(
     fn = _compiled_k1.get(key)
     if fn is not None:
         return fn
-    ws_q, ws_e, ws_kt, ws_aqk, ws_akk, ws_gd, ws_ge = ws
+    ws_q_bar, ws_erase_bar, ws_key_tail, ws_aqk, ws_akk, ws_gs_delta, ws_gamma_end = ws
     fn = cute.compile(
         GDN2K1Kernel(single_sequence=single_sequence, strided_inputs=strided_inputs),
         _dynamic_3d(q, strided=strided_inputs),
@@ -322,13 +322,13 @@ def _compile_k1(
         _dynamic_3d(g, strided=strided_inputs),
         _dynamic_mode0(chunk_starts),
         _dynamic_mode0(chunk_valid_lens),
-        _dynamic_mode0(ws_q),
-        _dynamic_mode0(ws_e),
-        _dynamic_mode0(ws_kt),
+        _dynamic_mode0(ws_q_bar),
+        _dynamic_mode0(ws_erase_bar),
+        _dynamic_mode0(ws_key_tail),
         _dynamic_mode0(ws_aqk),
         _dynamic_mode0(ws_akk),
-        _dynamic_mode0(ws_gd),
-        _dynamic_mode0(ws_ge),
+        _dynamic_mode0(ws_gs_delta),
+        _dynamic_mode0(ws_gamma_end),
         cutlass.Int32(total_tokens),
         cutlass.Int32(total_chunks),
         cutlass.Int32(num_q_heads),
@@ -390,7 +390,7 @@ def _compile_k2(
     fn = _compiled_k2.get(key)
     if fn is not None:
         return fn
-    ws_q, ws_e, ws_kt, ws_aqk, ws_akk, ws_gd, ws_ge = ws
+    ws_q_bar, ws_erase_bar, ws_key_tail, ws_aqk, ws_akk, ws_gs_delta, ws_gamma_end = ws
     fn = cute.compile(
         GDN2K2Kernel(
             has_initial_state=has_initial_state,
@@ -405,13 +405,13 @@ def _compile_k2(
         ),
         _dynamic_3d(v, strided=strided_inputs),
         _dynamic_3d(w, strided=strided_inputs),
-        _dynamic_mode0(ws_q),
-        _dynamic_mode0(ws_e),
-        _dynamic_mode0(ws_kt),
+        _dynamic_mode0(ws_q_bar),
+        _dynamic_mode0(ws_erase_bar),
+        _dynamic_mode0(ws_key_tail),
         _dynamic_mode0(ws_aqk),
         _dynamic_mode0(ws_akk),
-        _dynamic_mode0(ws_gd),
-        _dynamic_mode0(ws_ge),
+        _dynamic_mode0(ws_gs_delta),
+        _dynamic_mode0(ws_gamma_end),
         _dynamic_mode0(cu_seqlens),
         _dynamic_mode0(seq_chunk_offsets),
         _dynamic_mode0(initial_state_indices),
@@ -500,7 +500,7 @@ def launch_sm90_gdn2(
             inputs.num_sequences,
             need_meta=not single_seq,
         )
-        ws_q, ws_e, ws_kt, ws_aqk, ws_akk, ws_gd, ws_ge = ws
+        ws_q_bar, ws_erase_bar, ws_key_tail, ws_aqk, ws_akk, ws_gs_delta, ws_gamma_end = ws
 
         if single_seq:
             # Zero metadata kernel overhead on N == 1! Pass a fixed int32 dummy
@@ -531,7 +531,7 @@ def launch_sm90_gdn2(
                 stream,
             )
 
-        # Stage 1: K1 (runs ONCE for both serial K2 and K1-Once Split-T CP!)
+        # Stage 1: K1 runs once for both serial K2 and intracard split-sequence CP.
         k1_fn = _compile_k1(
             inputs.q,
             inputs.k,
@@ -555,13 +555,13 @@ def launch_sm90_gdn2(
             inputs.g,
             chunk_starts,
             chunk_valid_lens,
-            ws_q,
-            ws_e,
-            ws_kt,
+            ws_q_bar,
+            ws_erase_bar,
+            ws_key_tail,
             ws_aqk,
             ws_akk,
-            ws_gd,
-            ws_ge,
+            ws_gs_delta,
+            ws_gamma_end,
             inputs.total_tokens,
             total_chunks,
             inputs.num_q_heads,
@@ -569,9 +569,9 @@ def launch_sm90_gdn2(
             stream,
         )
 
-        # Stage 2: either K1-Once Intracard Split-T CP or standard K2
+        # Stage 2: either intracard split-sequence CP or standard serial K2
         if cp_plan is not None:
-            run_k1once_intracard_cp(
+            run_intracard_cp(
                 v=inputs.v,
                 w=inputs.w,
                 ws=ws,
@@ -589,7 +589,7 @@ def launch_sm90_gdn2(
                 sm_count=sm_count,
                 compile_k2_fn=_compile_k2,
             )
-            impl_tag = "k1once_cp"
+            impl_tag = "intracard_cp"
             cp_parts = cp_plan.num_partitions
         else:
             use_v64 = _select_v64_k2(inputs, sm_count)
@@ -624,13 +624,13 @@ def launch_sm90_gdn2(
             k2_fn(
                 inputs.v,
                 inputs.w,
-                ws_q,
-                ws_e,
-                ws_kt,
+                ws_q_bar,
+                ws_erase_bar,
+                ws_key_tail,
                 ws_aqk,
                 ws_akk,
-                ws_gd,
-                ws_ge,
+                ws_gs_delta,
+                ws_gamma_end,
                 inputs.cu_seqlens,
                 seq_chunk_offsets,
                 initial_state_indices,
