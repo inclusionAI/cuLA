@@ -107,7 +107,7 @@ def test_real_bthd_views_head_batch_grid_and_exact_tma_rings() -> None:
     assert text.count("cpasync.make_tiled_tma_atom(") == 4
     assert "grid = (1, HV, B)" in text
     assert "if cutlass.const_expr(self.is_varlen):" in text
-    assert "grid = (1, HV, self.num_sequences)" in text
+    assert "grid = (1, HV, num_sequences)" in text
     assert "block=(self.threads_per_cta, 1, 1)" in text
     assert "min_blocks_per_mp=1" in text
     assert "assert self.dynamic_smem_bytes == DYNAMIC_SMEM_ESTIMATE_BYTES" in text
@@ -231,7 +231,7 @@ def test_state_layout_gva_mapping_and_compile_time_state_paths() -> None:
     store_text = ast.unparse(_method(backend, "store_state_fragment"))
 
     assert "HV = self.value_heads" in call_text
-    assert "state_batches = self.state_pool_size if self.is_varlen else B" in call_text
+    assert "initial_state_in.shape[0]" in call_text
     assert "expected_state_elements = state_batches * HV * VALUE_DIM * HEAD_DIM" in call_text
     assert (
         "state_layout = cute.make_layout((HEAD_DIM, VALUE_DIM, (HV, state_batches)), "
@@ -277,7 +277,9 @@ def test_fixed_public_wrapper_freezes_state_and_gva_contract() -> None:
     assert "initial_state is not None" in wrapper_text
     assert "output_final_state" in wrapper_text
     assert "torch.empty((B, HV, VALUE_DIM, HEAD_DIM)" in wrapper_text
-    assert "initial_arg = initial_state if initial_state is not None else decay" in wrapper_text
+    assert (
+        "initial_arg = initial_state.view(B, HV, VALUE_DIM, HEAD_DIM) if initial_state is not None else decay" in wrapper_text
+    )
     assert "torch.cuda.synchronize" not in wrapper_text
     assert not _calls(wrapper, "torch.Tensor.item")
     assert not _calls(wrapper, "torch.isfinite")
@@ -310,7 +312,7 @@ def test_packed_mapping_tail_store_and_state_pool_contract() -> None:
         "cula.lightning.sm90a.cutedsl.prefill.varlen.persistent_static"
     )
     assert "cute.size(cu_seqlens_in) != self.num_sequences + 1" in call_text
-    assert "grid = (1, HV, self.num_sequences)" in call_text
+    assert "grid = (1, HV, num_sequences)" in call_text
     assert "sequence_bos = cu_seqlens[batch_idx]" in kernel_text
     assert "tensormap_workspace_slot = cutlass.Int32(0)" in kernel_text
     assert "if cutlass.const_expr(self.is_varlen):" in kernel_text
@@ -319,7 +321,7 @@ def test_packed_mapping_tail_store_and_state_pool_contract() -> None:
     assert "state_idx = initial_state_indices[batch_idx]" in kernel_text
     assert "cute.domain_offset((sequence_bos, cutlass.Int32(0)), q_head)" in kernel_text
     assert "cute.domain_offset((cutlass.Int32(0), sequence_bos), k_head)" in kernel_text
-    assert "needs_tail_tensormap = sequence_idx < cutlass.Int32(self.num_sequences - 1)" in epilogue_text
+    assert "needs_tail_tensormap = sequence_idx < num_sequences - cutlass.Int32(1)" in epilogue_text
     assert "self.create_tail_tensormap(" in epilogue_text
     assert "use_tail_tensormap = needs_tail_tensormap and valid_tokens != cutlass.Int32(64)" in epilogue_text
     assert "local_epilogue_tid" not in epilogue_text
@@ -328,15 +330,15 @@ def test_packed_mapping_tail_store_and_state_pool_contract() -> None:
     assert "initial_state_indices.dtype != torch.int32" in validation_text
     assert "state_pool.shape[1:] != (HV, VALUE_DIM, HEAD_DIM)" in validation_text
     assert "torch.arange(N, dtype=torch.int32, device=Q.device)" in wrapper_text
-    assert "state_pool, state_pool" in wrapper_text
+    assert "state_pool_view, state_pool_view" in wrapper_text
     assert "get_device_sm_count(Q.device)" in wrapper_text
     assert "work_units = N * HV" in wrapper_text
     assert "persistent_ctas = min(work_units, sm_count)" in wrapper_text
     assert "workspace_slots = persistent_ctas" in wrapper_text
     assert "workspace_slots = work_units" in wrapper_text
-    assert "_get_cache_buf('lightning_sm90_prefill_tensormaps', workspace_slots * TENSORMAP_BYTES, Q.device)" in wrapper_text
+    assert "_get_cache_buf('lightning_sm90_prefill_tensormaps', tensormaps_bytes, Q.device)[:tensormaps_bytes]" in wrapper_text
     assert "kernel = self.kernel_varlen_persistent(*kernel_args)" in call_text
-    assert "grid = (self.persistent_ctas, 1, 1)" in call_text
+    assert "grid = (launch_ctas, 1, 1)" in call_text
     assert "self.run_persistent_scheduler" in persistent_text
     assert "work_idx = cutlass.Int32(cta_idx)" in persistent_scheduler_text
     assert "work_idx = work_idx + work_stride" in persistent_scheduler_text
@@ -351,7 +353,7 @@ def test_packed_mapping_tail_store_and_state_pool_contract() -> None:
     assert "self.run_tma_load_producer" in persistent_work_text
     assert "self.run_math" in persistent_work_text
     assert "self.run_epilogue_store" in persistent_work_text
-    assert "sequence_idx, tensormap_workspace_slot, g_tensormaps" in persistent_work_text
+    assert "tensormap_workspace_slot, g_tensormaps" in persistent_work_text
     assert "workspace_slot * cutlass.Int32(TENSORMAP_BYTES)" in tail_gmem_text
     assert "workspace_slot * cutlass.Int32(TENSORMAP_BYTES)" in tail_generic_text
     assert "%smid" not in source
@@ -502,3 +504,65 @@ def test_zero_state_semantics_cover_all_length_boundaries(sequence_length: int) 
     assert tokenwise_state is None
     assert chunkwise_state is None
     torch.testing.assert_close(chunkwise, tokenwise, atol=2.0e-6, rtol=2.0e-5)
+
+
+@pytest.mark.cula_fast
+@pytest.mark.sm90_only
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_sm90_prefill_reuses_compiled_kernel_across_fixed_and_varlen_shapes() -> None:
+    from cula.ops.lightning import prefill_sm90 as p90
+
+    torch.manual_seed(7)
+    H, HV, D = 4, 8, 128
+    decay = torch.linspace(0.02, 0.2, HV, device="cuda", dtype=torch.float32)
+
+    # Fixed-length reuse across multiple (B, T) shapes including singleton-stride views.
+    p90._compiled_fixed_variants.clear()
+    for i, (B, T) in enumerate(((1, 1), (1, 64), (2, 129), (4, 256))):
+        q = (torch.randn(B, T, H, D, device="cuda") * 0.05).to(torch.bfloat16)
+        k = (torch.randn(B, T, H, D, device="cuda") * 0.05).to(torch.bfloat16)
+        v = (torch.randn(B, T, HV, D, device="cuda") * 0.05).to(torch.bfloat16)
+        s0 = torch.randn(B, HV, D, D, device="cuda", dtype=torch.float32) * 0.05
+        if i == 0:
+            q = torch.cat([q, q], dim=0)[::2]
+            k = torch.cat([k, k], dim=0)[::2]
+            v = torch.cat([v, v], dim=0)[::2]
+            s0 = torch.cat([s0, s0], dim=0)[::2]
+        out, sf = p90.lightning_attn_fwd(q, k, v, decay, scale=D**-0.5, initial_state=s0, output_final_state=True)
+        ref_o, ref_s = chunkwise_lightning_reference(
+            q.cpu(), k.cpu(), v.cpu(), decay.cpu(), scale=D**-0.5, initial_state=s0.cpu()
+        )
+        torch.testing.assert_close(out.float().cpu(), ref_o.float(), atol=5e-2, rtol=5e-2)
+        torch.testing.assert_close(sf.float().cpu(), ref_s.float(), atol=5e-2, rtol=5e-2)
+    assert len(p90._compiled_fixed_variants) == 1
+
+    # Packed varlen reuse across varying total_T, num_sequences, pool_size, and persistent CTAs.
+    for persistent in (True, False):
+        p90._compiled_varlen_variants.clear()
+        for seq_lens, pool_size in (([1, 65], 4), ([128, 73, 19, 256], 8), ([33], 2)):
+            total_t = sum(seq_lens)
+            n_seqs = len(seq_lens)
+            cu = torch.tensor([0] + [sum(seq_lens[: j + 1]) for j in range(n_seqs)], dtype=torch.int32, device="cuda")
+            q = (torch.randn(1, total_t, H, D, device="cuda") * 0.05).to(torch.bfloat16)
+            k = (torch.randn(1, total_t, H, D, device="cuda") * 0.05).to(torch.bfloat16)
+            v = (torch.randn(1, total_t, HV, D, device="cuda") * 0.05).to(torch.bfloat16)
+            pool = torch.randn(pool_size, HV, D, D, device="cuda", dtype=torch.float32) * 0.05
+            pool_orig = pool.clone()
+            idx = torch.arange(pool_size - n_seqs, pool_size, dtype=torch.int32, device="cuda")
+            out, out_pool = p90.lightning_attn_fwd_varlen(
+                q, k, v, decay, cu, scale=D**-0.5, state_pool=pool, initial_state_indices=idx, persistent=persistent
+            )
+            for s_i in range(n_seqs):
+                bos, eos = int(cu[s_i].item()), int(cu[s_i + 1].item())
+                slot = int(idx[s_i].item())
+                ref_o, ref_s = chunkwise_lightning_reference(
+                    q[:, bos:eos].cpu(),
+                    k[:, bos:eos].cpu(),
+                    v[:, bos:eos].cpu(),
+                    decay.cpu(),
+                    scale=D**-0.5,
+                    initial_state=pool_orig[slot : slot + 1].cpu(),
+                )
+                torch.testing.assert_close(out[:, bos:eos].float().cpu(), ref_o.float(), atol=5e-2, rtol=5e-2)
+                torch.testing.assert_close(out_pool[slot : slot + 1].float().cpu(), ref_s.float(), atol=5e-2, rtol=5e-2)
+        assert len(p90._compiled_varlen_variants) == 1
