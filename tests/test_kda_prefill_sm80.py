@@ -449,3 +449,62 @@ def test_workspace_addressability_rejects_padded_packed_short_workspace_shape_on
     assert n_qk > (1 << 31) - 1
     with pytest.raises(ValueError, match="32-bit workspace addressing"):
         _check_workspace_extents(total_tiles, total_tokens, H)
+
+
+def test_sm80_prefill_rejects_partial_out_v_overlap():
+    B, T, H = 1, 32, 1
+    q, k, v, g, beta, A_log, dt_bias, h0 = _make_inputs(B, T, H, with_state=False)
+    numel = v.numel()
+    buf = torch.randn(numel + 2048, device="cuda", dtype=torch.bfloat16)
+    v_view = buf[:numel].view_as(v)
+    out = buf[2048 : 2048 + numel].view_as(v)
+    with pytest.raises(ValueError, match="overlap v"):
+        kda_prefill(
+            q,
+            k,
+            v_view,
+            g,
+            beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            initial_state=h0,
+            output_final_state=True,
+            use_beta_sigmoid_in_kernel=True,
+            safe_gate=True,
+            lower_bound=-5.0,
+            out=out,
+        )
+
+
+def test_sm80_prefill_accepts_exact_inplace_out_v():
+    B, T, H = 1, 32, 1
+    q, k, v, g, beta, A_log, dt_bias, h0 = _make_inputs(B, T, H, with_state=False, seed=43)
+    o_ref, ht_ref = _run(q, k, v, g, beta, A_log, dt_bias, h0, output_final_state=True)
+    v_alias = v.clone()
+    with torch.no_grad():
+        o_got, ht_got = kda_prefill(
+            q,
+            k,
+            v_alias,
+            g,
+            beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            initial_state=h0,
+            output_final_state=True,
+            use_beta_sigmoid_in_kernel=True,
+            safe_gate=True,
+            lower_bound=-5.0,
+            out=v_alias,
+        )
+    assert torch.equal(o_got, o_ref)
+    _assert_close("state", ht_ref, ht_got)
+
+
+def test_sm80_prefill_rejects_cuda_graph_capture():
+    B, T, H = 1, 16, 1
+    q, k, v, g, beta, A_log, dt_bias, h0 = _make_inputs(B, T, H, with_state=False, seed=44)
+    _run(q, k, v, g, beta, A_log, dt_bias, h0, output_final_state=True)
+    graph = torch.cuda.CUDAGraph()
+    with pytest.raises(RuntimeError, match="CUDA graph capture"), torch.cuda.graph(graph):
+        _run(q, k, v, g, beta, A_log, dt_bias, h0, output_final_state=True)

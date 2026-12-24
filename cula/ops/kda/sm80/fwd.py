@@ -199,7 +199,20 @@ def _validate_inputs(
     )
 
 
-def _validate_launch_options(q, out, lower_bound, use_gate_in_kernel) -> None:
+def _overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
+    a_start = a.data_ptr()
+    b_start = b.data_ptr()
+    return a_start < b_start + b.numel() * b.element_size() and b_start < a_start + a.numel() * a.element_size()
+
+
+def _check_out_v_alias(out: torch.Tensor, v: torch.Tensor) -> None:
+    if _overlaps(out, v) and not (out.data_ptr() == v.data_ptr() and out.shape == v.shape and out.stride() == v.stride()):
+        raise ValueError("out must not overlap v unless it aliases v exactly (in-place update)")
+
+
+def _validate_launch_options(q, out, lower_bound, use_gate_in_kernel, v=None) -> None:
+    if v is not None:
+        _check_out_v_alias(out, v)
     if out.shape != q.shape or out.device != q.device or out.dtype != torch.bfloat16 or not out.is_contiguous():
         raise ValueError(
             f"out must be contiguous bfloat16 with shape {tuple(q.shape)} on {q.device}, "
@@ -446,9 +459,13 @@ def flash_kda_fwd(
             GPU->host sync when first building varlen metadata.
         state_transposed: False -> [N,H,V,K] (default), True -> [N,H,K,V].
     """
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError(
+            "SM80 KDA prefill does not support CUDA graph capture: eager workspace scratch can be replaced between capture and replay"
+        )
     if _problem is None:
         problem = _validate_inputs(q, k, v, g, beta, A_log, dt_bias, initial_state, final_state, cu_seqlens, cu_seqlens_cpu)
-        _validate_launch_options(q, out, lower_bound, use_gate_in_kernel)
+        _validate_launch_options(q, out, lower_bound, use_gate_in_kernel, v)
     else:
         problem = _problem
 

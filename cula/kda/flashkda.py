@@ -101,6 +101,10 @@ class HopperChunkKDAFunction(torch.autograd.Function):
         final_state,
     ):
         batch_size, seq_len, num_heads, head_dim = q.shape
+        if torch.cuda.is_current_stream_capturing() and torch.cuda.get_device_capability(q.device)[0] == 8:
+            raise RuntimeError(
+                "SM80 KDA prefill does not support CUDA graph capture: eager workspace scratch can be replaced between capture and replay"
+            )
 
         if out is None:
             out = torch.empty_like(v)
@@ -130,7 +134,7 @@ class HopperChunkKDAFunction(torch.autograd.Function):
         problem = fwd._validate_inputs(
             q, k, v, g, beta, A_log, dt_bias, initial_state, final_state, cu_seqlens, cu_seqlens_cpu
         )
-        fwd._validate_launch_options(q, out, lower_bound, True)
+        fwd._validate_launch_options(q, out, lower_bound, True, v)
         if is_sm80:
             if use_intracard_cp is CPMode.FORCE:
                 raise NotImplementedError("SM80 FlashKDA prefill does not support intracard CP.")
