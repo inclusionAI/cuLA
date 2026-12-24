@@ -683,7 +683,12 @@ def linear_attention_decode(
 
     cache = _get_decode_cache(q, k, v, s, softmax_scale)
 
-    h0_source = s
+    # Canonicalize contiguous tensor views so size-1 dimensions with non-standard
+    # strides (e.g. out = empty((2, HV, HEAD_DIM))[::2] when B == 1) always match
+    # the compiled canonical strides without copying.
+    h0_source = s.view(s.shape[0], HEAD_DIM, HEAD_DIM)
+    o_view = out.view(B, HV, HEAD_DIM)
+    h0_idx = s_offsets.view(B)
 
     # Validate state pool dimensions
     assert s.shape[0] % HV == 0, f"s.shape[0] must be divisible by HV={HV}, got {s.shape[0]}"
@@ -700,7 +705,6 @@ def linear_attention_decode(
         q_view = q
         k_view = k
         v_view = v
-        o_view = out
 
         # Use symbolic batch (B) and state-pool leading dimensions while keeping
         # static head/feature dims and strides (preserving 128-bit cp.async alignment
@@ -741,7 +745,7 @@ def linear_attention_decode(
         o_tensor = make_fake_tensor(
             q_cute_dtype,
             (sym_b, HV, HEAD_DIM),
-            stride=o_view.stride(),
+            stride=(HV * HEAD_DIM, HEAD_DIM, 1),
             assumed_align=16,
         )
         h0_idx_tensor = make_fake_tensor(
@@ -774,7 +778,7 @@ def linear_attention_decode(
     compiled = cache["compiled"]
     stream = cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
 
-    compiled(h0_source, decay_scales, q, k, v, out, s_offsets, stream)
+    compiled(h0_source, decay_scales, q, k, v, o_view, h0_idx, stream)
 
 
 def seg_la_d_kernel_cute(

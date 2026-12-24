@@ -425,3 +425,34 @@ def test_decode_reuses_compiled_kernel_across_batch_and_pool_sizes():
     assert all(c is big_caches[0] for c in big_caches)
     assert small_caches[0] is not big_caches[0]
     assert _get_compiled_kernel.cache_info().misses == 2
+
+    # Regression: a B=1 sliced output/offsets view with non-standard batch stride
+    # passes is_contiguous(); compiling/running it first must not break a subsequent
+    # standard contiguous multi-batch call sharing the same cache entry.
+    _get_compiled_kernel.cache_clear()
+    out_buf = torch.full((2, HV, D), -99.0, device="cuda", dtype=torch.bfloat16)
+    out_sliced = out_buf[::2]  # shape (1, HV, D), stride (2*HV*D, D, 1)
+    assert out_sliced.is_contiguous() and out_sliced.stride(0) == 2 * HV * D
+    q1, k1, v1, state_k1 = make_inputs(1, H, D, HV=HV, seed=101)
+    pool1 = torch.zeros(4, HV, D, D, device="cuda", dtype=torch.float32)
+    offsets_buf = torch.tensor([2, 0], device="cuda", dtype=torch.int32)
+    offsets1 = offsets_buf[::2]  # shape (1,), stride (2,)
+    pool1[offsets1] = state_k1.transpose(-1, -2)
+    pool1_flat = pool1.view(4 * HV, D, D)
+    linear_attention_decode(q1, k1, v1, pool1_flat, out_sliced, scale, 0, 0, 0, 0, 0, offsets1, decay, D, D, D)
+    o1_ref, s1_ref = torch_la_decode_ref(q1, k1, v1, state_k1, decay, scale)
+    torch.testing.assert_close(out_sliced.float(), o1_ref.float(), atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(pool1[offsets1].transpose(-1, -2), s1_ref, atol=1e-3, rtol=1e-3)
+    assert (out_buf[1] == -99.0).all()
+
+    q3, k3, v3, state_k3 = make_inputs(3, H, D, HV=HV, seed=103)
+    pool3 = torch.zeros(6, HV, D, D, device="cuda", dtype=torch.float32)
+    offsets3 = torch.tensor([0, 3, 5], device="cuda", dtype=torch.int32)
+    pool3[offsets3] = state_k3.transpose(-1, -2)
+    pool3_flat = pool3.view(6 * HV, D, D)
+    out3 = torch.empty(3, HV, D, device="cuda", dtype=torch.bfloat16)
+    linear_attention_decode(q3, k3, v3, pool3_flat, out3, scale, 0, 0, 0, 0, 0, offsets3, decay, D, D, D)
+    o3_ref, s3_ref = torch_la_decode_ref(q3, k3, v3, state_k3, decay, scale)
+    torch.testing.assert_close(out3.float(), o3_ref.float(), atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(pool3[offsets3].transpose(-1, -2), s3_ref, atol=1e-3, rtol=1e-3)
+    assert _get_compiled_kernel.cache_info().misses == 1
