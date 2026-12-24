@@ -99,6 +99,38 @@ def get_lightning_attn_prefill_backend_identity(
     return SM100_VARLEN_PERSISTENT_BACKEND_IDENTITY if persistent else SM100_VARLEN_NONPERSISTENT_BACKEND_IDENTITY
 
 
+def _validate_packed_state_args(
+    V: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    state_pool: torch.Tensor | None,
+    initial_state_indices: torch.Tensor | None,
+) -> None:
+    """Validate packed state-pool capacity and explicit index metadata."""
+
+    if not isinstance(cu_seqlens, torch.Tensor) or cu_seqlens.ndim != 1 or cu_seqlens.shape[0] < 2:
+        raise ValueError("cu_seqlens must be a rank-1 tensor with shape [N+1], N >= 1")
+    N = cu_seqlens.shape[0] - 1
+    if initial_state_indices is not None:
+        if not isinstance(initial_state_indices, torch.Tensor):
+            raise TypeError("initial_state_indices must be a tensor")
+        if tuple(initial_state_indices.shape) != (N,):
+            raise ValueError(f"initial_state_indices must have shape ({N},), got {tuple(initial_state_indices.shape)}")
+        if initial_state_indices.dtype != torch.int32:
+            raise ValueError("initial_state_indices must be int32")
+    if state_pool is not None:
+        if not isinstance(state_pool, torch.Tensor) or state_pool.ndim != 4:
+            raise ValueError("state_pool must be a rank-4 tensor")
+        if V.ndim == 4 and tuple(state_pool.shape[1:]) != (V.shape[2], V.shape[3], V.shape[3]):
+            raise ValueError(
+                f"state_pool must have shape (pool_size, {V.shape[2]}, {V.shape[3]}, {V.shape[3]}), "
+                f"got {tuple(state_pool.shape)}"
+            )
+        if state_pool.shape[0] < 1:
+            raise ValueError("state_pool must contain at least one slot")
+        if initial_state_indices is None and state_pool.shape[0] < N:
+            raise ValueError("state_pool must contain at least N slots when initial_state_indices is omitted")
+
+
 def lightning_attn_fwd(
     Q: torch.Tensor,
     K: torch.Tensor,
@@ -108,20 +140,26 @@ def lightning_attn_fwd(
     initial_state: torch.Tensor | None = None,
     output_final_state: bool = False,
     chunk_size: int = 64,
+    use_fast_math: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor | None]:
     """Dispatch fixed-length Lightning Attention by ``Q.device``."""
 
-    _, module = _backend_module(Q)
-    return module.lightning_attn_fwd(
-        Q,
-        K,
-        V,
-        decay,
+    backend, module = _backend_module(Q)
+    kwargs = dict(
         scale=scale,
         initial_state=initial_state,
         output_final_state=output_final_state,
         chunk_size=chunk_size,
     )
+    if use_fast_math is not None:
+        if not isinstance(use_fast_math, bool):
+            raise TypeError("use_fast_math must be boolean or None")
+        if backend != "sm100":
+            if use_fast_math:
+                raise ValueError(f"{backend} Lightning prefill does not support use_fast_math=True")
+        else:
+            kwargs["use_fast_math"] = use_fast_math
+    return module.lightning_attn_fwd(Q, K, V, decay, **kwargs)
 
 
 def lightning_attn_fwd_varlen(
@@ -135,6 +173,7 @@ def lightning_attn_fwd_varlen(
     initial_state_indices: torch.Tensor | None = None,
     chunk_size: int = 64,
     persistent: bool | None = None,
+    use_fast_math: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Dispatch packed-varlen Lightning Attention by ``Q.device``.
 
@@ -143,23 +182,28 @@ def lightning_attn_fwd_varlen(
     explicitly.
     """
 
+    _validate_packed_state_args(V, cu_seqlens, state_pool, initial_state_indices)
     backend, module = _backend_module(Q)
     persistent = _resolve_persistent(backend, persistent)
-    return module.lightning_attn_fwd_varlen(
-        Q,
-        K,
-        V,
-        decay,
-        cu_seqlens,
+    kwargs = dict(
         scale=scale,
         state_pool=state_pool,
         initial_state_indices=initial_state_indices,
         chunk_size=chunk_size,
         persistent=persistent,
     )
+    if use_fast_math is not None:
+        if not isinstance(use_fast_math, bool):
+            raise TypeError("use_fast_math must be boolean or None")
+        if backend != "sm100":
+            if use_fast_math:
+                raise ValueError(f"{backend} Lightning prefill does not support use_fast_math=True")
+        else:
+            kwargs["use_fast_math"] = use_fast_math
+    return module.lightning_attn_fwd_varlen(Q, K, V, decay, cu_seqlens, **kwargs)
 
 
-class LinearAttentionChunkwiseDecay:
+class LinearAttentionChunkwiseDecayModule:
     """Torch-callable chunkwise Lightning Attention with per-head decay.
 
     This is the architecture-dispatched module API.  Fixed-length calls go to
@@ -182,10 +226,12 @@ class LinearAttentionChunkwiseDecay:
         scale: float = 1.0,
         is_varlen: bool = False,
         persistent: bool = True,
-        use_fast_math: bool = True,
+        use_fast_math: bool | None = None,
     ):
         if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size <= 0:
             raise ValueError("chunk_size must be a positive integer")
+        if chunk_size != 64:
+            raise ValueError("LinearAttentionChunkwiseDecayModule requires chunk_size=64")
         if K != 128 or V != 128:
             raise ValueError(f"K and V must both be 128, got K={K}, V={V}")
         if isinstance(H, bool) or not isinstance(H, int) or H <= 0:
@@ -194,16 +240,17 @@ class LinearAttentionChunkwiseDecay:
         if isinstance(HV, bool) or not isinstance(HV, int) or HV < H or HV % H:
             raise ValueError(f"HV ({HV}) must be >= H ({H}) and divisible by H")
         if acc_dtype is not cutlass.Float32 or io_dtype is not cutlass.BFloat16:
-            raise ValueError("LinearAttentionChunkwiseDecay supports acc_dtype=Float32 and io_dtype=BFloat16")
+            raise ValueError("LinearAttentionChunkwiseDecayModule supports acc_dtype=Float32 and io_dtype=BFloat16")
         for name, value in (
             ("has_initial_state", has_initial_state),
             ("output_final_state", output_final_state),
             ("is_varlen", is_varlen),
             ("persistent", persistent),
-            ("use_fast_math", use_fast_math),
         ):
             if not isinstance(value, bool):
                 raise TypeError(f"{name} must be boolean")
+        if use_fast_math is not None and not isinstance(use_fast_math, bool):
+            raise TypeError("use_fast_math must be boolean or None")
         if isinstance(scale, bool) or not isinstance(scale, (int, float)) or not math.isfinite(float(scale)):
             raise ValueError("scale must be a finite Python number")
 
@@ -245,44 +292,41 @@ class LinearAttentionChunkwiseDecay:
 
         if self.is_varlen:
             if cu_seqlens is None:
-                raise ValueError("varlen LinearAttentionChunkwiseDecay requires cu_seqlens")
+                raise ValueError("varlen LinearAttentionChunkwiseDecayModule requires cu_seqlens")
             if B != 1:
-                raise ValueError("varlen LinearAttentionChunkwiseDecay requires B == 1")
+                raise ValueError("varlen LinearAttentionChunkwiseDecayModule requires B == 1")
             if initial_state is not None:
-                raise ValueError("varlen LinearAttentionChunkwiseDecay uses state_pool, not initial_state")
-            return lightning_attn_fwd_varlen(
-                Q,
-                K,
-                V,
-                decay,
-                cu_seqlens,
+                raise ValueError("varlen LinearAttentionChunkwiseDecayModule uses state_pool, not initial_state")
+            kwargs = dict(
                 scale=self.scale,
                 state_pool=state_pool,
                 initial_state_indices=initial_state_indices,
                 chunk_size=self.chunk_size,
                 persistent=self.persistent,
             )
+            if self.use_fast_math is not None:
+                kwargs["use_fast_math"] = self.use_fast_math
+            return lightning_attn_fwd_varlen(Q, K, V, decay, cu_seqlens, **kwargs)
 
         if cu_seqlens is not None:
-            raise ValueError("fixed LinearAttentionChunkwiseDecay does not accept cu_seqlens; set is_varlen=True")
+            raise ValueError("fixed LinearAttentionChunkwiseDecayModule does not accept cu_seqlens; set is_varlen=True")
         if (initial_state is not None) != self.has_initial_state:
             raise ValueError("initial_state presence must match has_initial_state")
         if state_pool is not None or initial_state_indices is not None:
-            raise ValueError("fixed LinearAttentionChunkwiseDecay does not accept state_pool or initial_state_indices")
-        return lightning_attn_fwd(
-            Q,
-            K,
-            V,
-            decay,
+            raise ValueError("fixed LinearAttentionChunkwiseDecayModule does not accept state_pool or initial_state_indices")
+        kwargs = dict(
             scale=self.scale,
             initial_state=initial_state,
             output_final_state=self.output_final_state,
             chunk_size=self.chunk_size,
         )
+        if self.use_fast_math is not None:
+            kwargs["use_fast_math"] = self.use_fast_math
+        return lightning_attn_fwd(Q, K, V, decay, **kwargs)
 
 
 __all__ = [
-    "LinearAttentionChunkwiseDecay",
+    "LinearAttentionChunkwiseDecayModule",
     "get_lightning_attn_prefill_backend_identity",
     "lightning_attn_fwd",
     "lightning_attn_fwd_varlen",
