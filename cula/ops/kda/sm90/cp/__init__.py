@@ -3,10 +3,19 @@
 
 """SM90 context-parallel KDA kernels (intracard prefill & Kimi-CP summaries)."""
 
-__all__ = ["intracard_prefill", "kda_summary_fwd_sm90", "kda_summary_bwd_sm90"]
+__all__ = [
+    "compose_affine_summaries_sm90",
+    "intracard_prefill",
+    "kda_summary_fwd_sm90",
+    "kda_summary_bwd_sm90",
+]
 
 
 def __getattr__(name):
+    if name == "compose_affine_summaries_sm90":
+        from cula.ops.kda.sm90.cp.compose import compose_affine_summaries_sm90
+
+        return compose_affine_summaries_sm90
     if name == "intracard_prefill":
         from cula.ops.kda.sm90.cp.driver import intracard_prefill
 

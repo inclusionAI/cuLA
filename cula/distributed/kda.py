@@ -384,6 +384,7 @@ def _compose_affine_summaries(
     transitions: torch.Tensor,
     *,
     reverse: bool,
+    use_sm90_kernel: bool = False,
 ) -> torch.Tensor:
     """Compose ordered FP32 state maps without changing their precision."""
     if state_updates.ndim != 4 or transitions.ndim != 4:
@@ -394,9 +395,22 @@ def _compose_affine_summaries(
         raise TypeError("ordered KDA summary composition requires FP32 inputs")
     if state_updates.device != transitions.device:
         raise ValueError("ordered KDA summaries must be on the same device")
-    state = state_updates.new_zeros(state_updates.shape[1:])
-    indices = range(state_updates.shape[0] - 1, -1, -1) if reverse else range(state_updates.shape[0])
-    for index in indices:
+    num_ranks = state_updates.shape[0]
+    if num_ranks == 0:
+        return state_updates.new_zeros(state_updates.shape[1:])
+    if num_ranks == 1:
+        return state_updates[0].contiguous()
+    if (
+        use_sm90_kernel
+        and state_updates.is_cuda
+        and state_updates.shape[2:] == (128, 128)
+        and transitions.shape[2:] == (128, 128)
+        and torch.cuda.get_device_capability(state_updates.device)[0] == 9
+    ):
+        return _load_hopper_native_compose_op()(state_updates, transitions, reverse=reverse)
+    indices = range(num_ranks - 1, -1, -1) if reverse else range(num_ranks)
+    state = state_updates[indices[0]]
+    for index in indices[1:]:
         state = torch.matmul(state, transitions[index]) + state_updates[index]
     return state.contiguous()
 
@@ -495,6 +509,13 @@ def _load_hopper_native_summary_ops():
     return kda_summary_fwd_sm90, kda_summary_bwd_sm90
 
 
+@cache
+def _load_hopper_native_compose_op():
+    from cula.ops.kda.sm90.cp.compose import compose_affine_summaries_sm90
+
+    return compose_affine_summaries_sm90
+
+
 def _supports_hopper_native_summary(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -547,14 +568,41 @@ class _CudnnKdaCPHopperNative(torch.autograd.Function):
         summary_fwd, _ = _load_hopper_native_summary_ops()
 
         last_start = plan.last_boundary_start
-        h_last, transition_last = summary_fwd(
-            k[last_start:],
-            v[last_start:],
-            g[last_start:],
-            beta[last_start:],
-            allow_neg_eigval=options.allow_neg_eigval,
-            gate_domain=options.gate_domain,
-        )
+        single_span = last_start == 0 and plan.first_boundary_end == q.shape[0]
+        heads, value_dim, key_dim = v.shape[1], v.shape[-1], k.shape[-1]
+        if plan.post_num_ranks == 0:
+            # No downstream rank consumes this rank's forward summary (nor its
+            # backward transition M^T since reverse composition starts at G_end).
+            h_last = torch.zeros((heads, value_dim, key_dim), dtype=torch.float32, device=q.device)
+            transition_last = torch.zeros((heads, key_dim, key_dim), dtype=torch.float32, device=q.device)
+            saved_transition_first = q.new_empty(0)
+        elif plan.pre_num_ranks == 0 or not single_span:
+            # Leading rank of its last_sequence: forward composition starts at
+            # H_start (never multiplies by M_start) and backward never reuses it.
+            h_last, _ = summary_fwd(
+                k[last_start:],
+                v[last_start:],
+                g[last_start:],
+                beta[last_start:],
+                allow_neg_eigval=options.allow_neg_eigval,
+                gate_domain=options.gate_domain,
+                compute_transition=False,
+            )
+            transition_last = torch.zeros((heads, key_dim, key_dim), dtype=torch.float32, device=q.device)
+            saved_transition_first = q.new_empty(0)
+        else:
+            # Interior single-span pass-through rank: compute (H, M) and save M
+            # so backward can skip M^T via M_bwd = M_fwd^T.
+            h_last, transition_last = summary_fwd(
+                k[last_start:],
+                v[last_start:],
+                g[last_start:],
+                beta[last_start:],
+                allow_neg_eigval=options.allow_neg_eigval,
+                gate_domain=options.gate_domain,
+            )
+            assert transition_last is not None
+            saved_transition_first = transition_last
         _validate_local_boundary_summaries(h_last, transition_last)
         preceding_h, preceding_transition = _validate_boundary_summaries(
             boundary_transport.boundary_summaries(h_last, transition_last, plan=plan, group=group, reverse=False),
@@ -562,7 +610,7 @@ class _CudnnKdaCPHopperNative(torch.autograd.Function):
             transition_last,
             rows=plan.pre_num_ranks,
         )
-        incoming_state = _compose_affine_summaries(preceding_h, preceding_transition, reverse=False)
+        incoming_state = _compose_affine_summaries(preceding_h, preceding_transition, reverse=False, use_sm90_kernel=True)
         initial_state = incoming_state.new_zeros((plan.num_local_sequences, *incoming_state.shape))
         initial_state[0].copy_(incoming_state)
 
@@ -585,7 +633,17 @@ class _CudnnKdaCPHopperNative(torch.autograd.Function):
         ctx.group = group
         ctx.options = options
         ctx.boundary_transport = boundary_transport
-        ctx.save_for_backward(q, k, v, g, beta, cu_seqlens, incoming_state, state_checkpoints)
+        ctx.save_for_backward(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            cu_seqlens,
+            incoming_state,
+            saved_transition_first,
+            state_checkpoints,
+        )
         return output
 
     @staticmethod
@@ -593,7 +651,7 @@ class _CudnnKdaCPHopperNative(torch.autograd.Function):
     def backward(ctx, grad_output: torch.Tensor):
         _, kimi_delta_attention_bwd = _load_cudnn_kda_ops()
         _, summary_bwd = _load_hopper_native_summary_ops()
-        q, k, v, g, beta, cu_seqlens, incoming_state, state_checkpoints = ctx.saved_tensors
+        q, k, v, g, beta, cu_seqlens, incoming_state, saved_transition_first, state_checkpoints = ctx.saved_tensors
         plan = ctx.plan
         options = ctx.options
         _validate_ieee_fp32_composition(q.device)
@@ -603,16 +661,41 @@ class _CudnnKdaCPHopperNative(torch.autograd.Function):
         scale = options.scale if options.scale is not None else q.shape[-1] ** -0.5
 
         first_end = plan.first_boundary_end
-        g_local, transition_backward = summary_bwd(
-            q[:first_end],
-            k[:first_end],
-            g[:first_end],
-            beta[:first_end],
-            grad_output[:first_end],
-            scale=float(scale),
-            allow_neg_eigval=options.allow_neg_eigval,
-            gate_domain=options.gate_domain,
-        )
+        heads, value_dim, key_dim = v.shape[1], v.shape[-1], k.shape[-1]
+        if plan.pre_num_ranks == 0:
+            # No upstream rank consumes this rank's backward boundary summary.
+            g_local = torch.zeros((heads, value_dim, key_dim), dtype=torch.float32, device=q.device)
+            transition_backward = torch.zeros((heads, key_dim, key_dim), dtype=torch.float32, device=q.device)
+        elif saved_transition_first.numel():
+            # Interior single-span pass-through rank: reuse M^T = M_fwd^T.
+            g_local, _ = summary_bwd(
+                q[:first_end],
+                k[:first_end],
+                g[:first_end],
+                beta[:first_end],
+                grad_output[:first_end],
+                scale=float(scale),
+                allow_neg_eigval=options.allow_neg_eigval,
+                gate_domain=options.gate_domain,
+                compute_transition=False,
+            )
+            transition_backward = saved_transition_first.transpose(-1, -2).contiguous()
+        else:
+            # Trailing rank of its first_sequence (post_num_ranks == 0 or
+            # multi-document shard): reverse composition starts at G_end and
+            # never multiplies by M_end^T.
+            g_local, _ = summary_bwd(
+                q[:first_end],
+                k[:first_end],
+                g[:first_end],
+                beta[:first_end],
+                grad_output[:first_end],
+                scale=float(scale),
+                allow_neg_eigval=options.allow_neg_eigval,
+                gate_domain=options.gate_domain,
+                compute_transition=False,
+            )
+            transition_backward = torch.zeros((heads, key_dim, key_dim), dtype=torch.float32, device=q.device)
         _validate_local_boundary_summaries(g_local, transition_backward)
         following_h, following_transition = _validate_boundary_summaries(
             ctx.boundary_transport.boundary_summaries(g_local, transition_backward, plan=plan, group=ctx.group, reverse=True),
@@ -620,7 +703,7 @@ class _CudnnKdaCPHopperNative(torch.autograd.Function):
             transition_backward,
             rows=plan.post_num_ranks,
         )
-        outgoing_grad = _compose_affine_summaries(following_h, following_transition, reverse=True)
+        outgoing_grad = _compose_affine_summaries(following_h, following_transition, reverse=True, use_sm90_kernel=True)
         d_final_state = initial_state.new_zeros(initial_state.shape)
         d_final_state[-1].copy_(outgoing_grad)
 
@@ -747,7 +830,7 @@ class _CudnnKdaCPHopper(torch.autograd.Function):
             transition_backward,
             rows=plan.post_num_ranks,
         )
-        outgoing_grad = _compose_affine_summaries(following_h, following_transition, reverse=True)
+        outgoing_grad = _compose_affine_summaries(following_h, following_transition, reverse=True, use_sm90_kernel=True)
         d_final_state = initial_state.new_zeros(initial_state.shape)
         d_final_state[-1].copy_(outgoing_grad)
 

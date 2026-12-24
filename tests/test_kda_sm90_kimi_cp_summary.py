@@ -10,6 +10,7 @@ import math
 import pytest
 import torch
 
+from cula.ops.kda.sm90.cp import compose as sc
 from cula.ops.kda.sm90.cp import summary_bwd as sb
 from cula.ops.kda.sm90.cp import summary_fwd as sf
 
@@ -416,3 +417,114 @@ def test_sm90_kimi_cp_summaries_multistream_and_multigraph_isolation(ieee_fp32_m
     assert torch.equal(Ga_g, Ga_1) and torch.equal(MTa_g, MTa_1)
     assert torch.equal(Hb_g, Hb_ref) and torch.equal(Mb_g, Mb_ref)
     assert torch.equal(Gb_g, Gb_ref) and torch.equal(MTb_g, MTb_ref)
+
+
+@pytest.mark.sm90_only
+@pytest.mark.cula_fast
+@pytest.mark.parametrize("H", [4, 16, 32])
+def test_sm90_kimi_cp_compose_affine_summaries_matches_ieee_fp32(ieee_fp32_matmul, H):
+    """Fused persistent SM90 composer must match strict causal IEEE FP32 across R=0..63, Graph, and cache."""
+    del ieee_fp32_matmul
+    device = torch.device("cuda")
+    D = 128
+
+    def ref_compose(su: torch.Tensor, tr: torch.Tensor, reverse: bool) -> torch.Tensor:
+        r_cnt = su.shape[0]
+        if r_cnt == 0:
+            return su.new_zeros((H, D, D))
+        order = list(range(r_cnt - 1, -1, -1)) if reverse else list(range(r_cnt))
+        acc = su[order[0]].clone()
+        for idx in order[1:]:
+            acc = torch.matmul(acc, tr[idx]) + su[idx]
+        return acc
+
+    for R in (0, 1, 2, 3, 7, 15, 63):
+        torch.manual_seed(4200 + H * 31 + R)
+        su = torch.randn(R, H, D, D, device=device, dtype=torch.float32) * 0.1
+        tr = torch.randn(R, H, D, D, device=device, dtype=torch.float32) * 0.08
+        for reverse in (False, True):
+            got = sc.compose_affine_summaries_sm90(su, tr, reverse=reverse)
+            ref = ref_compose(su, tr, reverse=reverse)
+            assert got.dtype == torch.float32 and got.is_contiguous()
+            assert torch.isfinite(got).all()
+            if R > 0:
+                assert _rel_err(got, ref) < 1e-5
+            else:
+                assert torch.equal(got, ref)
+        if R == 2:
+            cache_len = len(sc._COMPOSE_CACHE)
+        elif R > 2:
+            assert len(sc._COMPOSE_CACHE) == cache_len
+
+    # CUDA Graph capture + bitwise determinism check at R=7
+    torch.manual_seed(5555 + H)
+    su_g = torch.randn(7, H, D, D, device=device, dtype=torch.float32) * 0.1
+    tr_g = torch.randn(7, H, D, D, device=device, dtype=torch.float32) * 0.08
+    eager_1 = sc.compose_affine_summaries_sm90(su_g, tr_g, reverse=False)
+    eager_2 = sc.compose_affine_summaries_sm90(su_g, tr_g, reverse=False)
+    assert torch.equal(eager_1, eager_2)
+
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        sc.compose_affine_summaries_sm90(su_g, tr_g, reverse=False)
+    torch.cuda.current_stream().wait_stream(s)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=s):
+        captured = sc.compose_affine_summaries_sm90(su_g, tr_g, reverse=False)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(captured, eager_1)
+
+
+@pytest.mark.sm90_only
+@pytest.mark.cula_fast
+@pytest.mark.parametrize("S", [1, 2, 3, 4])
+def test_sm90_kimi_cp_summaries_compute_transition_false_segments(ieee_fp32_matmul, S):
+    """compute_transition=False must match full forward/backward state updates across all S."""
+    del ieee_fp32_matmul
+    device = torch.device("cuda")
+    T, H, D = 2048 + 17 * S, 8, 128
+    torch.manual_seed(8100 + S)
+    q = torch.nn.functional.normalize(torch.randn(T, H, D, device=device), dim=-1).bfloat16()
+    k = torch.nn.functional.normalize(torch.randn(T, H, D, device=device), dim=-1).bfloat16()
+    v = torch.randn(T, H, D, device=device, dtype=torch.bfloat16) * 0.5
+    dO = torch.randn(T, H, D, device=device, dtype=torch.bfloat16) * 0.5
+    g = torch.full((T, H, D), -5e-4, device=device, dtype=torch.float32)
+    beta = torch.full((T, H), 0.05, device=device, dtype=torch.float32)
+
+    h_full, _ = sf.kda_summary_fwd_sm90(k, v, g, beta, num_segments=S, compute_transition=True)
+    h_fast, m_none = sf.kda_summary_fwd_sm90(k, v, g, beta, num_segments=S, compute_transition=False)
+    assert m_none is None
+    assert _rel_err(h_fast, h_full) < 1e-3
+
+    g_full, _ = sb.kda_summary_bwd_sm90(q, k, g, beta, dO, num_segments=S, compute_transition=True)
+    g_fast, mt_none = sb.kda_summary_bwd_sm90(q, k, g, beta, dO, num_segments=S, compute_transition=False)
+    assert mt_none is None
+    assert _rel_err(g_fast, g_full) < 1e-3
+
+
+@pytest.mark.sm90_only
+@pytest.mark.cula_fast
+def test_sm90_kimi_cp_summaries_multistrip_seed_parity(ieee_fp32_matmul):
+    """Multi-strip init_h / init_g seeding (> max strip tokens) must match full composition under weak decay."""
+    del ieee_fp32_matmul
+    device = torch.device("cuda")
+    T, H, D = 34000, 4, 128
+    torch.manual_seed(9400)
+    q = torch.nn.functional.normalize(torch.randn(T, H, D, device=device), dim=-1).bfloat16()
+    k = torch.nn.functional.normalize(torch.randn(T, H, D, device=device), dim=-1).bfloat16()
+    v = torch.randn(T, H, D, device=device, dtype=torch.bfloat16) * 0.5
+    dO = torch.randn(T, H, D, device=device, dtype=torch.bfloat16) * 0.5
+    g = torch.full((T, H, D), -1e-5, device=device, dtype=torch.float32)
+    beta = torch.full((T, H), 1e-3, device=device, dtype=torch.float32)
+
+    h_full, m_full = sf.kda_summary_fwd_sm90(k, v, g, beta, compute_transition=True)
+    h_fast, m_none = sf.kda_summary_fwd_sm90(k, v, g, beta, compute_transition=False)
+    assert m_none is None and m_full.norm().item() > 1.0
+    assert _rel_err(h_fast, h_full) < 1e-3
+
+    g_full, mt_full = sb.kda_summary_bwd_sm90(q, k, g, beta, dO, compute_transition=True)
+    g_fast, mt_none = sb.kda_summary_bwd_sm90(q, k, g, beta, dO, compute_transition=False)
+    assert mt_none is None and mt_full.norm().item() > 1.0
+    assert _rel_err(g_fast, g_full) < 1e-3

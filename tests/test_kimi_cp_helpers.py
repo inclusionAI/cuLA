@@ -399,12 +399,97 @@ def test_hopper_native_summary_autograd_avoids_state_probes_and_redundant_bwd(mo
     assert counts == {"summary_fwd": 1, "summary_bwd": 1, "attention": 1, "backward": 1}
     assert observed["fwd_span_len"] == plan.last_boundary_tokens
     assert observed["bwd_span_len"] == plan.first_boundary_tokens
-    assert observed["fwd_kwargs"] == {"allow_neg_eigval": True, "gate_domain": "log"}
-    assert observed["bwd_kwargs"] == {"scale": 0.5, "allow_neg_eigval": True, "gate_domain": "log"}
+    expected_fwd_kwargs = {"allow_neg_eigval": True, "gate_domain": "log"}
+    if multiple_documents:
+        expected_fwd_kwargs["compute_transition"] = False
+    assert observed["fwd_kwargs"] == expected_fwd_kwargs
+    expected_bwd_kwargs = {
+        "scale": 0.5,
+        "allow_neg_eigval": True,
+        "gate_domain": "log",
+        "compute_transition": False,
+    }
+    assert observed["bwd_kwargs"] == expected_bwd_kwargs
     assert observed["init_shape"] == (plan.num_local_sequences, heads, value_dim, key_dim)
     assert observed["d_final_shape"] == (plan.num_local_sequences, heads, value_dim, key_dim)
     assert observed["bwd_allow_neg"] is True
     assert len(grads) == 10
+
+
+@pytest.mark.parametrize(
+    "pre,post,exp_fwd,exp_bwd",
+    [
+        (0, 0, 0, 0),
+        (0, 2, 1, 0),
+        (2, 0, 0, 1),
+    ],
+)
+def test_hopper_native_summary_skips_dead_boundary_endpoints(monkeypatch, pre, post, exp_fwd, exp_bwd):
+    plan = _transport_plan(rank=1, pre=pre, post=post)
+    heads, key_dim, value_dim = 2, 4, 4
+    q = torch.zeros(4, heads, key_dim)
+    k = torch.zeros_like(q)
+    v = torch.zeros(4, heads, value_dim)
+    g = torch.zeros_like(q)
+    beta = torch.zeros(4, heads)
+    cu = torch.tensor(plan.local_cu_seqlens, dtype=torch.int32)
+    options = cp._KdaOptions(
+        scale=0.5,
+        use_qk_l2norm_in_kernel=False,
+        use_beta_sigmoid_in_kernel=False,
+        allow_neg_eigval=False,
+        safe_gate=False,
+        lower_bound=None,
+        gate_domain="log",
+        batch_invariant=True,
+        checkpoint_every_n_tokens=0,
+        plan_name="kda_hopper",
+        summary_plan_name=None,
+    )
+    counts = {"summary_fwd": 0, "summary_bwd": 0}
+
+    class Transport:
+        def boundary_summaries(self, h, transition, *, plan, group, reverse):
+            rows = plan.post_num_ranks if reverse else plan.pre_num_ranks
+            return h.unsqueeze(0).expand(rows, *h.shape).contiguous(), transition.unsqueeze(0).expand(
+                rows, *transition.shape
+            ).contiguous()
+
+    class Context:
+        def save_for_backward(self, *tensors):
+            self.saved_tensors = tensors
+
+    def fake_summary_fwd(k_span, v_span, g_span, beta_span, **kwargs):
+        counts["summary_fwd"] += 1
+        assert kwargs["compute_transition"] is False
+        return torch.ones(heads, value_dim, key_dim, dtype=torch.float32), None
+
+    def fake_summary_bwd(q_span, k_span, g_span, beta_span, do_span, **kwargs):
+        counts["summary_bwd"] += 1
+        assert kwargs["compute_transition"] is False
+        return torch.full((heads, value_dim, key_dim), 2.0, dtype=torch.float32), None
+
+    def fake_attention(q_in, k_in, v_in, g_in, beta_in, cu_in, **kwargs):
+        return torch.ones_like(v_in), torch.empty(0), torch.empty(0)
+
+    def fake_backward(do_in, q_in, k_in, v_in, g_in, beta_in, cu_in, scale, **kwargs):
+        return (
+            torch.ones_like(q_in),
+            torch.ones_like(k_in),
+            torch.ones_like(v_in),
+            torch.ones_like(g_in),
+            torch.ones_like(beta_in),
+            torch.empty(0),
+            torch.empty(0),
+            torch.empty(0),
+        )
+
+    monkeypatch.setattr(cp, "_load_cudnn_kda_ops", lambda: (fake_attention, fake_backward))
+    monkeypatch.setattr(cp, "_load_hopper_native_summary_ops", lambda: (fake_summary_fwd, fake_summary_bwd))
+    ctx = Context()
+    out = cp._CudnnKdaCPHopperNative.forward(ctx, q, k, v, g, beta, cu, plan, "cp", options, Transport())
+    cp._CudnnKdaCPHopperNative.backward(ctx, torch.ones_like(out))
+    assert counts == {"summary_fwd": exp_fwd, "summary_bwd": exp_bwd}
 
 
 def test_hopper_native_summary_support_guard_rejects_gva_and_bad_beta():

@@ -111,17 +111,21 @@ SM90 for standard canonical training shapes (`K = V = 128`, BF16 `q/k/v`, FP32
 `g`) and `frost-summary` on SM100 and newer:
 
 - **`hopper-native-summary` (SM90 default)**: Pure-Python CuTeDSL WGMMA
-  (`BT=64`) kernels (`cula/ops/kda/sm90/cp/summary_fwd.py` and
-  `summary_bwd.py`) compute FP32 `(H, M)` in one forward pass over the last
-  local boundary span and FP32 `(G, M^T)` in one reverse pass over the first
-  local boundary span. Both stages use 2-CTA/SM 8-warp K1 preprocessing (with
-  a single-pass fast path for standard decays and automatic overflow-free
-  fallback for extreme decays such as `g = -8.0`), Hopper asynchronous WGMMA
-  (`m64n128k16`/`m64n64k16`) with dynamic warpgroup register reallocation
-  (`32/240` regs), zero-transpose `K_SW128 <-> MN_SW128` SMEM duality,
-  persistent FP32 register accumulators, wave-aligned segment splitting with
-  bounded macro-strips for long spans, config-only `(device, H)` compile
-  caching, and CUDA Graph capture safety.
+  (`BT=64`) kernels (`cula/ops/kda/sm90/cp/summary_fwd.py`, `summary_bwd.py`,
+  and `compose.py`) compute FP32 `(H, M)` in one forward pass over the last
+  local boundary span, FP32 `(G, M^T)` in one reverse pass over the first local
+  boundary span, and fuse multi-rank causal IEEE-FP32 affine composition into a
+  single persistent kernel launch (`compose_affine_summaries_sm90`). Both
+  summary stages use 2-CTA/SM 8-warp K1 preprocessing (register-resident log2
+  prefix sum, single-pass fast path with asynchronous TMA workspace stores
+  overlapped with `L`/`M_qk^T` Tensor Core computation, and automatic
+  overflow-free fallback for extreme decays such as `g = -8.0`), dedicated
+  zero-spill Hopper WGMMA scans (`m64n128k16`/`m64n64k16`, dynamic `32/240`
+  warpgroup registers, zero-transpose `K_SW128 <-> MN_SW128` SMEM duality,
+  triple-buffered `STAGES=3` transition scans, and persistent FP32 register
+  accumulators), exact algebraic boundary-endpoint & transition-reuse pruning
+  (`compute_transition=False` with multi-strip `init_h`/`init_g` seeding),
+  config-only `(device, H)` compile caching, and CUDA Graph capture safety.
 - **`hopper-state-probe` (SM90 compatibility fallback)**: Evaluates zero and
   embedded-identity initial states through ordinary `kimi_delta_attention` and
   subtracts the two FP32 final states (`H + M - H`), plus a first-span

@@ -1,0 +1,378 @@
+# Copyright 2025-2026 Ant Group Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Hopper SM90 persistent IEEE-FP32 affine boundary summary composer.
+
+Computes the exact causal left-to-right (forward) or right-to-left (backward)
+composition of ``R`` dense FP32 boundary summaries:
+
+    S = state_updates[first]
+    for r in remaining_causal_order:
+        S = S @ transitions[r] + state_updates[r]
+
+Architecture (Hopper SM90, K=V=128, strictly IEEE FP32 ``FFMA``):
+  - Adaptive CTA tiling keyed by head count ``H``: ``BM = 64, 256 threads``
+    (2 CTAs/head, 64 CTAs at ``H = 32`` = 1 full wave on 78-SM H20) for
+    ``H >= 20``, and ``BM = 32, 128 threads`` (4 CTAs/head, 64 CTAs at
+    ``H = 16``) for ``H < 20``. Both shapes execute the same ``4 x 8`` FP32
+    outer-product micro-tile per thread with 2 warps/scheduler at ``BM = 64``.
+  - Transposed padded state ``sS_T[D, BM + 4]`` stays resident in SMEM across
+    all ``R`` ranks (zero HBM state round-trips, 16-byte aligned bank-conflict-
+    free ``LDS.128`` on both ``A`` and ``B``).
+  - Full-matrix ``128 x 128`` double-buffered TMA ``sM[2]`` + overlapped TMA
+    ``sH`` prefetch across ranks -> zero barriers inside the 128-K GEMM loop
+    and 100% TMA global memory traffic (G2S loads + S2G epilogue store).
+  - Strictly causal IEEE FP32 arithmetic (never TF32, no associative
+    re-ordering), config-only ``(device_index, H)`` compile cache, and
+    CUDA-Graph capture safe.
+"""
+
+from __future__ import annotations
+
+import cuda.bindings.driver as cuda_drv
+import cutlass
+import cutlass.cute as cute
+import cutlass.cute.nvgpu.cpasync as cpasync
+import torch
+from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
+
+from cula.ops.kda.sm90.cp.summary_fwd import _make_smem_allocator
+from cula.ops.kda.sm90.k2 import D, _get_current_custream
+
+_M_HALF = 64  # each 128x128 transition matrix loaded as two 64x128 TMA tiles
+_STAGES = 2  # full-matrix double buffering across ranks (2 x 64 KB = 128 KB)
+
+_COMPOSE_CACHE: dict[tuple[int, int], object] = {}
+_COMPOSE_CACHE_MAXSIZE = 64
+
+
+@cute.kernel
+def compose_affine_sm90_kernel(
+    tma_atom_m: cute.CopyAtom,
+    tma_tensor_m: cute.Tensor,
+    tma_atom_h: cute.CopyAtom,
+    tma_tensor_h: cute.Tensor,
+    tma_atom_out: cute.CopyAtom,
+    tma_tensor_out: cute.Tensor,
+    H: cutlass.Constexpr[int],
+    BM: cutlass.Constexpr[int],
+    num_ranks: cutlass.Int32,
+    reverse: cutlass.Int32,
+):
+    """Persistent IEEE-FP32 state composer: grid=(D // BM, H, 1), block=(BM * 4, 1, 1)."""
+    row_tile, head_idx, _ = cute.arch.block_idx()
+    tidx, _, _ = cute.arch.thread_idx()
+    warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
+
+    ty = tidx >> cutlass.Int32(4)  # 0..(BM/4 - 1) -> owns 4 rows: ty*4 + (0..3)
+    tx = tidx & cutlass.Int32(15)  # 0..15 -> owns 8 cols: tx*4 + (0..3) and 64 + tx*4 + (0..3)
+    m_lo = ty * cutlass.Int32(4)
+    n_lo = tx * cutlass.Int32(4)
+    n_hi = cutlass.Int32(64) + n_lo
+
+    smem = _make_smem_allocator()
+
+    # sS_T: [D, BM] padded stride BM + 4 (16-byte aligned for LDS.128, 0 bank conflicts).
+    # sM:   [D, D, 2] full transition matrices double-buffered across ranks (128 KB).
+    # sH:   [BM, D] staging buffer for state_updates[r] G2S and final out S2G (16-32 KB).
+    sST_stride: cutlass.Constexpr[int] = BM + 4
+
+    @cute.struct
+    class ComposeStorage:
+        buf_st: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, D * sST_stride], 128]
+        buf_m: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, D * D * _STAGES], 128]
+        buf_h: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, BM * D], 128]
+        bar_m: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, _STAGES], 16]
+        bar_h: cute.struct.Align[cute.struct.MemRange[cutlass.Int64, 1], 16]
+
+    storage = smem.allocate(ComposeStorage)
+    sS_T = storage.buf_st.get_tensor(cute.make_layout((D, BM), stride=(sST_stride, 1)))
+    sM = storage.buf_m.get_tensor(cute.make_layout((D, D, _STAGES), stride=(D, 1, D * D)))
+    sM_halves = storage.buf_m.get_tensor(cute.make_layout((_M_HALF, D, 2, _STAGES), stride=(D, 1, _M_HALF * D, D * D)))
+    sH = storage.buf_h.get_tensor(cute.make_layout((BM, D), stride=(D, 1)))
+    sMbarM_ptr = storage.bar_m.data_ptr()
+    sMbarH_ptr = storage.bar_h.data_ptr()
+
+    if warp_idx == 0:
+        with cute.arch.elect_one():
+            for s in cutlass.range_constexpr(_STAGES):
+                cute.arch.mbarrier_init(sMbarM_ptr + cutlass.Int32(s), cutlass.Int32(1))
+            cute.arch.mbarrier_init(sMbarH_ptr, cutlass.Int32(1))
+    cute.arch.mbarrier_init_fence()
+    cute.arch.barrier()
+
+    gSrc_m = cute.local_tile(tma_tensor_m, (_M_HALF, D), (None, None, None))
+    tMs, tMg = cpasync.tma_partition(
+        tma_atom_m, 0, cute.make_layout(1), cute.group_modes(sM_halves, 0, 2), cute.group_modes(gSrc_m, 0, 2)
+    )
+    gSrc_h = cute.local_tile(tma_tensor_h, (BM, D), (None, None, None))
+    tHs, tHg = cpasync.tma_partition(
+        tma_atom_h, 0, cute.make_layout(1), cute.group_modes(sH, 0, 2), cute.group_modes(gSrc_h, 0, 2)
+    )
+    gDst_out = cute.local_tile(tma_tensor_out, (BM, D), (None, None, None))
+    tOs, tOg = cpasync.tma_partition(
+        tma_atom_out, 0, cute.make_layout(1), cute.group_modes(sH, 0, 2), cute.group_modes(gDst_out, 0, 2)
+    )
+
+    TMA_M_BYTES: cutlass.Constexpr[int] = D * D * 4
+    TMA_H_BYTES: cutlass.Constexpr[int] = BM * D * 4
+
+    # Persistent 4 x 8 FP32 accumulator registers per thread.
+    acc = cute.make_rmem_tensor(cute.make_layout((4, 8), stride=(8, 1)), cutlass.Float32)
+    ra = cute.make_rmem_tensor(cute.make_layout((4,), stride=(1,)), cutlass.Float32)
+    rb = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), cutlass.Float32)
+
+    # Prologue: TMA-load state_updates[first_r] into sH, transpose into sS_T.
+    first_r = (num_ranks - cutlass.Int32(1)) if reverse != cutlass.Int32(0) else cutlass.Int32(0)
+    slot0 = first_r * cutlass.Int32(H) + head_idx
+    if warp_idx == 0:
+        with cute.arch.elect_one():
+            cute.arch.mbarrier_arrive_and_expect_tx(sMbarH_ptr, cutlass.Int32(TMA_H_BYTES))
+        cute.copy(tma_atom_h, tHg[(None, row_tile, cutlass.Int32(0), slot0)], tHs[(None,)], tma_bar_ptr=sMbarH_ptr)
+    cute.arch.mbarrier_wait(sMbarH_ptr, cutlass.Int32(0))
+    phase_h = cutlass.Int32(1)
+
+    for rm in cutlass.range_constexpr(4):
+        r_loc = m_lo + cutlass.Int32(rm)
+        for j in cutlass.range_constexpr(4):
+            sS_T[n_lo + cutlass.Int32(j), r_loc] = sH[r_loc, n_lo + cutlass.Int32(j)]
+            sS_T[n_hi + cutlass.Int32(j), r_loc] = sH[r_loc, n_hi + cutlass.Int32(j)]
+    cute.arch.barrier()
+
+    # Prefetch step = 0: M[r1] into sM[0] and state_updates[r1] into sH.
+    num_steps = num_ranks - cutlass.Int32(1)
+    r_first_step = (num_ranks - cutlass.Int32(2)) if reverse != cutlass.Int32(0) else cutlass.Int32(1)
+    slot_first = r_first_step * cutlass.Int32(H) + head_idx
+    if warp_idx == 0:
+        with cute.arch.elect_one():
+            cute.arch.mbarrier_arrive_and_expect_tx(sMbarM_ptr, cutlass.Int32(TMA_M_BYTES))
+            cute.arch.mbarrier_arrive_and_expect_tx(sMbarH_ptr, cutlass.Int32(TMA_H_BYTES))
+        cute.copy(
+            tma_atom_m,
+            tMg[(None, cutlass.Int32(0), cutlass.Int32(0), slot_first)],
+            tMs[(None, cutlass.Int32(0), cutlass.Int32(0))],
+            tma_bar_ptr=sMbarM_ptr,
+        )
+        cute.copy(
+            tma_atom_m,
+            tMg[(None, cutlass.Int32(1), cutlass.Int32(0), slot_first)],
+            tMs[(None, cutlass.Int32(1), cutlass.Int32(0))],
+            tma_bar_ptr=sMbarM_ptr,
+        )
+        cute.copy(
+            tma_atom_h,
+            tHg[(None, row_tile, cutlass.Int32(0), slot_first)],
+            tHs[(None,)],
+            tma_bar_ptr=sMbarH_ptr,
+        )
+
+    cur_s = cutlass.Int32(0)
+    phase_m = cutlass.Int32(0)
+
+    for step in cutlass.range(num_steps, unroll=1):
+        # 1. Load state_updates[r_idx] from sH into registers via coalesced LDS.128.
+        cute.arch.mbarrier_wait(sMbarH_ptr, phase_h)
+        phase_h = phase_h ^ cutlass.Int32(1)
+        for rm in cutlass.range_constexpr(4):
+            r_loc = m_lo + cutlass.Int32(rm)
+            for j in cutlass.range_constexpr(4):
+                acc[rm, j] = sH[r_loc, n_lo + cutlass.Int32(j)]
+                acc[rm, 4 + j] = sH[r_loc, n_hi + cutlass.Int32(j)]
+        # Guarantees all threads finished reading sH (current step) and sM[next_s] (previous step).
+        cute.arch.barrier()
+
+        # 2. Immediately prefetch next rank's full M and H into sM[next_s] and sH!
+        next_s = cutlass.Int32(1) - cur_s
+        if step + cutlass.Int32(1) < num_steps:
+            r_next = (num_ranks - cutlass.Int32(3) - step) if reverse != cutlass.Int32(0) else (step + cutlass.Int32(2))
+            slot_next = r_next * cutlass.Int32(H) + head_idx
+            if warp_idx == 0:
+                with cute.arch.elect_one():
+                    cute.arch.mbarrier_arrive_and_expect_tx(sMbarM_ptr + next_s, cutlass.Int32(TMA_M_BYTES))
+                    cute.arch.mbarrier_arrive_and_expect_tx(sMbarH_ptr, cutlass.Int32(TMA_H_BYTES))
+                cute.copy(
+                    tma_atom_m,
+                    tMg[(None, cutlass.Int32(0), cutlass.Int32(0), slot_next)],
+                    tMs[(None, cutlass.Int32(0), next_s)],
+                    tma_bar_ptr=sMbarM_ptr + next_s,
+                )
+                cute.copy(
+                    tma_atom_m,
+                    tMg[(None, cutlass.Int32(1), cutlass.Int32(0), slot_next)],
+                    tMs[(None, cutlass.Int32(1), next_s)],
+                    tma_bar_ptr=sMbarM_ptr + next_s,
+                )
+                cute.copy(
+                    tma_atom_h,
+                    tHg[(None, row_tile, cutlass.Int32(0), slot_next)],
+                    tHs[(None,)],
+                    tma_bar_ptr=sMbarH_ptr,
+                )
+
+        # 3. Wait for current rank's M[r_idx] and run uninterrupted 128-K IEEE-FP32 GEMM!
+        cute.arch.mbarrier_wait(sMbarM_ptr + cur_s, phase_m)
+
+        for k_outer in cutlass.range(0, D, 8, unroll=1):
+            for kk in cutlass.range_constexpr(8):
+                k_col = k_outer + cutlass.Int32(kk)
+                for j in cutlass.range_constexpr(4):
+                    ra[j] = sS_T[k_col, m_lo + cutlass.Int32(j)]
+                    rb[j] = sM[k_col, n_lo + cutlass.Int32(j), cur_s]
+                    rb[4 + j] = sM[k_col, n_hi + cutlass.Int32(j), cur_s]
+                for rm in cutlass.range_constexpr(4):
+                    a_val = ra[rm]
+                    for cn in cutlass.range_constexpr(8):
+                        acc[rm, cn] = a_val * rb[cn] + acc[rm, cn]
+
+        # 4. Update sS_T in-place for the next rank (zero HBM round-trips!).
+        cute.arch.barrier()
+        if step + cutlass.Int32(1) < num_steps:
+            for rm in cutlass.range_constexpr(4):
+                r_loc = m_lo + cutlass.Int32(rm)
+                for j in cutlass.range_constexpr(4):
+                    sS_T[n_lo + cutlass.Int32(j), r_loc] = acc[rm, j]
+                    sS_T[n_hi + cutlass.Int32(j), r_loc] = acc[rm, 4 + j]
+            cute.arch.barrier()
+
+        cur_s = next_s
+        if cur_s == cutlass.Int32(0):
+            phase_m = phase_m ^ cutlass.Int32(1)
+
+    # Epilogue: stage final acc [BM, D] directly into idle sH and TMA S2G store!
+    for rm in cutlass.range_constexpr(4):
+        r_loc = m_lo + cutlass.Int32(rm)
+        for j in cutlass.range_constexpr(4):
+            sH[r_loc, n_lo + cutlass.Int32(j)] = acc[rm, j]
+            sH[r_loc, n_hi + cutlass.Int32(j)] = acc[rm, 4 + j]
+    cute.arch.fence_view_async_shared()
+    cute.arch.barrier()
+    if warp_idx == 0:
+        cute.copy(tma_atom_out, tOs[(None,)], tOg[(None, row_tile, cutlass.Int32(0), head_idx)])
+        with cute.arch.elect_one():
+            cute.arch.cp_async_bulk_commit_group()
+            cute.arch.cp_async_bulk_wait_group(0, read=True)
+
+
+@cute.jit
+def run_compose_affine_sm90(
+    state_updates: cute.Tensor,
+    transitions: cute.Tensor,
+    out: cute.Tensor,
+    H: cutlass.Constexpr[int],
+    BM: cutlass.Constexpr[int],
+    num_ranks: cutlass.Int32,
+    reverse: cutlass.Int32,
+    stream: cuda_drv.CUstream,
+):
+    m_smem_layout = cute.make_layout((_M_HALF, D), stride=(D, 1))
+    m_view = cute.make_tensor(
+        transitions.iterator,
+        cute.make_layout((D, D, num_ranks * H), stride=(D, 1, D * D)),
+    )
+    tma_atom_m, tma_tensor_m = cpasync.make_tiled_tma_atom(
+        cpasync.CopyBulkTensorTileG2SOp(), m_view, m_smem_layout, (_M_HALF, D)
+    )
+
+    h_smem_layout = cute.make_layout((BM, D), stride=(D, 1))
+    h_view = cute.make_tensor(
+        state_updates.iterator,
+        cute.make_layout((D, D, num_ranks * H), stride=(D, 1, D * D)),
+    )
+    tma_atom_h, tma_tensor_h = cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), h_view, h_smem_layout, (BM, D))
+
+    out_view = cute.make_tensor(
+        out.iterator,
+        cute.make_layout((D, D, H), stride=(D, 1, D * D)),
+    )
+    tma_atom_out, tma_tensor_out = cpasync.make_tiled_tma_atom(
+        cpasync.CopyBulkTensorTileS2GOp(), out_view, h_smem_layout, (BM, D)
+    )
+
+    smem_bytes = 200 * 1024 if cutlass.const_expr(BM == 64) else 168 * 1024
+    compose_affine_sm90_kernel(
+        tma_atom_m,
+        tma_tensor_m,
+        tma_atom_h,
+        tma_tensor_h,
+        tma_atom_out,
+        tma_tensor_out,
+        H,
+        BM,
+        num_ranks,
+        reverse,
+    ).launch(
+        grid=(D // BM, H, 1),
+        block=[BM * 4, 1, 1],
+        smem=smem_bytes,
+        stream=stream,
+    )
+
+
+def _compile_compose_sm90(H: int):
+    sym_in = cute.sym_int()
+    sym_out = cute.sym_int()
+    bm = 64 if H >= 20 else 32
+    return cute.compile(
+        run_compose_affine_sm90,
+        make_fake_compact_tensor(cutlass.Float32, (sym_in,), assumed_align=16),
+        make_fake_compact_tensor(cutlass.Float32, (sym_in,), assumed_align=16),
+        make_fake_compact_tensor(cutlass.Float32, (sym_out,), assumed_align=16),
+        H,
+        bm,
+        cutlass.Int32(2),
+        cutlass.Int32(0),
+        make_fake_stream(),
+        options="--enable-tvm-ffi --opt-level=3",
+    )
+
+
+def _get_compiled_compose(device_index: int, H: int):
+    key = (device_index, H)
+    cached = _COMPOSE_CACHE.get(key)
+    if cached is None:
+        if len(_COMPOSE_CACHE) >= _COMPOSE_CACHE_MAXSIZE:
+            _COMPOSE_CACHE.pop(next(iter(_COMPOSE_CACHE)))
+        cached = _compile_compose_sm90(H)
+        _COMPOSE_CACHE[key] = cached
+    return cached
+
+
+def compose_affine_summaries_sm90(
+    state_updates: torch.Tensor,
+    transitions: torch.Tensor,
+    *,
+    reverse: bool,
+) -> torch.Tensor:
+    """Fuse strict causal IEEE-FP32 affine composition on Hopper SM90.
+
+    Expects contiguous CUDA FP32 tensors with shapes ``[R, H, 128, 128]``.
+    """
+    if state_updates.ndim != 4 or transitions.ndim != 4:
+        raise ValueError("compose_affine_summaries_sm90 expects [R, H, 128, 128] tensors")
+    R, H, V_dim, K_dim = state_updates.shape
+    if V_dim != D or K_dim != D or transitions.shape != (R, H, D, D):
+        raise ValueError(
+            f"compose_affine_summaries_sm90 requires [R, H, {D}, {D}] tensors; "
+            f"got state_updates={tuple(state_updates.shape)}, transitions={tuple(transitions.shape)}"
+        )
+    if not (state_updates.is_cuda and transitions.is_cuda):
+        raise TypeError("compose_affine_summaries_sm90 requires CUDA tensors")
+    if state_updates.device != transitions.device:
+        raise ValueError("state_updates and transitions must be on the same CUDA device")
+    if state_updates.dtype != torch.float32 or transitions.dtype != torch.float32:
+        raise TypeError("compose_affine_summaries_sm90 requires float32 tensors")
+    if R == 0:
+        return state_updates.new_zeros((H, D, D))
+    if R == 1:
+        return state_updates[0].contiguous()
+
+    su_c = state_updates.contiguous()
+    tr_c = transitions.contiguous()
+    device = su_c.device
+    out = torch.empty((H, D, D), dtype=torch.float32, device=device)
+    dev_idx = device.index if device.index is not None else 0
+    with torch.cuda.device(device):
+        fn = _get_compiled_compose(dev_idx, H)
+        stream = _get_current_custream(device)
+        fn(su_c.reshape(-1), tr_c.reshape(-1), out.reshape(-1), R, 1 if reverse else 0, stream)
+    return out
