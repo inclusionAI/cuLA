@@ -302,26 +302,26 @@ class ChunkKdaBwdWyDqkgFusedSM90:
     @cute.jit
     def __call__(
         self,
-        do_in: cute.Tensor,  # [B, T, H, V] bf16
-        h_in: cute.Tensor,  # [B, NT, H, K, V] bf16
-        vnew_in: cute.Tensor,  # [B, T, H, V] bf16
-        dh_in: cute.Tensor,  # [B, NT, H, K, V] bf16
-        g_in: cute.Tensor,  # [B, T, H, K] fp32 — gating
+        do_in: cute.Tensor,  # [B, T, HV, V] bf16
+        h_in: cute.Tensor,  # [B, NT, HV, K, V] bf16
+        vnew_in: cute.Tensor,  # [B, T, HV, V] bf16
+        dh_in: cute.Tensor,  # [B, NT, HV, K, V] bf16
+        g_in: cute.Tensor,  # [B, T, HV, K] fp32 — gating
         q_in: cute.Tensor,  # [B, T, H, K] bf16 — query (for dg)
         k_in: cute.Tensor,  # [B, T, H, K] bf16 — key (for kg)
-        dq_in: cute.Tensor,  # [B, T, H, K] fp32
-        dk_in: cute.Tensor,  # [B, T, H, K] fp32
-        dg_in: cute.Tensor,  # [B, T, H, K] fp32
-        dv_in: cute.Tensor,  # [B, T, H, V] bf16
-        v_in: cute.Tensor,  # [B, T, H, V] bf16
-        A_in: cute.Tensor,  # [B, T, H, BT] bf16 — intra-chunk attn
-        dA_out: cute.Tensor,  # [B, T, H, BT] fp32
-        dv2_out: cute.Tensor,  # [B, T, H, V] bf16
-        db_out: cute.Tensor,  # [B, T, H] fp32 — gradient of beta
-        beta_in: cute.Tensor,  # [B, T, H] fp32/bf16 — per-token decay scalar
+        dq_in: cute.Tensor,  # [B, T, HV, K] fp32
+        dk_in: cute.Tensor,  # [B, T, HV, K] fp32
+        dg_in: cute.Tensor,  # [B, T, HV, K] fp32
+        dv_in: cute.Tensor,  # [B, T, HV, V] bf16
+        v_in: cute.Tensor,  # [B, T, HV, V] bf16
+        A_in: cute.Tensor,  # [B, T, HV, BT] bf16 — intra-chunk attn
+        dA_out: cute.Tensor,  # [B, T, HV, BT] fp32
+        dv2_out: cute.Tensor,  # [B, T, HV, V] bf16
+        db_out: cute.Tensor,  # [B, T, HV] fp32 — gradient of beta
+        beta_in: cute.Tensor,  # [B, T, HV] fp32/bf16 — per-token decay scalar
         cu_seqlens_in: cute.Tensor,  # [N+1] int32
         chunk_indices_in: cute.Tensor,  # [NT, 2] int32
-        problem_size: tuple[Int32, Int32, Int32, Int32, Int32],
+        problem_size: tuple[Int32, Int32, Int32, Int32, Int32, Int32],
         total_nt: Int32,
         stream,
     ):
@@ -343,27 +343,27 @@ class ChunkKdaBwdWyDqkgFusedSM90:
         db_ptr = db_out.iterator
         beta_ptr = beta_in.iterator
 
-        B, T, H, K, V = problem_size
+        B, T, H, HV, K, V = problem_size
         BT, BV = self.BT, self.BV
         data_B = Int32(1)
         NT = total_nt
 
         # ===================== GMEM layouts =====================
         tv_layout = cute.make_layout(
-            (T, V, (H, data_B)),
-            stride=(H * V, 1, (V, T * H * V)),
+            (T, V, (HV, data_B)),
+            stride=(HV * V, 1, (V, T * HV * V)),
         )
         do = cute.make_tensor(do_ptr, tv_layout)
         vnew = cute.make_tensor(vnew_ptr, tv_layout)
 
         h_layout = cute.make_layout(
-            (K, V, (NT, H)),
-            stride=(V, 1, (H * K * V, K * V)),
+            (K, V, (NT, HV)),
+            stride=(V, 1, (HV * K * V, K * V)),
         )
         h = cute.make_tensor(h_ptr, h_layout)
         dh = cute.make_tensor(dh_ptr, h_layout)
 
-        # q layout: bf16 [B, T, H, K] — query for dg computation
+        # q/k layout: bf16 [B, T, H, K] (H may be smaller than HV under GVA)
         q_tk_layout = cute.make_layout(
             (T, K, (H, data_B)),
             stride=(H * K, 1, (K, T * H * K)),
@@ -373,16 +373,16 @@ class ChunkKdaBwdWyDqkgFusedSM90:
         # k layout: bf16 [B, T, H, K] — key for kg computation
         k = cute.make_tensor(k_ptr, q_tk_layout)
 
-        # g layout: fp32 [B, T, H, K] — same shape as dq
+        # g layout: fp32 [B, T, HV, K] — same shape as dq
         g_tk_layout = cute.make_layout(
-            (T, K, (H, data_B)),
-            stride=(H * K, 1, (K, T * H * K)),
+            (T, K, (HV, data_B)),
+            stride=(HV * K, 1, (K, T * HV * K)),
         )
         g = cute.make_tensor(g_ptr, g_tk_layout)
 
         dqk_layout = cute.make_layout(
-            (T, K, (H, data_B)),
-            stride=(H * K, 1, (K, T * H * K)),
+            (T, K, (HV, data_B)),
+            stride=(HV * K, 1, (K, T * HV * K)),
         )
         dq = cute.make_tensor(dq_ptr, dqk_layout)
         dk = cute.make_tensor(dk_ptr, dqk_layout)
@@ -393,32 +393,32 @@ class ChunkKdaBwdWyDqkgFusedSM90:
 
         # A^T: transposed GMEM view (BT, T) — first dim contiguous
         a_t_layout = cute.make_layout(
-            (BT, T, (H, data_B)),
-            stride=(1, H * BT, (BT, T * H * BT)),
+            (BT, T, (HV, data_B)),
+            stride=(1, HV * BT, (BT, T * HV * BT)),
         )
         A_attn = cute.make_tensor(A_ptr, a_t_layout)
 
         dA_layout = cute.make_layout(
-            (T, BT, (H, data_B)),
-            stride=(H * BT, 1, (BT, T * H * BT)),
+            (T, BT, (HV, data_B)),
+            stride=(HV * BT, 1, (BT, T * HV * BT)),
         )
         dA = cute.make_tensor(dA_ptr, dA_layout)
 
-        # dv2: bf16 [B, T, H, V] — same layout as do/vnew
+        # dv2: bf16 [B, T, HV, V] — same layout as do/vnew
         dv2_layout = cute.make_layout(
-            (T, V, (H, data_B)),
-            stride=(H * V, 1, (V, T * H * V)),
+            (T, V, (HV, data_B)),
+            stride=(HV * V, 1, (V, T * HV * V)),
         )
         dv2 = cute.make_tensor(dv2_ptr, dv2_layout)
 
-        # beta: fp32 [B, T, H] — per-token decay scalar (no K dim)
+        # beta: fp32 [B, T, HV] — per-token decay scalar (no K dim)
         beta_layout = cute.make_layout(
-            (T, (H, data_B)),
-            stride=(H, (1, T * H)),
+            (T, (HV, data_B)),
+            stride=(HV, (1, T * HV)),
         )
         beta_gmem = cute.make_tensor(beta_ptr, beta_layout)
 
-        # db: fp32 [B, T, H] — gradient of beta (same layout as beta)
+        # db: fp32 [B, T, HV] — gradient of beta (same layout as beta)
         db_gmem = cute.make_tensor(db_ptr, beta_layout)
 
         # ===================== TiledMMA =====================
@@ -940,7 +940,7 @@ class ChunkKdaBwdWyDqkgFusedSM90:
             cute.make_layout((NT, 2), stride=(2, 1)),
         )
 
-        grid = self._compute_grid(B, T, H, total_nt=NT)
+        grid = self._compute_grid(B, T, HV, total_nt=NT)
 
         self._kernel(
             vloop_tiled_mma,
@@ -1349,10 +1349,11 @@ class ChunkKdaBwdWyDqkgFusedSM90:
         dg_smem_layout_write_staged: cute.ComposedLayout,
         cu_seqlens: cute.Tensor,
         chunk_indices: cute.Tensor,
-        problem_size: tuple[Int32, Int32, Int32, Int32, Int32],
+        problem_size: tuple[Int32, Int32, Int32, Int32, Int32, Int32],
         NT: Int32,
     ):
-        B, T, H, K, V = problem_size
+        B, T, H, HV, K, V = problem_size
+        gva_ratio = HV // H
         BT, BV = self.BT, self.BV
 
         block_idx_x = cute.arch.block_idx()[0]
@@ -1360,7 +1361,7 @@ class ChunkKdaBwdWyDqkgFusedSM90:
         tidx, _, _ = cute.arch.thread_idx()
         warp_idx = cute.arch.make_warp_uniform(cute.arch.warp_idx())
 
-        total_work_units = NT * H
+        total_work_units = NT * HV
         num_iters = (total_work_units - block_idx_x + grid_dim_x - 1) // grid_dim_x
 
         # Warp assignment: WG0 warps 0-3 = DMA, WG1 warps 4-7 = MMA
@@ -1589,8 +1590,8 @@ class ChunkKdaBwdWyDqkgFusedSM90:
 
                 for wu_iter in cutlass.range(0, num_iters, unroll=0):
                     work_idx = block_idx_x + wu_iter * grid_dim_x
-                    i_t = work_idx // H
-                    head_idx = work_idx % H
+                    i_t = work_idx // HV
+                    head_idx = work_idx % HV
                     batch_idx = chunk_indices[(i_t, 0)]
                     tile_idx = chunk_indices[(i_t, 1)]
                     seq_tok_offset = cu_seqlens[(batch_idx,)]
@@ -1705,13 +1706,14 @@ class ChunkKdaBwdWyDqkgFusedSM90:
                         load_g_ps.advance()
 
                         # ── Load q (BT, BK) bf16 per k_iter ──
+                        qk_head_idx = head_idx // gva_ratio
                         gQ = cute.local_tile(
                             cute.domain_offset(
                                 (seq_tok_offset, Int32(0), (Int32(0), Int32(0))),
                                 tma_tensor_q,
                             ),
                             (BT, BK),
-                            (tile_idx, k_iter, (head_idx, Int32(0))),
+                            (tile_idx, k_iter, (qk_head_idx, Int32(0))),
                         )
                         gQ_for_tma = cute.zipped_divide(gQ, self.g_tma_tile)
                         sQ_for_tma = cute.zipped_divide(sQ, self.g_tma_tile)
@@ -1740,7 +1742,7 @@ class ChunkKdaBwdWyDqkgFusedSM90:
                                 tma_tensor_k,
                             ),
                             (BT, BK),
-                            (tile_idx, k_iter, (head_idx, Int32(0))),
+                            (tile_idx, k_iter, (qk_head_idx, Int32(0))),
                         )
                         gK_for_tma = cute.zipped_divide(gK, self.g_tma_tile)
                         sK_for_tma = cute.zipped_divide(sK, self.g_tma_tile)
@@ -1952,8 +1954,8 @@ class ChunkKdaBwdWyDqkgFusedSM90:
 
                 for wu_iter in cutlass.range(0, num_iters, unroll=0):
                     work_idx = block_idx_x + wu_iter * grid_dim_x
-                    i_t = work_idx // H
-                    head_idx = work_idx % H
+                    i_t = work_idx // HV
+                    head_idx = work_idx % HV
                     batch_idx = chunk_indices[(i_t, 0)]
                     tile_idx = chunk_indices[(i_t, 1)]
                     seq_tok_offset = cu_seqlens[(batch_idx,)]
@@ -2007,7 +2009,7 @@ class ChunkKdaBwdWyDqkgFusedSM90:
                                     tOrEpi_bf16,
                                     dv2_gmem.iterator,
                                     chunk_row_base,
-                                    H * V,
+                                    HV * V,
                                     head_idx,
                                     V,
                                     gmem_col_base,
@@ -2065,7 +2067,7 @@ class ChunkKdaBwdWyDqkgFusedSM90:
                                     tOrEpi_f32,
                                     dq_gmem.iterator,
                                     chunk_row_base,
-                                    H * K,
+                                    HV * K,
                                     head_idx,
                                     K,
                                     gmem_col_base,
@@ -2119,7 +2121,7 @@ class ChunkKdaBwdWyDqkgFusedSM90:
                                     tOrEpi_f32,
                                     dk_gmem.iterator,
                                     chunk_row_base,
-                                    H * K,
+                                    HV * K,
                                     head_idx,
                                     K,
                                     gmem_col_base,
@@ -2172,7 +2174,7 @@ class ChunkKdaBwdWyDqkgFusedSM90:
                                 tOrEpi_f32,
                                 dA_gmem.iterator,
                                 chunk_row_base,
-                                H * Int32(BT),
+                                HV * Int32(BT),
                                 head_idx,
                                 Int32(BT),
                                 gmem_col_base,
@@ -2200,8 +2202,8 @@ class ChunkKdaBwdWyDqkgFusedSM90:
 
                 for wu_iter in cutlass.range(0, num_iters, unroll=0):
                     work_idx = block_idx_x + wu_iter * grid_dim_x
-                    i_t = work_idx // H
-                    head_idx = work_idx % H
+                    i_t = work_idx // HV
+                    head_idx = work_idx % HV
                     batch_idx = chunk_indices[(i_t, 0)]
                     tile_idx = chunk_indices[(i_t, 1)]
                     seq_tok_offset = cu_seqlens[(batch_idx,)]
@@ -2304,8 +2306,8 @@ class ChunkKdaBwdWyDqkgFusedSM90:
 
                 for wu_iter in cutlass.range(0, num_iters, unroll=0):
                     work_idx = block_idx_x + wu_iter * grid_dim_x
-                    i_t = work_idx // H
-                    head_idx = work_idx % H
+                    i_t = work_idx // HV
+                    head_idx = work_idx % HV
                     batch_idx = chunk_indices[(i_t, 0)]
                     tile_idx = chunk_indices[(i_t, 1)]
                     seq_tok_offset = cu_seqlens[(batch_idx,)]
@@ -2375,7 +2377,7 @@ class ChunkKdaBwdWyDqkgFusedSM90:
                                     tOrDg_f32,
                                     dg_gmem.iterator,
                                     chunk_row_base,
-                                    H * K,
+                                    HV * K,
                                     head_idx,
                                     K,
                                     gmem_col_base,
@@ -2422,7 +2424,7 @@ class ChunkKdaBwdWyDqkgFusedSM90:
                                         col_low = (tidx_in_warp % Int32(8)) * Int32(4)
                                         gmem_addr = (
                                             dg_gmem.iterator
-                                            + (chunk_row_base + row) * H * K
+                                            + (chunk_row_base + row) * HV * K
                                             + head_idx * K
                                             + gmem_col_base
                                             + col_low
@@ -2688,8 +2690,8 @@ class ChunkKdaBwdWyDqkgFusedSM90:
 
             for wu_iter in cutlass.range(0, num_iters, unroll=0):
                 work_idx = block_idx_x + wu_iter * grid_dim_x
-                i_t = work_idx // H
-                head_idx = work_idx % H
+                i_t = work_idx // HV
+                head_idx = work_idx % HV
                 batch_idx = chunk_indices[(i_t, 0)]
                 tile_idx = chunk_indices[(i_t, 1)]
                 seq_tok_offset = cu_seqlens[(batch_idx,)]
@@ -3426,25 +3428,26 @@ _bwd_wy_kernel_cache: dict = {}
 
 def _compile_bwd_wy_variant(
     H: int,
+    HV: int,
     K: int,
     V: int,
     scale: float,
     chunk_size: int,
-    beta_dtype: type[cutlass.Numeric],
+    beta_dtype,
     use_fast_math: bool,
     bk: int = 32,
     bv: int = 64,
     min_occupancy: int = 2,
 ):
     kernel_obj = ChunkKdaBwdWyDqkgFusedSM90(
-        chunk_size=chunk_size,
         head_dim_k=K,
         head_dim_v=V,
+        chunk_size=chunk_size,
         scale=scale,
+        min_occupancy=min_occupancy,
         use_fast_math=use_fast_math,
         bk=bk,
         bv=bv,
-        min_occupancy=min_occupancy,
     )
 
     sym_b = cute.sym_int()
@@ -3452,42 +3455,42 @@ def _compile_bwd_wy_variant(
     sym_cu = cute.sym_int()
     sym_ci = cute.sym_int()
 
-    do_fake = make_fake_compact_tensor(cutlass.BFloat16, (1, sym_b, H, V), stride_order=(3, 2, 1, 0), assumed_align=128)
+    do_fake = make_fake_compact_tensor(cutlass.BFloat16, (1, sym_b, HV, V), stride_order=(3, 2, 1, 0), assumed_align=128)
     h_fake = make_fake_compact_tensor(
         cutlass.BFloat16,
-        (1, sym_nt, H, K, V),
+        (1, sym_nt, HV, K, V),
         stride_order=(4, 3, 2, 1, 0),
         assumed_align=128,
     )
-    vnew_fake = make_fake_compact_tensor(cutlass.BFloat16, (1, sym_b, H, V), stride_order=(3, 2, 1, 0), assumed_align=128)
+    vnew_fake = make_fake_compact_tensor(cutlass.BFloat16, (1, sym_b, HV, V), stride_order=(3, 2, 1, 0), assumed_align=128)
     dh_fake = make_fake_compact_tensor(
         cutlass.BFloat16,
-        (1, sym_nt, H, K, V),
+        (1, sym_nt, HV, K, V),
         stride_order=(4, 3, 2, 1, 0),
         assumed_align=128,
     )
-    dq_fake = make_fake_compact_tensor(cutlass.Float32, (1, sym_b, H, K), stride_order=(3, 2, 1, 0), assumed_align=128)
-    dk_fake = make_fake_compact_tensor(cutlass.Float32, (1, sym_b, H, K), stride_order=(3, 2, 1, 0), assumed_align=128)
+    dq_fake = make_fake_compact_tensor(cutlass.Float32, (1, sym_b, HV, K), stride_order=(3, 2, 1, 0), assumed_align=128)
+    dk_fake = make_fake_compact_tensor(cutlass.Float32, (1, sym_b, HV, K), stride_order=(3, 2, 1, 0), assumed_align=128)
     cu_fake = make_fake_compact_tensor(cutlass.Int32, (sym_cu,), assumed_align=128)
     ci_fake = make_fake_compact_tensor(cutlass.Int32, (sym_ci, 2), stride_order=(1, 0), assumed_align=128)
     stream_fake = make_fake_stream(use_tvm_ffi_env_stream=True)
 
-    g_fake = make_fake_compact_tensor(cutlass.Float32, (1, sym_b, H, K), stride_order=(3, 2, 1, 0), assumed_align=128)
+    g_fake = make_fake_compact_tensor(cutlass.Float32, (1, sym_b, HV, K), stride_order=(3, 2, 1, 0), assumed_align=128)
     q_fake = make_fake_compact_tensor(cutlass.BFloat16, (1, sym_b, H, K), stride_order=(3, 2, 1, 0), assumed_align=128)
     k_fake = make_fake_compact_tensor(cutlass.BFloat16, (1, sym_b, H, K), stride_order=(3, 2, 1, 0), assumed_align=128)
-    dv_fake = make_fake_compact_tensor(cutlass.BFloat16, (1, sym_b, H, V), stride_order=(3, 2, 1, 0), assumed_align=128)
-    v_fake = make_fake_compact_tensor(cutlass.BFloat16, (1, sym_b, H, V), stride_order=(3, 2, 1, 0), assumed_align=128)
+    dv_fake = make_fake_compact_tensor(cutlass.BFloat16, (1, sym_b, HV, V), stride_order=(3, 2, 1, 0), assumed_align=128)
+    v_fake = make_fake_compact_tensor(cutlass.BFloat16, (1, sym_b, HV, V), stride_order=(3, 2, 1, 0), assumed_align=128)
     A_fake = make_fake_compact_tensor(
-        cutlass.BFloat16, (1, sym_b, H, chunk_size), stride_order=(3, 2, 1, 0), assumed_align=128
+        cutlass.BFloat16, (1, sym_b, HV, chunk_size), stride_order=(3, 2, 1, 0), assumed_align=128
     )
     dA_fake = make_fake_compact_tensor(
-        cutlass.Float32, (1, sym_b, H, chunk_size), stride_order=(3, 2, 1, 0), assumed_align=128
+        cutlass.Float32, (1, sym_b, HV, chunk_size), stride_order=(3, 2, 1, 0), assumed_align=128
     )
-    dv2_fake = make_fake_compact_tensor(cutlass.BFloat16, (1, sym_b, H, V), stride_order=(3, 2, 1, 0), assumed_align=128)
-    db_fake = make_fake_compact_tensor(cutlass.Float32, (1, sym_b, H), stride_order=(2, 1, 0), assumed_align=128)
-    beta_fake = make_fake_compact_tensor(beta_dtype, (1, sym_b, H), stride_order=(2, 1, 0), assumed_align=128)
+    dv2_fake = make_fake_compact_tensor(cutlass.BFloat16, (1, sym_b, HV, V), stride_order=(3, 2, 1, 0), assumed_align=128)
+    db_fake = make_fake_compact_tensor(cutlass.Float32, (1, sym_b, HV), stride_order=(2, 1, 0), assumed_align=128)
+    beta_fake = make_fake_compact_tensor(beta_dtype, (1, sym_b, HV), stride_order=(2, 1, 0), assumed_align=128)
 
-    dg_fake = make_fake_compact_tensor(cutlass.Float32, (1, sym_b, H, K), stride_order=(3, 2, 1, 0), assumed_align=128)
+    dg_fake = make_fake_compact_tensor(cutlass.Float32, (1, sym_b, HV, K), stride_order=(3, 2, 1, 0), assumed_align=128)
     compiled_fn = cute.compile(
         kernel_obj,
         do_fake,
@@ -3509,7 +3512,7 @@ def _compile_bwd_wy_variant(
         beta_fake,
         cu_fake,
         ci_fake,
-        (Int32(1), Int32(1), Int32(H), Int32(K), Int32(V)),
+        (Int32(1), Int32(1), Int32(H), Int32(HV), Int32(K), Int32(V)),
         Int32(1),
         stream_fake,
         options=COMPILE_OPTIONS,
@@ -3519,6 +3522,7 @@ def _compile_bwd_wy_variant(
 
 def _get_compiled_bwd_wy(
     H: int,
+    HV: int,
     K: int,
     V: int,
     scale: float,
@@ -3530,10 +3534,11 @@ def _get_compiled_bwd_wy(
     device: torch.device | None = None,
 ):
     device_index = device.index if (device is not None and device.index is not None) else 0
-    key = (device_index, H, K, V, scale, chunk_size, beta_dtype, USE_FAST_MATH, bk, bv, min_occupancy)
+    key = (device_index, H, HV, K, V, scale, chunk_size, beta_dtype, USE_FAST_MATH, bk, bv, min_occupancy)
     if key not in _bwd_wy_kernel_cache:
         _bwd_wy_kernel_cache[key] = _compile_bwd_wy_variant(
             H,
+            HV,
             K,
             V,
             scale,
@@ -3575,6 +3580,8 @@ def chunk_kda_bwd_wy_dqkg_fused(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """SM90 wrapper for the WY dq+kg fused backward kernel.
 
+    Supports both MHA (HV == H) and grouped-value attention (HV > H, HV % H == 0).
+
     Returns:
         (dq, dk, dv, db, dg, dA), matching FLA's output order.
     """
@@ -3582,7 +3589,11 @@ def chunk_kda_bwd_wy_dqkg_fused(
     from cula.utils import prepare_uniform_cu_seqlens
 
     B, T, H, K = q.shape
-    V = v.shape[-1]
+    HV, V = v.shape[2], v.shape[3]
+    if k.shape != q.shape:
+        raise ValueError(f"k shape {tuple(k.shape)} must match q shape {tuple(q.shape)}")
+    if HV < H or HV % H != 0:
+        raise ValueError(f"HV ({HV}) must be >= H ({H}) and divisible by H")
     BT = chunk_size
     device = q.device
 
@@ -3606,31 +3617,31 @@ def chunk_kda_bwd_wy_dqkg_fused(
     T_total = B * T
     num_seqs = cu_seqlens.shape[0] - 1
     total_nt_val = chunk_indices.shape[0]
-    ps = (Int32(num_seqs), Int32(T_total), Int32(H), Int32(K), Int32(V))
+    ps = (Int32(num_seqs), Int32(T_total), Int32(H), Int32(HV), Int32(K), Int32(V))
 
-    dq = torch.empty(1, T_total, H, K, dtype=torch.float32, device=device)
-    dk = torch.empty(1, T_total, H, K, dtype=torch.float32, device=device)
-    dv_out = torch.empty(1, T_total, H, V, dtype=torch.bfloat16, device=device)
-    db = torch.empty(1, T_total, H, dtype=torch.float32, device=device)
-    dg = torch.empty(1, T_total, H, K, dtype=torch.float32, device=device)
-    dA = torch.empty(1, T_total, H, BT, dtype=torch.float32, device=device)
+    dq = torch.empty(1, T_total, HV, K, dtype=torch.float32, device=device)
+    dk = torch.empty(1, T_total, HV, K, dtype=torch.float32, device=device)
+    dv_out = torch.empty(1, T_total, HV, V, dtype=torch.bfloat16, device=device)
+    db = torch.empty(1, T_total, HV, dtype=torch.float32, device=device)
+    dg = torch.empty(1, T_total, HV, K, dtype=torch.float32, device=device)
+    dA = torch.empty(1, T_total, HV, BT, dtype=torch.float32, device=device)
 
     if B != 1:
-        do = do.reshape(1, T_total, H, V)
-        h = h.reshape(1, total_nt_val, H, K, V)
-        g = g.reshape(1, T_total, H, K)
+        do = do.reshape(1, T_total, HV, V)
+        h = h.reshape(1, total_nt_val, HV, K, V)
+        g = g.reshape(1, T_total, HV, K)
         q = q.reshape(1, T_total, H, K)
         k = k.reshape(1, T_total, H, K)
-        v_new = v_new.reshape(1, T_total, H, V)
-        dh = dh.reshape(1, total_nt_val, H, K, V)
-        dv = dv.reshape(1, T_total, H, V)
-        v = v.reshape(1, T_total, H, V)
-        A = A.reshape(1, T_total, H, BT)
-        beta = beta.reshape(1, T_total, H)
+        v_new = v_new.reshape(1, T_total, HV, V)
+        dh = dh.reshape(1, total_nt_val, HV, K, V)
+        dv = dv.reshape(1, T_total, HV, V)
+        v = v.reshape(1, T_total, HV, V)
+        A = A.reshape(1, T_total, HV, BT)
+        beta = beta.reshape(1, T_total, HV)
 
     with torch.cuda.device(device):
         compiled_fn = _get_compiled_bwd_wy(
-            H, K, V, scale, chunk_size, beta.dtype, bk=bk, bv=bv, min_occupancy=min_occupancy, device=device
+            H, HV, K, V, scale, chunk_size, beta.dtype, bk=bk, bv=bv, min_occupancy=min_occupancy, device=device
         )
 
         compiled_fn(
@@ -3658,11 +3669,11 @@ def chunk_kda_bwd_wy_dqkg_fused(
         )
 
     if B != 1:
-        dq = dq.reshape(B, T, H, K)
-        dk = dk.reshape(B, T, H, K)
-        dv_out = dv_out.reshape(B, T, H, V)
-        db = db.reshape(B, T, H)
-        dg = dg.reshape(B, T, H, K)
-        dA = dA.reshape(B, T, H, BT)
+        dq = dq.reshape(B, T, HV, K)
+        dk = dk.reshape(B, T, HV, K)
+        dv_out = dv_out.reshape(B, T, HV, V)
+        db = db.reshape(B, T, HV)
+        dg = dg.reshape(B, T, HV, K)
+        dA = dA.reshape(B, T, HV, BT)
 
     return dq, dk, dv_out, db, dg, dA
