@@ -586,6 +586,89 @@ def _get_compiled_kernel(
     return {}
 
 
+def _tensor_byte_bounds(t: torch.Tensor) -> tuple[int, int]:
+    """Return tight [lo, hi) accessed byte bounds for a non-empty tensor."""
+    ptr = t.data_ptr()
+    es = t.element_size()
+    lo_off = 0
+    hi_off = 0
+    for size, stride in zip(t.shape, t.stride()):
+        if size > 1:
+            delta = (size - 1) * stride
+            if delta < 0:
+                lo_off += delta
+            else:
+                hi_off += delta
+    return ptr + lo_off * es, ptr + (hi_off + 1) * es
+
+
+def _strided_tensor_overlaps_range(t: torch.Tensor, out_lo: int, out_hi: int) -> bool:
+    """Exact stride-aware check whether any element of `t` falls inside dense `[out_lo, out_hi)`."""
+    if t.numel() == 0:
+        return False
+    t_lo, t_hi = _tensor_byte_bounds(t)
+    if not (out_lo < t_hi and t_lo < out_hi):
+        return False
+    if t.is_contiguous():
+        return True
+    es = t.element_size()
+    # Exact check along outer dimensions when inner dims are contiguous (e.g. packed QKV views).
+    if t.ndim == 3 and t.stride(2) == 1 and t.stride(1) == t.shape[2]:
+        row_bytes = t.shape[1] * t.shape[2] * es
+        base = t.data_ptr()
+        step = t.stride(0) * es
+        for b in range(t.shape[0]):
+            r_lo = base + b * step
+            if out_lo < r_lo + row_bytes and r_lo < out_hi:
+                return True
+        return False
+    # Conservative fallback for arbitrary non-contiguous layouts whose bounding box overlaps out.
+    return True
+
+
+def _is_exact_inplace_view(out: torch.Tensor, other: torch.Tensor) -> bool:
+    """True iff `out` and `other` map every logical index to the exact same element."""
+    if out.data_ptr() != other.data_ptr() or out.dtype != other.dtype or out.shape != other.shape:
+        return False
+    return all(out.stride(d) == other.stride(d) for d in range(out.ndim) if out.shape[d] > 1)
+
+
+def _validate_no_unsafe_output_overlap(
+    out: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    s: torch.Tensor,
+    s_offsets: torch.Tensor,
+    decay_scales: torch.Tensor,
+) -> None:
+    """Reject output aliasing that would race with concurrent CTA reads or corrupt state.
+
+    Exact in-place `out` aliasing `v` is permitted because every CTA reads its own
+    `(b, hv)` slice of `v` before writing the matching slice of `out`. Any partial or
+    shifted overlap with `v`, or any overlap with `q`, `k`, `s`, `s_offsets`, or
+    `decay_scales`, is rejected before launch.
+    """
+    if out.numel() == 0:
+        return
+    out_lo, out_hi = _tensor_byte_bounds(out)
+    for name, tensor in (
+        ("q", q),
+        ("k", k),
+        ("s", s),
+        ("s_offsets", s_offsets),
+        ("decay_scales", decay_scales),
+    ):
+        if tensor.device == out.device and _strided_tensor_overlaps_range(tensor, out_lo, out_hi):
+            raise ValueError(f"linear_attention_decode does not allow out to overlap {name}")
+    if v.device == out.device and _strided_tensor_overlaps_range(v, out_lo, out_hi):
+        if not _is_exact_inplace_view(out, v):
+            raise ValueError(
+                "linear_attention_decode does not allow shifted or partial overlap between out and v; "
+                "use a disjoint output buffer or an exact in-place view of v"
+            )
+
+
 def _get_decode_cache(q, k, v, state, softmax_scale):
     """Share the wrapper's DLPack specialization with direct benchmark launches."""
     B, H, K = q.shape
@@ -680,6 +763,8 @@ def linear_attention_decode(
         raise NotImplementedError(f"CuTe kernel doesn't support K splitting (k_dim_block={k_dim_block})")
     if V_SPLIT_DIM != HEAD_DIM:
         raise NotImplementedError(f"CuTe kernel doesn't support V splitting (V_SPLIT_DIM={V_SPLIT_DIM})")
+
+    _validate_no_unsafe_output_overlap(out, q, k, v, s, s_offsets, decay_scales)
 
     cache = _get_decode_cache(q, k, v, s, softmax_scale)
 

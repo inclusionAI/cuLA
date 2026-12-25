@@ -456,3 +456,57 @@ def test_decode_reuses_compiled_kernel_across_batch_and_pool_sizes():
     torch.testing.assert_close(out3.float(), o3_ref.float(), atol=5e-2, rtol=5e-2)
     torch.testing.assert_close(pool3[offsets3].transpose(-1, -2), s3_ref, atol=1e-3, rtol=1e-3)
     assert _get_compiled_kernel.cache_info().misses == 1
+
+
+@pytest.mark.cula_fast
+def test_decode_rejects_shifted_output_overlap_and_allows_exact_inplace_v():
+    """Shifted out/v views on cache hits must fail before mutating state; exact in-place v stays valid."""
+    from cula.ops.lightning.decode import _get_compiled_kernel
+
+    _get_compiled_kernel.cache_clear()
+    H, HV, D = 1, 1, 128
+    scale = D**-0.5
+    decay = torch.tensor([0.1], device="cuda", dtype=torch.float32)
+
+    for B in (2, 33):
+        # 1. Warm the regime cache with disjoint tensors.
+        q_w, k_w, v_w, state_w = make_inputs(B, H, D, HV=HV, seed=200 + B)
+        pool_w = torch.zeros(B + 2, HV, D, D, device="cuda", dtype=torch.float32)
+        off_w = torch.arange(B, device="cuda", dtype=torch.int32)
+        pool_w[off_w] = state_w.transpose(-1, -2)
+        out_w = torch.empty(B, HV, D, device="cuda", dtype=torch.bfloat16)
+        linear_attention_decode(
+            q_w, k_w, v_w, pool_w.view((B + 2) * HV, D, D), out_w, scale, 0, 0, 0, 0, 0, off_w, decay, D, D, D
+        )
+
+        # 2. Shifted overlap between v and out hitting the cached kernel must raise and leave state untouched.
+        q, k, _, state_k = make_inputs(B, H, D, HV=HV, seed=300 + B)
+        buf = torch.randn((B + 1) * HV * D, device="cuda", dtype=torch.bfloat16)
+        v_shifted = buf[: B * HV * D].view(B, HV, D)
+        out_shifted = buf[HV * D :].view(B, HV, D)
+        pool = torch.zeros(B + 2, HV, D, D, device="cuda", dtype=torch.float32)
+        offsets = torch.arange(B, device="cuda", dtype=torch.int32)
+        pool[offsets] = state_k.transpose(-1, -2)
+        pool_before = pool.clone()
+        with pytest.raises(ValueError, match="overlap"):
+            linear_attention_decode(
+                q, k, v_shifted, pool.view((B + 2) * HV, D, D), out_shifted, scale, 0, 0, 0, 0, 0, offsets, decay, D, D, D
+            )
+        torch.testing.assert_close(pool, pool_before, atol=0.0, rtol=0.0)
+
+        # 3. Overlapping out with q must also raise without touching state.
+        with pytest.raises(ValueError, match="overlap"):
+            linear_attention_decode(
+                q, k, v_shifted, pool.view((B + 2) * HV, D, D), q, scale, 0, 0, 0, 0, 0, offsets, decay, D, D, D
+            )
+        torch.testing.assert_close(pool, pool_before, atol=0.0, rtol=0.0)
+
+        # 4. Exact in-place out aliasing v must remain supported and numerically accurate.
+        v_inplace = v_shifted.clone()
+        pool_in = pool_before.clone()
+        o_ref, s_ref = torch_la_decode_ref(q, k, v_inplace.clone(), state_k, decay, scale)
+        linear_attention_decode(
+            q, k, v_inplace, pool_in.view((B + 2) * HV, D, D), v_inplace, scale, 0, 0, 0, 0, 0, offsets, decay, D, D, D
+        )
+        torch.testing.assert_close(v_inplace.float(), o_ref.float(), atol=5e-2, rtol=5e-2)
+        torch.testing.assert_close(pool_in[offsets].transpose(-1, -2), s_ref, atol=1e-3, rtol=1e-3)
