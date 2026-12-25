@@ -199,15 +199,52 @@ def _validate_inputs(
     )
 
 
+def _tensor_byte_bounds(t: torch.Tensor) -> tuple[int, int]:
+    if t.numel() == 0:
+        ptr = t.data_ptr()
+        return ptr, ptr
+    esz = t.element_size()
+    min_off = 0
+    max_off = 0
+    for size, stride in zip(t.shape, t.stride()):
+        if size <= 1:
+            continue
+        ext = (size - 1) * stride
+        if ext < 0:
+            min_off += ext
+        else:
+            max_off += ext
+    base = t.data_ptr()
+    return base + min_off * esz, base + max_off * esz + esz
+
+
 def _overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
-    a_start = a.data_ptr()
-    b_start = b.data_ptr()
-    return a_start < b_start + b.numel() * b.element_size() and b_start < a_start + a.numel() * a.element_size()
+    a_lo, a_hi = _tensor_byte_bounds(a)
+    b_lo, b_hi = _tensor_byte_bounds(b)
+    return a_lo < b_hi and b_lo < a_hi
+
+
+def _exact_alias(a: torch.Tensor, b: torch.Tensor) -> bool:
+    return a.data_ptr() == b.data_ptr() and a.shape == b.shape and a.stride() == b.stride() and a.dtype == b.dtype
 
 
 def _check_out_v_alias(out: torch.Tensor, v: torch.Tensor) -> None:
-    if _overlaps(out, v) and not (out.data_ptr() == v.data_ptr() and out.shape == v.shape and out.stride() == v.stride()):
+    if _overlaps(out, v) and not _exact_alias(out, v):
         raise ValueError("out must not overlap v unless it aliases v exactly (in-place update)")
+
+
+def _validate_state_aliases(v, out, initial_state, final_state) -> None:
+    if initial_state is not None and final_state is not None:
+        if _overlaps(initial_state, final_state) and not _exact_alias(initial_state, final_state):
+            raise ValueError(
+                "initial_state must not overlap final_state unless it aliases final_state exactly (in-place update)"
+            )
+    if initial_state is not None and _overlaps(out, initial_state):
+        raise ValueError("out must not overlap initial_state")
+    if final_state is not None and _overlaps(out, final_state):
+        raise ValueError("out must not overlap final_state")
+    if final_state is not None and _overlaps(v, final_state):
+        raise ValueError("v must not overlap final_state")
 
 
 def _validate_launch_options(q, out, lower_bound, use_gate_in_kernel, v=None) -> None:
@@ -466,6 +503,7 @@ def flash_kda_fwd(
     if _problem is None:
         problem = _validate_inputs(q, k, v, g, beta, A_log, dt_bias, initial_state, final_state, cu_seqlens, cu_seqlens_cpu)
         _validate_launch_options(q, out, lower_bound, use_gate_in_kernel, v)
+        _validate_state_aliases(v, out, initial_state, final_state)
     else:
         problem = _problem
 

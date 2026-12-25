@@ -74,6 +74,14 @@ def _guarded_forward(
         )
 
 
+def _validate_launch_options_for_backend(fwd, is_sm80, q, out, lower_bound, v) -> None:
+    # SM80 checks out/v aliasing via an optional fifth argument; SM90/SM100 keep four args.
+    if is_sm80:
+        fwd._validate_launch_options(q, out, lower_bound, True, v)
+    else:
+        fwd._validate_launch_options(q, out, lower_bound, True)
+
+
 class HopperChunkKDAFunction(torch.autograd.Function):
     @staticmethod
     @custom_fwd(device_type="cuda")
@@ -134,8 +142,9 @@ class HopperChunkKDAFunction(torch.autograd.Function):
         problem = fwd._validate_inputs(
             q, k, v, g, beta, A_log, dt_bias, initial_state, final_state, cu_seqlens, cu_seqlens_cpu
         )
-        fwd._validate_launch_options(q, out, lower_bound, True, v)
+        _validate_launch_options_for_backend(fwd, is_sm80, q, out, lower_bound, v)
         if is_sm80:
+            fwd._validate_state_aliases(v, out, initial_state, final_state)
             if use_intracard_cp is CPMode.FORCE:
                 raise NotImplementedError("SM80 FlashKDA prefill does not support intracard CP.")
             use_intracard_cp = CPMode.OFF

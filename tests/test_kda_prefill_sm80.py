@@ -508,3 +508,106 @@ def test_sm80_prefill_rejects_cuda_graph_capture():
     graph = torch.cuda.CUDAGraph()
     with pytest.raises(RuntimeError, match="CUDA graph capture"), torch.cuda.graph(graph):
         _run(q, k, v, g, beta, A_log, dt_bias, h0, output_final_state=True)
+
+
+def test_dispatch_launch_options_match_real_backend_signatures():
+    from cula.kda.flashkda import _validate_launch_options_for_backend
+    from cula.ops.kda.sm80 import fwd as sm80_fwd
+    from cula.ops.kda.sm90 import fwd as sm90_fwd
+
+    q = torch.zeros(1, 16, 1, D, dtype=torch.bfloat16)
+    v = torch.zeros_like(q)
+    out = torch.empty_like(q)
+    _validate_launch_options_for_backend(sm80_fwd, True, q, out, -5.0, v)
+    _validate_launch_options_for_backend(sm90_fwd, False, q, out, -5.0, v)
+
+
+def test_sm80_prefill_dense_16_tokens_existing_dispatch_path():
+    B, T, H = 1, 16, 1
+    q, k, v, g, beta, A_log, dt_bias, h0 = _make_inputs(B, T, H, with_state=False, seed=45)
+    o_ref, ht_ref = torch_kda_prefill_ref(q, k, v, g, beta, A_log, dt_bias, initial_state=h0)
+    o_got, ht_got = _run(q, k, v, g, beta, A_log, dt_bias, h0, output_final_state=True)
+    _assert_close("output", o_ref, o_got)
+    _assert_close("state", ht_ref, ht_got)
+
+
+def test_sm80_prefill_rejects_shifted_state_overlap():
+    B, T, H = 2, 16, 1
+    q, k, v, g, beta, A_log, dt_bias, _ = _make_inputs(B, T, H, with_state=False, seed=46)
+    pool = torch.randn(3, H, D, D, device="cuda", dtype=torch.float32)
+    before = pool.clone()
+    with pytest.raises(ValueError, match="initial_state must not overlap final_state"):
+        kda_prefill(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            initial_state=pool[:2],
+            final_state=pool[1:],
+            output_final_state=True,
+            use_beta_sigmoid_in_kernel=True,
+            safe_gate=True,
+            lower_bound=-5.0,
+        )
+    assert torch.equal(pool, before)
+
+
+def test_sm80_prefill_accepts_exact_inplace_state():
+    B, T, H = 2, 16, 1
+    q, k, v, g, beta, A_log, dt_bias, h0 = _make_inputs(B, T, H, with_state=True, seed=47)
+    o_ref, ht_ref = _run(q, k, v, g, beta, A_log, dt_bias, h0.clone(), output_final_state=True)
+    h_alias = h0.clone()
+    with torch.no_grad():
+        o_got, ht_got = kda_prefill(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            initial_state=h_alias,
+            final_state=h_alias,
+            output_final_state=True,
+            use_beta_sigmoid_in_kernel=True,
+            safe_gate=True,
+            lower_bound=-5.0,
+        )
+    _assert_close("output", o_ref, o_got)
+    _assert_close("state", ht_ref, ht_got)
+
+
+@pytest.mark.parametrize("kind", ["out_final", "v_final", "out_initial"])
+def test_sm80_prefill_rejects_io_state_overlaps(kind: str):
+    B, T, H = 1, 16, 1
+    q, k, v, g, beta, A_log, dt_bias, _ = _make_inputs(B, T, H, with_state=False, seed=48)
+    out_bytes = B * T * H * D * 2
+    state_bytes = H * D * D * 4
+    buf = torch.zeros(max(out_bytes, state_bytes), device="cuda", dtype=torch.uint8)
+    state_alias = buf[:state_bytes].view(torch.float32).view(1, H, D, D)
+    io_alias = buf[:out_bytes].view(torch.bfloat16).view(B, T, H, D)
+    before = buf.clone()
+    kwargs = dict(
+        A_log=A_log,
+        dt_bias=dt_bias,
+        output_final_state=True,
+        use_beta_sigmoid_in_kernel=True,
+        safe_gate=True,
+        lower_bound=-5.0,
+    )
+    if kind == "out_final":
+        kwargs.update(final_state=state_alias, out=io_alias)
+        match = "out must not overlap final_state"
+    elif kind == "v_final":
+        kwargs.update(final_state=state_alias)
+        v = io_alias
+        match = "v must not overlap final_state"
+    else:
+        kwargs.update(initial_state=state_alias, final_state=torch.empty_like(state_alias), out=io_alias)
+        match = "out must not overlap initial_state"
+    with pytest.raises(ValueError, match=match):
+        kda_prefill(q, k, v, g, beta, **kwargs)
+    assert torch.equal(buf, before)
