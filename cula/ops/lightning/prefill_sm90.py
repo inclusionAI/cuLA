@@ -366,6 +366,8 @@ def lightning_attn_fwd(
         initial_state,
         scale,
     )
+    if B < 1:
+        raise ValueError("SM90 Lightning prefill requires a positive batch size")
     if T < 1:
         raise ValueError("SM90 Lightning prefill requires a positive sequence length")
     _require_sm90_environment(Q.device)

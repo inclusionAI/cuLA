@@ -234,6 +234,8 @@ _CACHE_BUF_MAXSIZE = 64
 
 
 def _get_cache_buf(name: str, nbytes: int, device: torch.device) -> torch.Tensor:
+    if torch.cuda.is_current_stream_capturing():
+        return torch.empty(nbytes, dtype=torch.uint8, device=device)
     stream_ptr = int(torch.cuda.current_stream(device).cuda_stream)
     key = (name, device, stream_ptr)
     buf = _cache_buf.get(key)

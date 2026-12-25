@@ -589,3 +589,110 @@ def test_sm90_prefill_reuses_compiled_kernel_across_fixed_and_varlen_shapes() ->
                 _assert_close_nontrivial(out[:, bos:eos].cpu(), ref_o, atol=5e-3, rtol=2e-2, rel_tol=1e-2)
                 _assert_close_nontrivial(out_pool[slot : slot + 1].cpu(), ref_s, atol=5e-3, rtol=2e-2, rel_tol=1e-2)
         assert len(p90._compiled_varlen_variants) == 1
+
+
+@pytest.mark.cula_fast
+@pytest.mark.sm90_only
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_sm90_prefill_rejects_empty_batch() -> None:
+    from cula.ops.lightning import prefill_sm90 as p90
+
+    H, HV, D = 4, 8, 128
+    q = torch.empty((0, 64, H, D), dtype=torch.bfloat16, device="cuda")
+    k = torch.empty((0, 64, H, D), dtype=torch.bfloat16, device="cuda")
+    v = torch.empty((0, 64, HV, D), dtype=torch.bfloat16, device="cuda")
+    decay = torch.linspace(0.02, 0.2, HV, dtype=torch.float32, device="cuda")
+    with pytest.raises(ValueError, match="positive batch size"):
+        p90.lightning_attn_fwd(q, k, v, decay)
+
+
+@pytest.mark.cula_fast
+@pytest.mark.sm90_only
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_sm90_varlen_cuda_graph_capture_survives_eager_workspace_growth() -> None:
+    from cula.ops.lightning import prefill_sm90 as p90
+    from cula.utils import _cache_buf
+
+    torch.manual_seed(17)
+    H, HV, D = 2, 4, 128
+    scale = D**-0.5
+    decay = torch.linspace(0.02, 0.2, HV, device="cuda", dtype=torch.float32)
+
+    # Small nonpersistent pack [1, 65] (2 * 4 = 8 TensorMap slots)
+    small_lens = [1, 65]
+    small_t = sum(small_lens)
+    cu_small = torch.tensor([0, 1, 66], dtype=torch.int32, device="cuda")
+    idx_small = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+    q_s = (torch.randn(1, small_t, H, D, device="cuda") * 0.2).to(torch.bfloat16)
+    k_s = (torch.randn(1, small_t, H, D, device="cuda") * 0.2).to(torch.bfloat16)
+    v_s = (torch.randn(1, small_t, HV, D, device="cuda") * 0.2).to(torch.bfloat16)
+    pool_s_init = torch.randn(2, HV, D, D, device="cuda", dtype=torch.float32) * 0.2
+    pool_s = pool_s_init.clone()
+
+    # Reference outputs/state on disjoint buffers
+    ref_o, ref_s = p90.lightning_attn_fwd_varlen(
+        q_s,
+        k_s,
+        v_s,
+        decay,
+        cu_small,
+        scale=scale,
+        state_pool=pool_s_init.clone(),
+        initial_state_indices=idx_small,
+        persistent=False,
+    )
+
+    stream = torch.cuda.Stream()
+    _cache_buf.clear()
+    with torch.cuda.stream(stream):
+        # Warmup on the capture stream
+        p90.lightning_attn_fwd_varlen(
+            q_s,
+            k_s,
+            v_s,
+            decay,
+            cu_small,
+            scale=scale,
+            state_pool=pool_s_init.clone(),
+            initial_state_indices=idx_small,
+            persistent=False,
+        )
+        stream.synchronize()
+
+        pool_s.copy_(pool_s_init)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            out_g, _ = p90.lightning_attn_fwd_varlen(
+                q_s,
+                k_s,
+                v_s,
+                decay,
+                cu_small,
+                scale=scale,
+                state_pool=pool_s,
+                initial_state_indices=idx_small,
+                persistent=False,
+            )
+
+        # Force eager _get_cache_buf growth on the same stream with a much larger pack (16 * 4 = 64 slots)
+        big_lens = [17] * 16
+        big_t = sum(big_lens)
+        cu_big = torch.arange(0, big_t + 1, 17, dtype=torch.int32, device="cuda")
+        q_b = (torch.randn(1, big_t, H, D, device="cuda") * 0.2).to(torch.bfloat16)
+        k_b = (torch.randn(1, big_t, H, D, device="cuda") * 0.2).to(torch.bfloat16)
+        v_b = (torch.randn(1, big_t, HV, D, device="cuda") * 0.2).to(torch.bfloat16)
+        p90.lightning_attn_fwd_varlen(q_b, k_b, v_b, decay, cu_big, scale=scale, persistent=False)
+
+        # Allocate sentinel tensors that could reclaim freed eager TensorMap storage
+        sentinels = [torch.full((1024,), 0x5A, dtype=torch.uint8, device="cuda") for _ in range(8)]
+
+        # Replay captured graph and verify sentinel integrity + exact numerical parity
+        pool_s.copy_(pool_s_init)
+        out_g.zero_()
+        graph.replay()
+        stream.synchronize()
+
+    for s_buf in sentinels:
+        assert (s_buf == 0x5A).all(), "CUDA graph replay corrupted sentinel allocation!"
+    torch.testing.assert_close(out_g.float(), ref_o.float(), atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(pool_s, ref_s, atol=1e-4, rtol=1e-4)
