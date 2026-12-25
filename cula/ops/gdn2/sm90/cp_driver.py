@@ -20,10 +20,33 @@ import torch
 from . import CHUNK_SIZE, HEAD_SIZE, VALUE_SIZE, CPMode, NotSplittableError
 
 _AUTO_MIN_TOKENS = 4096
+_CP_CACHE_LIMIT = 16
 _AUX_STREAMS: dict[int, torch.cuda.Stream] = {}
-_EYE_CACHE: dict[tuple[int, int], torch.Tensor] = {}
+_EYE_CACHE: dict[tuple[int, int, int], torch.Tensor] = {}
 _ZERO_VW_CACHE: dict[tuple[int, int, int], torch.Tensor] = {}
-_META_CACHE: dict[tuple[int, int, int], dict[str, object]] = {}
+_META_CACHE: dict[tuple[int, int, int, int], dict[str, object]] = {}
+
+
+def clear_cp_caches() -> None:
+    """Release eager CP tensors and auxiliary stream references."""
+    _EYE_CACHE.clear()
+    _ZERO_VW_CACHE.clear()
+    _META_CACHE.clear()
+    _AUX_STREAMS.clear()
+
+
+def _cache_key(device: torch.device, *shape: int) -> tuple[int, ...] | None:
+    # Only the producer stream can reuse asynchronously initialized tensors.
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    stream = torch.cuda.current_stream(device)
+    return (stream.device.index, stream.cuda_stream, *shape)
+
+
+def _cache_put(cache: dict, key: tuple[int, ...], value: object) -> None:
+    if len(cache) >= _CP_CACHE_LIMIT and key not in cache:
+        cache.clear()
+    cache[key] = value
 
 
 @dataclass(frozen=True)
@@ -106,51 +129,55 @@ def _get_aux_stream(device: torch.device) -> torch.cuda.Stream:
 
 
 def _get_eye(device: torch.device, n_mid: int, num_q_heads: int) -> torch.Tensor:
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    key = (idx, num_q_heads)
-    eye = _EYE_CACHE.get(key)
+    key = _cache_key(device, num_q_heads)
+    eye = None if key is None else _EYE_CACHE.get(key)
     if eye is None or eye.shape[0] < n_mid:
         eye_1 = torch.eye(HEAD_SIZE, dtype=torch.float32, device=device)
         eye = eye_1.view(1, 1, VALUE_SIZE, HEAD_SIZE).expand(n_mid, num_q_heads, VALUE_SIZE, HEAD_SIZE).contiguous()
-        _EYE_CACHE[key] = eye
+        if key is not None:
+            _cache_put(_EYE_CACHE, key, eye)
     return eye[:n_mid]
 
 
 def _get_zero_vw(device: torch.device, t_mid: int, num_q_heads: int) -> torch.Tensor:
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    key = (idx, num_q_heads, VALUE_SIZE)
-    buf = _ZERO_VW_CACHE.get(key)
+    key = _cache_key(device, num_q_heads)
+    buf = None if key is None else _ZERO_VW_CACHE.get(key)
     if buf is None or buf.shape[0] < t_mid:
         buf = torch.zeros((t_mid, num_q_heads, VALUE_SIZE), dtype=torch.bfloat16, device=device)
-        _ZERO_VW_CACHE[key] = buf
+        if key is not None:
+            _cache_put(_ZERO_VW_CACHE, key, buf)
     return buf[:t_mid]
 
 
 def _get_plan_meta(device: torch.device, plan: IntracardCPPlan) -> dict[str, object]:
-    idx = device.index if device.index is not None else torch.cuda.current_device()
-    key = (idx, plan.bounds[-1], plan.num_partitions)
-    meta = _META_CACHE.get(key)
+    key = _cache_key(device, plan.bounds[-1], plan.num_partitions)
+    meta = None if key is None else _META_CACHE.get(key)
     if meta is not None:
         return meta
 
     p = plan.num_partitions
     bounds = plan.bounds
-    seg_chunks = plan.seg_chunks
-    cu_p1 = torch.tensor(bounds[:p], dtype=torch.int64, device=device)
-    so_p1 = torch.tensor(seg_chunks[:p], dtype=torch.int32, device=device)
+    # Mirror plan_intracard_cp on device, including uneven partitions and a
+    # partial last chunk. Capture must not depend on copies from host lists.
+    base, rem = divmod(plan.total_chunks, p)
+    i = torch.arange(p + 1, dtype=torch.int32, device=device)
+    chunks = i * base + i.clamp_max(rem)
+    tokens = (chunks.to(torch.int64) * CHUNK_SIZE).clamp_max_(bounds[-1])
+    cu_p1 = tokens[:p]
+    so_p1 = chunks[:p]
 
     s_mid, e_mid = bounds[1], bounds[p - 1]
-    cu_mid = torch.tensor([x - s_mid for x in bounds[1:p]], dtype=torch.int64, device=device) if p > 2 else None
-    so_mid = torch.tensor(seg_chunks[1:p], dtype=torch.int32, device=device) if p > 2 else None
-
-    s_p2 = bounds[1]
-    cu_p2 = torch.tensor([x - s_p2 for x in bounds[1:]], dtype=torch.int64, device=device)
-    so_p2 = torch.tensor(seg_chunks[1:], dtype=torch.int32, device=device)
+    s_p2 = s_mid
+    cu_p2 = tokens[1:] - s_p2
+    # K2 expects aligned, absolute chunk offsets into the original K1 slab.
+    so_p2 = chunks[1:].clone()
+    cu_mid = cu_p2[:-1] if p > 2 else None
+    so_mid = so_p2[:-1] if p > 2 else None
     # Index vector for Pass 1A when an initial_state is present:
     # segment 0 reads the caller's initial state slot (0 or caller slot),
     # segments 1..P-2 use sentinel -1 (zero initial state).
     p1_zero_tail_idx = torch.full((p - 1,), -1, dtype=torch.int32, device=device)
-    p1_zero_tail_idx[0] = 0
+    p1_zero_tail_idx[:1].zero_()
 
     meta = {
         "cu_p1": cu_p1,
@@ -164,7 +191,8 @@ def _get_plan_meta(device: torch.device, plan: IntracardCPPlan) -> dict[str, obj
         "s_p2": s_p2,
         "p1_zero_tail_idx": p1_zero_tail_idx,
     }
-    _META_CACHE[key] = meta
+    if key is not None:
+        _cache_put(_META_CACHE, key, meta)
     return meta
 
 
@@ -298,6 +326,9 @@ def run_intracard_cp(
         )
         if not is_capturing:
             aux_s.wait_stream(main_s)
+            # All seven workspace views share ws_q_bar's allocation.
+            for tensor in (ws_q_bar, eye_k, zvw, cu_mid, so_mid, dout, m_mid):
+                tensor.record_stream(aux_s)
 
     # Launch Pass 1A on main_stream
     k2_p1(
@@ -407,7 +438,7 @@ def run_intracard_cp(
             p2_final_idx[-1:].copy_(final_state_indices[0:1])
         else:
             p2_final_idx = torch.full((n_p1,), -1, dtype=torch.int32, device=device)
-            p2_final_idx[-1] = 0
+            p2_final_idx[-1:].zero_()
         use_p2_final_idx = True
         p2_final_tensor = output_state
     else:

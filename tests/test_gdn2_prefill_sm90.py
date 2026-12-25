@@ -28,6 +28,10 @@ from cula.ops.gdn2.sm90 import (
     SUPPORTED_Q_HEADS,
     SUPPORTED_V_HEADS,
     VALUE_SIZE,
+    cp_driver,
+)
+from cula.ops.gdn2.sm90 import (
+    prefill as sm90_prefill,
 )
 from cula.ops.gdn2.sm90.prefill import _compiled
 
@@ -363,6 +367,67 @@ def test_compile_cache_boundaries() -> None:
     assert _run((32,), False) == 0
     assert _run((512,), False) == 0
     assert _run((17, 19, 21), False) == 0
+
+
+def _check_inverse_case(q, k, v, g, b, w, *, initial_state=None):
+    cu = torch.tensor([0, q.shape[0]], device=q.device, dtype=torch.int32)
+    kwargs = dict(cu_seqlens=cu, scale=1.0, initial_state=initial_state, output_final_state=True)
+    ref_out, ref_state = tokenwise_gdn2_reference(q, k, v, g, b, w, **kwargs)
+    out, state = chunk_gdn2(q, k, v, g, b, w, **kwargs, use_intracard_cp=False)
+    _assert_finite("inverse output", out)
+    _assert_finite("inverse final state", state)
+    torch.testing.assert_close(out.float(), ref_out, rtol=_OUTPUT_RTOL, atol=_OUTPUT_ATOL)
+    torch.testing.assert_close(state, ref_state, rtol=_STATE_RTOL, atol=_STATE_ATOL)
+    return out, state
+
+
+@requires_sm90
+@pytest.mark.parametrize(
+    ("case", "tokens"),
+    [("inverse-overflow", 4), ("erase-underflow", 5), ("erase-overflow", 2), ("diagonal-rounding", 3)],
+)
+@torch.inference_mode()
+def test_inverse_range_and_diagonal_precision(case: str, tokens: int) -> None:
+    q = torch.zeros((tokens, 1, HEAD_SIZE), dtype=torch.bfloat16, device="cuda")
+    k = torch.zeros_like(q)
+    v = torch.zeros((tokens, 1, VALUE_SIZE), dtype=torch.bfloat16, device="cuda")
+    g = torch.zeros_like(q, dtype=torch.float32)
+    q[:, 0, 0] = 1
+    if case == "inverse-overflow":
+        # Inverse[3, 0] = -128 * 127**2 despite a zero recurrence.
+        q.fill_(1)
+        k.fill_(1)
+    elif case == "erase-underflow":
+        g.fill_(-5)
+        k[0, 0, 0] = k[-1, 0, 0] = 1
+        k[1:-1, 0, 1] = 1
+        v[0, 0, 0] = 2**30
+    elif case == "erase-overflow":
+        q[:, 0, 0] = 2**-8
+        k[:, 0, 0] = 256
+        v[0, 0, 0] = 2**-16
+    else:
+        k[:, 0, 0] = torch.tensor([31, 21, 30], device=q.device, dtype=k.dtype) / 32
+        v[0, 0, 0] = 2
+    out, state = _check_inverse_case(q, k, v, g, torch.ones_like(q), torch.ones_like(v))
+    if case == "inverse-overflow":
+        assert torch.count_nonzero(out) == 0
+        assert torch.count_nonzero(state) == 0
+
+
+@requires_sm90
+@pytest.mark.parametrize("tokens", [8, 9, 16, 17, 32, 33, 63, 64, 65])
+@torch.inference_mode()
+def test_inverse_merge_boundaries(tokens: int) -> None:
+    gen = torch.Generator().manual_seed(113)
+    shape = (tokens, 1, HEAD_SIZE)
+    shared = torch.randn((1, 1, HEAD_SIZE), generator=gen)
+    k = F.normalize(shared + 0.25 * torch.randn(shape, generator=gen), dim=-1).bfloat16().cuda()
+    q = F.normalize(torch.randn(shape, generator=gen), dim=-1).bfloat16().cuda()
+    v = (0.05 * torch.randn((tokens, 1, VALUE_SIZE), generator=gen)).bfloat16().cuda()
+    g = (-0.005 * torch.rand(shape, generator=gen)).cuda()
+    init = (0.02 * torch.randn((1, 1, VALUE_SIZE, HEAD_SIZE), generator=gen)).cuda()
+    _check_inverse_case(q, k, v, g, torch.ones_like(q), torch.ones_like(v), initial_state=init)
 
 
 @requires_sm90
@@ -1025,6 +1090,109 @@ def test_paged_state_pool_inplace_and_mixed_fresh_sentinel() -> None:
 
 
 @requires_sm90
+@pytest.mark.parametrize(
+    ("reads", "writes"),
+    [([0, 1], [1, 0]), ([0, 1], [2, 0]), ([0, 0], [0, 1])],
+)
+@torch.inference_mode()
+def test_shared_pool_rejects_cross_sequence_writers(reads, writes) -> None:
+    q, k, v, g, b, w, cu, init = _make_batch((1, 1), 2, 2)
+    pool = torch.cat((init, torch.zeros_like(init)))
+    before = pool.clone()
+    with pytest.raises(ValueError, match="cross-sequence state slot conflict"):
+        chunk_gdn2(
+            q,
+            k.zero_(),
+            v,
+            g.zero_(),
+            b,
+            w,
+            cu_seqlens=cu,
+            initial_state=pool,
+            output_state=pool.view_as(pool),
+            output_final_state=True,
+            initial_state_indices=torch.tensor(reads, dtype=torch.int32, device="cuda"),
+            final_state_indices=torch.tensor(writes, dtype=torch.int64, device="cuda"),
+            validate_inputs=True,
+        )
+    assert torch.equal(pool, before)
+
+
+@requires_sm90
+@pytest.mark.parametrize("validate", [False, True])
+@pytest.mark.parametrize(("reads", "writes"), [([0, 1], [0, 1]), ([0, 0], [2, 3]), ([-1, 1], [0, -1])])
+@torch.inference_mode()
+def test_shared_pool_valid_slots(reads, writes, validate) -> None:
+    q, k, v, g, b, w, cu, init = _make_batch((3, 5), 2, 2)
+    pool = torch.cat((init, torch.zeros_like(init)))
+    before = pool.clone()
+    snapshot = torch.stack([before[s] if s >= 0 else torch.zeros_like(before[0]) for s in reads])
+    ref_o, ref_s = tokenwise_gdn2_reference(
+        q, k, v, g, b, w, cu_seqlens=cu, initial_state=snapshot, output_final_state=True, scale=HEAD_SIZE**-0.5
+    )
+    out, result = chunk_gdn2(
+        q,
+        k,
+        v,
+        g,
+        b,
+        w,
+        cu_seqlens=cu,
+        initial_state=pool,
+        output_state=pool,
+        output_final_state=True,
+        initial_state_indices=torch.tensor(reads, dtype=torch.int32, device="cuda"),
+        final_state_indices=torch.tensor(writes, dtype=torch.int64, device="cuda"),
+        validate_inputs=validate,
+    )
+    assert result.data_ptr() == pool.data_ptr()
+    torch.testing.assert_close(out, ref_o.bfloat16(), rtol=_OUTPUT_RTOL, atol=_OUTPUT_ATOL)
+    for slot in range(len(pool)):
+        if slot in writes:
+            torch.testing.assert_close(pool[slot], ref_s[writes.index(slot)], rtol=_STATE_RTOL, atol=_STATE_ATOL)
+        else:
+            assert torch.equal(pool[slot], before[slot])
+
+
+@requires_sm90
+@pytest.mark.parametrize(
+    ("cu_dtype", "init_dtype", "final_dtype"),
+    [(torch.int64, torch.int32, torch.int64), (torch.int32, torch.int32, torch.int64)],
+)
+@torch.inference_mode()
+def test_warmup_mixed_paged_index_dtypes(cu_dtype, init_dtype, final_dtype) -> None:
+    warmup_sm90_gdn2(
+        num_q_heads=2,
+        num_v_heads=4,
+        paged_state=True,
+        cu_seqlens_dtype=cu_dtype,
+        initial_state_indices_dtype=init_dtype,
+        final_state_indices_dtype=final_dtype,
+        max_tokens=128,
+    )
+    before = set(_compiled)
+    for lengths in ((32,), (128,), (65, 63)):
+        q, k, v, g, b, w, cu, init = _make_batch(lengths, 2, 4, cu_dtype=cu_dtype)
+        chunk_gdn2(
+            q,
+            k,
+            v,
+            g,
+            b,
+            w,
+            cu_seqlens=cu,
+            initial_state=init,
+            output_state=init,
+            output_final_state=True,
+            initial_state_indices=torch.arange(len(lengths), device="cuda", dtype=init_dtype),
+            final_state_indices=torch.arange(len(lengths), device="cuda", dtype=final_dtype),
+            use_intracard_cp=False,
+        )
+    torch.cuda.synchronize()
+    assert set(_compiled) == before
+
+
+@requires_sm90
 @torch.inference_mode()
 def test_chunked_prefill_4x256_matches_single_1024() -> None:
     hq, hv = 8, 16
@@ -1139,6 +1307,101 @@ def test_warmup_and_cuda_graph_100x_replay_single_and_packed() -> None:
         assert torch.equal(out_buf, eager_o)
         for i in range(len(slots)):
             assert torch.equal(pool_out[i], eager_pool[i])
+
+
+@requires_sm90
+@pytest.mark.parametrize(
+    ("lengths", "force_cp", "cold"),
+    [((128,), False, False), ((65, 17), False, False), ((97,), True, True), ((769,), True, False)],
+)
+@torch.inference_mode()
+def test_graph_private_workspace_survives_clear_and_churn(lengths, force_cp, cold, monkeypatch) -> None:
+    # Detect borrowing a warm slab even if the allocator never reuses its address.
+    class TrackedCache(dict):
+        def __getitem__(self, key):
+            assert not torch.cuda.is_current_stream_capturing()
+            return super().__getitem__(key)
+
+        def get(self, key, default=None):
+            assert not torch.cuda.is_current_stream_capturing()
+            return super().get(key, default)
+
+        def __setitem__(self, key, value):
+            assert not torch.cuda.is_current_stream_capturing()
+            super().__setitem__(key, value)
+
+    for module, names in (
+        (sm90_prefill, ("_WS_SLABS", "_WS_VIEWS", "_DUMMY_I32")),
+        (cp_driver, ("_EYE_CACHE", "_ZERO_VW_CACHE", "_META_CACHE", "_AUX_STREAMS")),
+    ):
+        for name in names:
+            monkeypatch.setattr(module, name, TrackedCache())
+
+    q, k, v, g, b, w, cu, init = _make_batch(lengths, 2, 4, seed=453, normalize_qk=True)
+
+    def launch():
+        return chunk_gdn2(
+            q, k, v, g, b, w, cu_seqlens=cu, initial_state=init, output_final_state=True, use_intracard_cp=force_cp
+        )
+
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.stream(stream):
+        ref_o, ref_s = launch()
+        key = (q.device.index, stream.cuda_stream)
+        size = sm90_prefill._WS_SLABS[key].numel()
+        assert sm90_prefill._WS_VIEWS
+        if force_cp:
+            assert cp_driver._META_CACHE
+        # Exercise a cold capture as well as captures with exact eager hits.
+        if cold:
+            sm90_prefill.clear_workspace()
+        with torch.cuda.graph(graph, stream=stream):
+            out, state = launch()
+        if cold:
+            assert not sm90_prefill._WS_SLABS and not sm90_prefill._WS_VIEWS
+            assert not cp_driver._META_CACHE
+        sm90_prefill.clear_workspace()
+        assert not sm90_prefill._WS_SLABS and not sm90_prefill._WS_VIEWS
+        assert not cp_driver._EYE_CACHE and not cp_driver._ZERO_VW_CACHE and not cp_driver._META_CACHE
+        sentinel = torch.full((size,), 0xA5, device=q.device, dtype=torch.uint8)
+        for _ in range(3):
+            torch.empty_like(sentinel).fill_(0x5A)
+            out.zero_()
+            state.zero_()
+            graph.replay()
+            assert torch.equal(out, ref_o)
+            assert torch.equal(state, ref_s)
+            assert (sentinel == 0xA5).all()
+
+
+@requires_sm90
+@torch.inference_mode()
+def test_intracard_cp_concurrent_cold_cache_and_growth() -> None:
+    # Four chunks then thirteen: both the number and size of middle segments grow.
+    streams = [torch.cuda.Stream(), torch.cuda.Stream()]
+    batches = [_make_batch((tokens,), 2, 4, seed=seed, normalize_qk=True) for tokens in (193, 769) for seed in (688, 689)]
+
+    def launch(batch):
+        q, k, v, g, b, w, cu, init = batch
+        return chunk_gdn2(q, k, v, g, b, w, cu_seqlens=cu, initial_state=init, output_final_state=True, use_intracard_cp=True)
+
+    # Warm the compiled kernels, then exercise eager misses without a JIT delay.
+    expected = [launch(batch) for batch in batches]
+    torch.cuda.synchronize()
+    sm90_prefill.clear_workspace()
+    results = []
+    for i, batch in enumerate(batches):
+        with torch.cuda.stream(streams[i % 2]):
+            results.append(launch(batch))
+    for cache in (cp_driver._EYE_CACHE, cp_driver._ZERO_VW_CACHE, cp_driver._META_CACHE):
+        assert {key[1] for key in cache} == {s.cuda_stream for s in streams}
+    sm90_prefill.clear_workspace()
+    torch.cuda.synchronize()
+    for (out, state), (ref_o, ref_s) in zip(results, expected):
+        assert torch.equal(out, ref_o)
+        assert torch.equal(state, ref_s)
 
 
 @requires_sm90
@@ -1285,8 +1548,6 @@ def test_multi_stream_concurrent_execution() -> None:
 @requires_sm90
 @torch.inference_mode()
 def test_workspace_view_cache_bounded_and_clearable() -> None:
-    from cula.ops.gdn2.sm90 import prefill as sm90_prefill
-
     q, k, v, g, b, w, cu, init = _make_batch((128,), 4, 8, cu_dtype=torch.int32, seed=501)
     ref_o, ref_s = chunk_gdn2(q, k, v, g, b, w, cu_seqlens=cu, initial_state=init, output_final_state=True)
     torch.cuda.synchronize()

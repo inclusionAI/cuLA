@@ -291,20 +291,39 @@ def _measure(
         first,
         output_final_state=output_final_state,
     )
+    # Snapshot the reference even if a backend recycles its output buffers.
+    first_output = first_output.clone()
+    first_state = None if first_state is None else first_state.clone()
+    del first
 
     for _ in range(warmup):
         call()
     torch.cuda.synchronize(device)
     starts = [torch.cuda.Event(enable_timing=True) for _ in range(iterations)]
     ends = [torch.cuda.Event(enable_timing=True) for _ in range(iterations)]
-    for start, end in zip(starts, ends):
+    for start, end in zip(starts[:-1], ends[:-1]):
         start.record()
         call()
         end.record()
+    starts[-1].record()
+    last = call()
+    ends[-1].record()
     torch.cuda.synchronize(device)
     samples = [float(start.elapsed_time(end)) for start, end in zip(starts, ends)]
     if not all(math.isfinite(value) and value > 0 for value in samples):
         raise RuntimeError("invalid CUDA-event timing sample")
+    last_output, last_state = _normalise_result(last, output_final_state=output_final_state)
+    for name, initial, final, rtol, atol in (
+        ("output", first_output, last_output, 0.01, 0.01),
+        ("final_state", first_state, last_state, 0.001, 0.005),
+    ):
+        if initial is None and final is None:
+            continue
+        if initial is None or final is None:
+            raise RuntimeError(f"inconsistent {name} presence between first and last calls")
+        if not torch.isfinite(initial).all() or not torch.isfinite(final).all():
+            raise RuntimeError(f"non-finite {name} in first or last call")
+        torch.testing.assert_close(final.float(), initial.float(), rtol=rtol, atol=atol)
     return (
         {
             "setup_ms_excluded": setup_ms,

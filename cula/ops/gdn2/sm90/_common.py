@@ -12,7 +12,7 @@ from cutlass.cutlass_dsl import T
 
 from cula.ops._mlir_compat import llvm
 
-from . import CHUNK_SIZE, HEAD_SIZE, MAX_SEQUENCES
+from . import CHUNK_SIZE, MAX_SEQUENCES
 
 _INV_LN2 = 1.4426950408889634
 _WARP_GROUP_SIZE = 128
@@ -212,189 +212,6 @@ _FACTOR_UPPER_PAIRS = (
 )
 
 
-def _factor_pair_scale(
-    gs_delta: cute.Tensor,
-    channel: cutlass.Int32,
-    query_block: int,
-    key_block: int,
-) -> cutlass.Float32:
-    """Per-channel exp(Gs(I) - REF(J)) for an off-diagonal pair, in FP32.
-
-    The key operand is referenced at its next block start, so adjacent pairs
-    need no correction at all and the deepest product multiplies two FP32
-    delta rows. Everything stays FP32 until the fragment fold: an FP16 or
-    BF16 intermediate here flushes physically meaningful products to zero
-    (a uniform ``g = -1`` makes the distance-two product ``exp(-32)``).
-
-    Trace-time helper (deliberately not ``@cute.jit``).
-    """
-
-    scale_value = cutlass.Float32(1.0)
-    for step in range(query_block - key_block - 1):
-        scale_value = scale_value * cutlass.Float32(
-            gs_delta[
-                channel,
-                key_block + 2 + step,
-            ],
-        )
-    return scale_value
-
-
-@cute.jit
-def _factor_block_pair(
-    thread_mma,
-    a_tiled_copy,
-    b_tiled_copy,
-    a_thread_copy,
-    b_thread_copy,
-    left_coordinates: cute.Tensor,
-    key_coordinates: cute.Tensor,
-    q_blocks: cute.Tensor,
-    erase_blocks: cute.Tensor,
-    k_blocks: cute.Tensor,
-    gs_delta: cute.Tensor,
-    gs_half: cute.Tensor,
-    qk_accumulator: cute.Tensor,
-    erase_accumulator: cute.Tensor,
-    query_block: cutlass.Constexpr,
-    key_block: cutlass.Constexpr,
-) -> None:
-    """Accumulate one 16x16 sub-block pair for both factor matrices.
-
-    Operand fragments stream one 16-channel k-tile at a time through
-    LdMatrix tiled copies so the producer warp group stays inside its
-    register budget without scalar shared-memory traffic; the shared key
-    fragment is loaded once per tile and used by both matrices.
-
-    The stored key operand carries only non-positive exponents (referenced
-    at its next block start), so every fold happens here at fragment load:
-
-    - off-diagonal pairs multiply the key fragment by the FP32 delta-row
-      product ``exp(Gs(I) - REF(J)) <= 1`` (adjacent pairs need none);
-    - the diagonal pair rebases both sides to the geometric midpoint of the
-      block-and-gap span: both sides multiply by the same BF16 row
-      ``W[I] = exp((Gs(I) - REF(I))/2)``, one load and one multiply per
-      element, reconstructing ``exp(G_i - G_j)`` exactly with every folded
-      operand within ``exp(+40)`` of its input at the contract boundary.
-    """
-
-    q_tiles = cute.flat_divide(
-        q_blocks[None, None, query_block, 0],
-        (_FACTOR_BLOCK, _WGMMA_K),
-    )
-    erase_tiles = cute.flat_divide(
-        erase_blocks[None, None, query_block, 0],
-        (_FACTOR_BLOCK, _WGMMA_K),
-    )
-    key_tiles = cute.flat_divide(
-        k_blocks[None, None, key_block, 0],
-        (_FACTOR_BLOCK, _WGMMA_K),
-    )
-    for key_tile in cutlass.range_constexpr(HEAD_SIZE // _WGMMA_K):
-        key_slice = key_tiles[None, None, 0, key_tile]
-        key_fragment = thread_mma.make_fragment_B(
-            thread_mma.partition_B(key_slice),
-        )
-        cute.copy(
-            b_tiled_copy,
-            b_thread_copy.partition_S(key_slice),
-            b_thread_copy.retile(key_fragment),
-        )
-        if cutlass.const_expr(query_block > key_block + 1):
-            # Fold exp(Gs(I) - REF(J)) <= 1 into the shared key fragment:
-            # the folded operand is k * exp(Gs(I) - G_j) <= |k|. Adjacent
-            # pairs are exact without any correction.
-            for element in cutlass.range_constexpr(
-                cute.size(key_fragment),
-            ):
-                _, tile_channel = key_coordinates[element]
-                channel = cutlass.Int32(key_tile * _WGMMA_K) + tile_channel
-                pair_scale = _factor_pair_scale(
-                    gs_delta,
-                    channel,
-                    query_block,
-                    key_block,
-                )
-                key_fragment[element] = cutlass.BFloat16(
-                    cutlass.Float32(key_fragment[element]) * pair_scale,
-                )
-        if cutlass.const_expr(query_block == key_block):
-            # Geometric-midpoint rebase of the key side: multiplying by W
-            # gives k * exp((Gs + REF)/2 - G_j), bounded by |k| * exp(+40)
-            # at the contract boundary. One BF16 load and one multiply per
-            # element: no division, no branch, and no separate tail row --
-            # preparation baked the clamped reference into W.
-            for element in cutlass.range_constexpr(
-                cute.size(key_fragment),
-            ):
-                _, tile_channel = key_coordinates[element]
-                channel = cutlass.Int32(key_tile * _WGMMA_K) + tile_channel
-                key_fragment[element] = cutlass.BFloat16(
-                    cutlass.Float32(key_fragment[element])
-                    * cutlass.Float32(
-                        gs_half[
-                            channel,
-                            cutlass.Int32(query_block),
-                        ],
-                    ),
-                )
-
-        query_slice = q_tiles[None, None, 0, key_tile]
-        query_fragment = thread_mma.make_fragment_A(
-            thread_mma.partition_A(query_slice),
-        )
-        cute.copy(
-            a_tiled_copy,
-            a_thread_copy.partition_S(query_slice),
-            a_thread_copy.retile(query_fragment),
-        )
-        erase_slice = erase_tiles[None, None, 0, key_tile]
-        erase_fragment = thread_mma.make_fragment_A(
-            thread_mma.partition_A(erase_slice),
-        )
-        cute.copy(
-            a_tiled_copy,
-            a_thread_copy.partition_S(erase_slice),
-            a_thread_copy.retile(erase_fragment),
-        )
-        if cutlass.const_expr(query_block == key_block):
-            # Geometric-midpoint rebase of both left fragments by the same W
-            # row the key side used: the products reconstruct
-            # exp(G_i - G_j) exactly, and each folded operand stays within
-            # exp(+40) of its input at the contract boundary.
-            for element in cutlass.range_constexpr(
-                cute.size(query_fragment),
-            ):
-                _, tile_channel = left_coordinates[element]
-                channel = cutlass.Int32(key_tile * _WGMMA_K) + tile_channel
-                inverse_half = cutlass.Float32(
-                    gs_half[
-                        channel,
-                        cutlass.Int32(query_block),
-                    ],
-                )
-                query_fragment[element] = cutlass.BFloat16(
-                    cutlass.Float32(query_fragment[element]) * inverse_half,
-                )
-                erase_fragment[element] = cutlass.BFloat16(
-                    cutlass.Float32(erase_fragment[element]) * inverse_half,
-                )
-        cute.gemm(
-            thread_mma,
-            qk_accumulator,
-            query_fragment,
-            key_fragment,
-            qk_accumulator,
-        )
-        cute.gemm(
-            thread_mma,
-            erase_accumulator,
-            erase_fragment,
-            key_fragment,
-            erase_accumulator,
-        )
-
-
 @cute.jit
 def _store_factor_qk_block(
     qk_store_tiled,
@@ -439,12 +256,13 @@ def _store_factor_erase_block(
     erase_store_thread,
     block_coordinates: cute.Tensor,
     inverse_blocks: cute.Tensor,
+    diagonal: cute.Tensor,
     erase_accumulator: cute.Tensor,
     valid_tokens: cutlass.Int32,
     query_block: cutlass.Constexpr,
     key_block: cutlass.Constexpr,
 ) -> None:
-    masked = cute.make_fragment_like(erase_accumulator, cutlass.Float16)
+    masked = cute.make_fragment_like(erase_accumulator, cutlass.BFloat16)
     for element in cutlass.range_constexpr(cute.size(erase_accumulator)):
         local_row, local_column = block_coordinates[element]
         global_row = cutlass.Int32(query_block * _FACTOR_BLOCK) + local_row
@@ -455,12 +273,15 @@ def _store_factor_erase_block(
             # is implied by column < row < valid_tokens.
             if global_row < valid_tokens and global_row > global_column:
                 erase_value = erase_accumulator[element]
+            # Save each diagonal 8x8 before conversion, including masked tail rows.
+            if local_row // 8 == local_column // 8:
+                diagonal[local_row % 8, local_column % 8, global_row // 8] = erase_value
         else:
             # Strictly lower blocks: row > column and the column bound both
             # follow from the row bound.
             if global_row < valid_tokens:
                 erase_value = erase_accumulator[element]
-        masked[element] = cutlass.Float16(erase_value)
+        masked[element] = cutlass.BFloat16(erase_value)
     cute.copy(
         erase_store_tiled,
         erase_store_thread.retile(masked),

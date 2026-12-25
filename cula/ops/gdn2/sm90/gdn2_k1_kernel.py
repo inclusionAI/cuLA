@@ -69,19 +69,52 @@ def _k1_pair_scale_2row(
 
 
 @cute.jit
+def _pack_split(u: cutlass.Float32) -> cutlass.Uint16:
+    """Pack a power-of-two left scale and a BF16 right scale in 16 bits."""
+    # u >= 0 for non-positive log decays. Bound both factors for reset gates.
+    if u < cutlass.Float32(0.0):
+        u = cutlass.Float32(0.0)
+    if u > cutlass.Float32(252.0):
+        u = cutlass.Float32(252.0)
+    # Conversion truncates toward zero, i.e. floor for nonnegative u.
+    n = cutlass.Int32(u * cutlass.Float32(0.5))
+    # Subtracting n applies the exact reciprocal 2**(-n) in log space.
+    right_exp = u - cutlass.Float32(n)
+    if right_exp > cutlass.Float32(126.0):
+        right_exp = cutlass.Float32(126.0)
+    right = cute.make_rmem_tensor(1, cutlass.BFloat16)
+    right[0] = cutlass.BFloat16(cute.math.exp2(right_exp, fastmath=True))
+    # right / 2**n is in [1, 4] after rounding. Its BF16 bit offset
+    # from 2**n is 0..256 (nine bits), leaving seven bits for n.
+    bits = cute.recast_tensor(right, dtype=cutlass.Uint16)
+    offset = cutlass.Int32(bits[0]) - ((n + 127) << 7)
+    return cutlass.Uint16((n << 9) | offset)
+
+
+@cute.jit
+def _unpack_split(word: cutlass.Uint16):
+    code = cutlass.Int32(word) & 65535
+    left = ((code >> 9) + 127) << 7
+    bits = cute.make_rmem_tensor(2, cutlass.Uint16)
+    bits[0] = cutlass.Uint16(left)
+    bits[1] = cutlass.Uint16(left + (code & 511))
+    scales = cute.recast_tensor(bits, dtype=cutlass.BFloat16)
+    return cutlass.Float32(scales[0]), cutlass.Float32(scales[1])
+
+
+@cute.jit
 def _k1_factor_block_pair(
     thread_mma,
     a_tiled_copy,
     b_tiled_copy,
     a_thread_copy,
     b_thread_copy,
-    left_coordinates: cute.Tensor,
     key_coordinates: cute.Tensor,
     q_blocks: cute.Tensor,
     erase_blocks: cute.Tensor,
     k_blocks: cute.Tensor,
     gs_delta: cute.Tensor,
-    gs_half: cute.Tensor,
+    gs_split: cute.Tensor,
     qk_accumulator: cute.Tensor,
     erase_accumulator: cute.Tensor,
     query_block: cutlass.Constexpr,
@@ -130,18 +163,18 @@ def _k1_factor_block_pair(
             _, tc1 = key_coordinates[1]
             _, tc2 = key_coordinates[2]
             _, tc3 = key_coordinates[3]
-            h0 = cutlass.Float32(gs_half[base_ch + tc0, qb_i])
-            h1 = cutlass.Float32(gs_half[base_ch + tc1, qb_i])
-            h2 = cutlass.Float32(gs_half[base_ch + tc2, qb_i])
-            h3 = cutlass.Float32(gs_half[base_ch + tc3, qb_i])
-            key_fragment[0] = cutlass.BFloat16(cutlass.Float32(key_fragment[0]) * h0)
-            key_fragment[4] = cutlass.BFloat16(cutlass.Float32(key_fragment[4]) * h0)
-            key_fragment[1] = cutlass.BFloat16(cutlass.Float32(key_fragment[1]) * h1)
-            key_fragment[5] = cutlass.BFloat16(cutlass.Float32(key_fragment[5]) * h1)
-            key_fragment[2] = cutlass.BFloat16(cutlass.Float32(key_fragment[2]) * h2)
-            key_fragment[6] = cutlass.BFloat16(cutlass.Float32(key_fragment[6]) * h2)
-            key_fragment[3] = cutlass.BFloat16(cutlass.Float32(key_fragment[3]) * h3)
-            key_fragment[7] = cutlass.BFloat16(cutlass.Float32(key_fragment[7]) * h3)
+            h0, r0 = _unpack_split(gs_split[base_ch + tc0, qb_i])
+            h1, r1 = _unpack_split(gs_split[base_ch + tc1, qb_i])
+            h2, r2 = _unpack_split(gs_split[base_ch + tc2, qb_i])
+            h3, r3 = _unpack_split(gs_split[base_ch + tc3, qb_i])
+            key_fragment[0] = cutlass.BFloat16(cutlass.Float32(key_fragment[0]) * r0)
+            key_fragment[4] = cutlass.BFloat16(cutlass.Float32(key_fragment[4]) * r0)
+            key_fragment[1] = cutlass.BFloat16(cutlass.Float32(key_fragment[1]) * r1)
+            key_fragment[5] = cutlass.BFloat16(cutlass.Float32(key_fragment[5]) * r1)
+            key_fragment[2] = cutlass.BFloat16(cutlass.Float32(key_fragment[2]) * r2)
+            key_fragment[6] = cutlass.BFloat16(cutlass.Float32(key_fragment[6]) * r2)
+            key_fragment[3] = cutlass.BFloat16(cutlass.Float32(key_fragment[3]) * r3)
+            key_fragment[7] = cutlass.BFloat16(cutlass.Float32(key_fragment[7]) * r3)
             query_fragment[0] = cutlass.BFloat16(cutlass.Float32(query_fragment[0]) * h0)
             query_fragment[2] = cutlass.BFloat16(cutlass.Float32(query_fragment[2]) * h0)
             query_fragment[1] = cutlass.BFloat16(cutlass.Float32(query_fragment[1]) * h1)
@@ -170,9 +203,10 @@ def _k1_publish_factor_blocks(
     s_erase_bar: cute.Tensor,
     s_k_prime: cute.Tensor,
     s_gs_delta: cute.Tensor,
-    s_gs_half: cute.Tensor,
+    s_gs_split: cute.Tensor,
     s_aqk: cute.Tensor,
     s_inverse: cute.Tensor,
+    s_diagonal: cute.Tensor,
     valid_tokens: cutlass.Int32,
     scale: cutlass.Float32,
 ) -> None:
@@ -190,14 +224,10 @@ def _k1_publish_factor_blocks(
     b_tiled = cute.make_tiled_copy_B(b_atom, factor_mma)
     a_thr = a_tiled.get_slice(lane)
     b_thr = b_tiled.get_slice(lane)
-    qk_st_atom = cute.make_copy_atom(_nvgpu_warp.StMatrix8x8x16bOp(transpose=False, num_matrices=4), cutlass.BFloat16)
-    er_st_atom = cute.make_copy_atom(_nvgpu_warp.StMatrix8x8x16bOp(transpose=False, num_matrices=4), cutlass.Float16)
-    qk_st_tiled = cute.make_tiled_copy_C(qk_st_atom, factor_mma)
-    er_st_tiled = cute.make_tiled_copy_C(er_st_atom, factor_mma)
-    qk_st_thr = qk_st_tiled.get_slice(lane)
-    er_st_thr = er_st_tiled.get_slice(lane)
+    store_atom = cute.make_copy_atom(_nvgpu_warp.StMatrix8x8x16bOp(transpose=False, num_matrices=4), cutlass.BFloat16)
+    store_tiled = cute.make_tiled_copy_C(store_atom, factor_mma)
+    store_thr = store_tiled.get_slice(lane)
 
-    left_coords = thread_mma.partition_A(cute.make_identity_tensor((_FACTOR_BLOCK, _WGMMA_K)))
     key_coords = thread_mma.partition_B(cute.make_identity_tensor((_FACTOR_BLOCK, _WGMMA_K)))
     block_coords = thread_mma.partition_C(cute.make_identity_tensor((_FACTOR_BLOCK, _FACTOR_BLOCK)))
 
@@ -220,35 +250,34 @@ def _k1_publish_factor_blocks(
                     b_tiled,
                     a_thr,
                     b_thr,
-                    left_coords,
                     key_coords,
                     q_blocks,
                     erase_blocks,
                     k_blocks,
                     s_gs_delta,
-                    s_gs_half,
+                    s_gs_split,
                     qk_acc,
                     er_acc,
                     qb,
                     kb,
                 )
-                _store_factor_qk_block(qk_st_tiled, qk_st_thr, block_coords, aqk_blocks, qk_acc, valid_tokens, scale, qb, kb)
-                _store_factor_erase_block(er_st_tiled, er_st_thr, block_coords, inv_blocks, er_acc, valid_tokens, qb, kb)
+                _store_factor_qk_block(store_tiled, store_thr, block_coords, aqk_blocks, qk_acc, valid_tokens, scale, qb, kb)
+                _store_factor_erase_block(
+                    store_tiled, store_thr, block_coords, inv_blocks, s_diagonal, er_acc, valid_tokens, qb, kb
+                )
 
     # Zero strictly-upper blocks of s_aqk & s_inverse across all 4 warps
     zero_bf16 = cute.make_rmem_tensor(thread_mma.partition_shape_C((_FACTOR_BLOCK, _FACTOR_BLOCK)), cutlass.BFloat16)
-    zero_f16 = cute.make_rmem_tensor(thread_mma.partition_shape_C((_FACTOR_BLOCK, _FACTOR_BLOCK)), cutlass.Float16)
     zero_bf16.fill(0.0)
-    zero_f16.fill(0.0)
     for pair_idx in cutlass.range_constexpr(len(_FACTOR_UPPER_PAIRS)):
         if warp_index == cutlass.Int32(pair_idx % 4):
             qb, kb = _FACTOR_UPPER_PAIRS[pair_idx]
-            cute.copy(qk_st_tiled, qk_st_thr.retile(zero_bf16), qk_st_thr.partition_D(aqk_blocks[None, None, qb, kb]))
-            cute.copy(er_st_tiled, er_st_thr.retile(zero_f16), er_st_thr.partition_D(inv_blocks[None, None, qb, kb]))
+            cute.copy(store_tiled, store_thr.retile(zero_bf16), store_thr.partition_D(aqk_blocks[None, None, qb, kb]))
+            cute.copy(store_tiled, store_thr.retile(zero_bf16), store_thr.partition_D(inv_blocks[None, None, qb, kb]))
 
 
 class GDN2K1Kernel:
-    """Chunk-parallel Hq-only intra-chunk factor + inverse kernel (0-Spill, 3 CTAs/SM)."""
+    """Chunk-parallel Hq-only intra-chunk factor + inverse kernel."""
 
     def __init__(
         self,
@@ -301,7 +330,7 @@ class GDN2K1Kernel:
         tok_op_layout = cute.tile_to_shape(op_atom, (CHUNK_SIZE, CHUNK_SIZE), (0, 1))
         inv_layout = cute.make_layout((CHUNK_SIZE, CHUNK_SIZE), stride=(CHUNK_SIZE + 8, 1))
         gs_delta_layout = cute.make_layout((HEAD_SIZE, 2), stride=(1, HEAD_SIZE))
-        gs_half_layout = cute.make_layout((HEAD_SIZE, _FACTOR_SUB_BLOCKS), stride=(1, HEAD_SIZE))
+        gs_split_layout = cute.make_layout((HEAD_SIZE, _FACTOR_SUB_BLOCKS), stride=(1, HEAD_SIZE))
         tail_block_layout = cute.make_layout((_WGMMA_K, _FACTOR_SUB_BLOCKS), stride=(1, _WGMMA_K))
 
         q_heads = cute.size(q, mode=[1])
@@ -383,10 +412,21 @@ class GDN2K1Kernel:
             k_prime: cute.struct.Align[cute.struct.MemRange[cutlass.BFloat16, cute.cosize(key_op_layout)], 128]
             key_tail_tile: cute.struct.Align[cute.struct.MemRange[cutlass.BFloat16, cute.cosize(kt_tile_layout)], 128]
             gs_delta: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, cute.cosize(gs_delta_layout)], 128]
-            gs_half: cute.struct.Align[cute.struct.MemRange[cutlass.BFloat16, cute.cosize(gs_half_layout)], 128]
+            gs_split: cute.struct.Align[cute.struct.MemRange[cutlass.Uint16, cute.cosize(gs_split_layout)], 128]
             tail_block: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, cute.cosize(tail_block_layout)], 128]
             sub_g0: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, cute.cosize(tail_block_layout)], 128]
 
+        # These aliases depend on the exact sizes of the two-stage raw buffers.
+        assert cute.cosize(raw_layout) == 2048
+        assert cute.cosize(raw_g_layout) == 2048
+        assert cute.cosize(key_op_layout) == 8192
+        assert cute.cosize(kt_tile_layout) == 2048
+        assert cute.cosize(tok_op_layout) == 4096
+        assert cute.cosize(inv_layout) == 4600
+        assert cute.cosize(gs_delta_layout) == 256
+        assert cute.cosize(gs_split_layout) == 512
+        assert cute.cosize(tail_block_layout) == 64
+        assert SharedStorage.size_in_bytes() == 76416
         self.shared_storage = SharedStorage
         self.kernel(
             q_atom,
@@ -421,7 +461,7 @@ class GDN2K1Kernel:
             tok_op_layout,
             inv_layout,
             gs_delta_layout,
-            gs_half_layout,
+            gs_split_layout,
             tail_block_layout,
         ).launch(
             grid=(total_chunks, num_q_heads, 1),
@@ -465,7 +505,7 @@ class GDN2K1Kernel:
         tok_op_layout: cute.ComposedLayout,
         inv_layout: cute.Layout,
         gs_delta_layout: cute.Layout,
-        gs_half_layout: cute.Layout,
+        gs_split_layout: cute.Layout,
         tail_block_layout: cute.Layout,
     ) -> None:
         tid, _, _ = cute.arch.thread_idx()
@@ -499,7 +539,7 @@ class GDN2K1Kernel:
             s_k_prime = storage.k_prime.get_tensor(key_op_layout.outer, swizzle=key_op_layout.inner)
             s_kt_tile = storage.key_tail_tile.get_tensor(kt_tile_layout.outer, swizzle=kt_tile_layout.inner)
             s_gs_delta = storage.gs_delta.get_tensor(gs_delta_layout)
-            s_gs_half = storage.gs_half.get_tensor(gs_half_layout)
+            s_gs_split = storage.gs_split.get_tensor(gs_split_layout)
             s_tail_block = storage.tail_block.get_tensor(tail_block_layout)
             s_sub_g0 = storage.sub_g0.get_tensor(tail_block_layout)
 
@@ -508,9 +548,22 @@ class GDN2K1Kernel:
                 tok_op_layout.outer,
             )
             s_inverse = cute.make_tensor(
-                cute.recast_ptr(storage.raw_b.data_ptr(), dtype=cutlass.Float16),
+                cute.recast_ptr(storage.raw_b.data_ptr(), dtype=cutlass.BFloat16),
                 inv_layout,
             )
+            # After raw_pipe drains, raw_b + raw_g span 12,288 bytes.
+            # Inverse occupies [0, 9200), FP32 seeds [10240, 12288).
+            diag_layout = cute.make_layout((8, 8, 8), stride=(8, 1, 64))
+            assert cute.cosize(diag_layout) == 512
+            diag_offset = cute.cosize(raw_g_layout) - cute.cosize(diag_layout)
+            s_diagonal = cute.make_tensor(
+                cute.recast_ptr(storage.raw_g.data_ptr(), dtype=cutlass.Float32) + diag_offset, diag_layout
+            )
+            # k_prime is dead after factor publication. The inverse uses
+            # its first 4096 bytes until the barrier before the Akk repack.
+            partial_layout = cute.make_layout((32, 16, 2), stride=(1, 32, 512))
+            assert cute.cosize(partial_layout) == 1024
+            s_partial = cute.make_tensor(cute.recast_ptr(storage.k_prime.data_ptr(), dtype=cutlass.Float32), partial_layout)
             s_akk = cute.make_tensor(
                 cute.recast_ptr(storage.k_prime.data_ptr(), swizzle_=tok_op_layout.inner, dtype=cutlass.BFloat16),
                 tok_op_layout.outer,
@@ -670,10 +723,7 @@ class GDN2K1Kernel:
                         ws_gs_delta[chunk_idx, q_head, warp_idx, kc] = delta_val
                         if warp_idx >= cutlass.Int32(2):
                             s_gs_delta[kc, warp_idx - cutlass.Int32(2)] = delta_val
-                        half_exp = cutlass.Float32(-0.5) * k_ref_minus_bs
-                        if half_exp > cutlass.Float32(126.0):
-                            half_exp = cutlass.Float32(126.0)
-                        s_gs_half[kc, warp_idx] = cutlass.BFloat16(cute.math.exp2(half_exp, fastmath=True))
+                        s_gs_split[kc, warp_idx] = _pack_split(-k_ref_minus_bs)
                         if warp_idx == cutlass.Int32(3):
                             ws_gamma_end[chunk_idx, q_head, kc] = cute.math.exp2(k_ref_minus_bs, fastmath=True)
 
@@ -748,12 +798,8 @@ class GDN2K1Kernel:
                             fold_start = last_token
                         g_fold_ref = cutlass.Float32(s_raw_g[fold_ref, tc, st])
                         g_end_blk = cutlass.Float32(s_raw_g[last_token, tc, st])
-                        part_half_exp = (cutlass.Float32(s_raw_g[fold_start, tc, st]) - g_fold_ref) * cutlass.Float32(
-                            0.5 * _INV_LN2
-                        )
-                        if part_half_exp > cutlass.Float32(126.0):
-                            part_half_exp = cutlass.Float32(126.0)
-                        s_gs_half[kc, sb] = cutlass.BFloat16(cute.math.exp2(part_half_exp, fastmath=True))
+                        u = (cutlass.Float32(s_raw_g[fold_start, tc, st]) - g_fold_ref) * cutlass.Float32(_INV_LN2)
+                        s_gs_split[kc, sb] = _pack_split(u)
                         s_tail_block[tc, sb] = cute.math.exp2(
                             (g_end_blk - g_fold_ref) * cutlass.Float32(_INV_LN2),
                             fastmath=True,
@@ -813,6 +859,7 @@ class GDN2K1Kernel:
                 raw_pipe.consumer_release(raw_cons)
                 raw_cons.advance()
 
+            # All raw reads must finish before publishing into raw_q/k/b/g.
             cute.arch.barrier(barrier_id=_K1_BARRIER, number_of_threads=_WARP_GROUP_SIZE)
 
             if warp_idx == cutlass.Int32(0):
@@ -841,12 +888,14 @@ class GDN2K1Kernel:
                 s_erase_bar,
                 s_k_prime,
                 s_gs_delta,
-                s_gs_half,
+                s_gs_split,
                 s_aqk,
                 s_inverse,
+                s_diagonal,
                 valid_tokens,
                 scale,
             )
+            # Publish FP32 seeds and BF16 blocks, and retire k_prime reads.
             cute.arch.barrier(barrier_id=_K1_BARRIER, number_of_threads=_WARP_GROUP_SIZE)
 
             if warp_idx == cutlass.Int32(0):
@@ -861,7 +910,8 @@ class GDN2K1Kernel:
                 cute.copy(aqk_s2g_atom, aqk_s, aqk_g[(None, qh_idx)])
                 kt_store_pipe.producer_commit()
 
-            CollectiveInverse().run(s_inverse, _K1_BARRIER)
+            CollectiveInverse().run(s_inverse, s_diagonal, s_partial, _K1_BARRIER)
+            # Finish the FP32 reduction before s_akk overwrites s_partial.
             cute.arch.barrier(barrier_id=_K1_BARRIER, number_of_threads=_WARP_GROUP_SIZE)
 
             for linear in cutlass.range(tid, CHUNK_SIZE * CHUNK_SIZE, _WARP_GROUP_SIZE, unroll=4):
@@ -869,7 +919,7 @@ class GDN2K1Kernel:
                 col = linear % cutlass.Int32(CHUNK_SIZE)
                 akk_val = cutlass.BFloat16(0.0)
                 if row >= col:
-                    akk_val = cutlass.BFloat16(s_inverse[row, col])
+                    akk_val = s_inverse[row, col]
                 s_akk[row, col] = akk_val
             cute.arch.barrier(barrier_id=_K1_BARRIER, number_of_threads=_WARP_GROUP_SIZE)
 

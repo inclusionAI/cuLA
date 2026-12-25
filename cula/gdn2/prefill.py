@@ -199,18 +199,6 @@ def _overlaps(left: torch.Tensor, right: torch.Tensor) -> bool:
     return left_start < right_end and right_start < left_end
 
 
-def _reject_writable_overlap(
-    name: str,
-    writable: torch.Tensor,
-    read_only: dict[str, torch.Tensor],
-) -> None:
-    for other_name, other in read_only.items():
-        if _overlaps(writable, other):
-            raise ValueError(
-                f"{name} must not overlap read-only tensor {other_name}",
-            )
-
-
 def _validate_device_contents(
     cu_seqlens: torch.Tensor,
     g: torch.Tensor,
@@ -251,29 +239,37 @@ def _validate_device_contents(
             raise ValueError(
                 f"{name} must contain finite values in [0,1]",
             )
+    init_slots = []
     if initial_state is not None and initial_state_indices is not None:
         pool_size = initial_state.shape[0]
-        slots = [int(v) for v in initial_state_indices.detach().cpu().tolist()]
-        for slot in slots:
+        init_slots = [int(v) for v in initial_state_indices.detach().cpu().tolist()]
+        for slot in init_slots:
             if slot < -1 or slot >= pool_size:
                 raise ValueError(
                     f"initial_state_indices entry {slot} out of range [-1, {pool_size})",
                 )
     if output_state is not None and final_state_indices is not None:
         pool_size = output_state.shape[0]
-        slots = [int(v) for v in final_state_indices.detach().cpu().tolist()]
-        active_slots: set[int] = set()
-        for slot in slots:
+        final_slots = [int(v) for v in final_state_indices.detach().cpu().tolist()]
+        writers: dict[int, int] = {}
+        for j, slot in enumerate(final_slots):
             if slot < -1 or slot >= pool_size:
                 raise ValueError(
                     f"final_state_indices entry {slot} out of range [-1, {pool_size})",
                 )
             if slot >= 0:
-                if slot in active_slots:
+                if slot in writers:
                     raise ValueError(
                         f"duplicate non-negative final_state_indices entry {slot} would race",
                     )
-                active_slots.add(slot)
+                writers[slot] = j
+        if initial_state is not None and _overlaps(initial_state, output_state):
+            for i, slot in enumerate(init_slots):
+                if slot >= 0 and writers.get(slot, i) != i:
+                    raise ValueError(
+                        f"cross-sequence state slot conflict: sequence {i} reads slot {slot} "
+                        f"written by sequence {writers[slot]} in the same pool",
+                    )
 
 
 def _prepare_inputs(
@@ -630,6 +626,13 @@ def chunk_gdn2(
     (where slot ``-1`` denotes zero initial state or skipped final store), and
     intracard context parallelism via ``use_intracard_cp`` (``"auto"``,
     ``True``, or ``False``).
+
+    Non-negative final slots must be unique. When both indexed states use
+    the same pool, a sequence may update its own initial slot in place, but
+    must never write a slot another sequence reads. Multiple sequences may
+    share a read-only slot. These are caller preconditions on every launch
+    and graph replay. Use ``validate_inputs=True`` outside capture for
+    synchronous value checks. The default only checks tensor metadata.
     """
 
     inputs = _prepare_inputs(
@@ -678,13 +681,18 @@ def warmup_sm90_gdn2(
     output_final_state: bool = True,
     paged_state: bool = False,
     cu_seqlens_dtype: torch.dtype = torch.int32,
+    initial_state_indices_dtype: torch.dtype | None = None,
+    final_state_indices_dtype: torch.dtype | None = None,
     strided_inputs: bool = False,
     include_large_batch: bool = False,
     max_tokens: int = 4096,
     device: torch.device | int | str | None = None,
 ) -> int:
-    """Pre-compile GDN2 SM90a specializations and pre-size the workspace slab
-    before serving or CUDA Graph capture.
+    """Pre-compile standard GDN2 SM90a routes and pre-size the eager workspace.
+
+    Each paged index dtype defaults to ``cu_seqlens_dtype``. For FORCE CP,
+    warm up ``chunk_gdn2`` with the actual target shape and options before
+    capture. Captured graphs allocate their own scratch.
 
     Returns the number of newly compiled cache entries.
     """
@@ -731,7 +739,10 @@ def warmup_sm90_gdn2(
             cu = torch.tensor(offsets, dtype=cu_seqlens_dtype, device=dev)
             if paged_state:
                 pool = torch.zeros(n_seq + 1, num_v_heads, VALUE_SIZE, HEAD_SIZE, dtype=torch.float32, device=dev)
-                idx_t = torch.arange(n_seq, dtype=cu_seqlens_dtype, device=dev)
+                init_dtype = cu_seqlens_dtype if initial_state_indices_dtype is None else initial_state_indices_dtype
+                final_dtype = cu_seqlens_dtype if final_state_indices_dtype is None else final_state_indices_dtype
+                init_idx = torch.arange(n_seq, dtype=init_dtype, device=dev) if has_initial_state else None
+                final_idx = torch.arange(n_seq, dtype=final_dtype, device=dev) if output_final_state else None
                 chunk_gdn2(
                     q,
                     k,
@@ -742,8 +753,8 @@ def warmup_sm90_gdn2(
                     initial_state=pool if has_initial_state else None,
                     output_final_state=output_final_state,
                     output_state=pool if output_final_state else None,
-                    initial_state_indices=idx_t if has_initial_state else None,
-                    final_state_indices=idx_t if output_final_state else None,
+                    initial_state_indices=init_idx,
+                    final_state_indices=final_idx,
                     cu_seqlens=cu,
                     use_intracard_cp=False,
                 )

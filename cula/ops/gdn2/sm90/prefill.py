@@ -32,7 +32,7 @@ from . import (
     SUPPORTED_GVA_RATIOS,
     CPMode,
 )
-from .cp_driver import plan_intracard_cp, run_intracard_cp
+from .cp_driver import clear_cp_caches, plan_intracard_cp, run_intracard_cp
 from .gdn2_k1_kernel import GDN2ChunkMetaKernel, GDN2K1Kernel
 from .gdn2_k2_kernel import GDN2K2Kernel
 
@@ -60,6 +60,8 @@ _GET_CUDA_DEV = getattr(torch._C, "_cuda_getDevice", None)
 
 
 def _get_dummy_i32(device: torch.device) -> torch.Tensor:
+    if torch.cuda.is_current_stream_capturing():
+        return torch.empty(1, dtype=torch.int32, device=device)
     idx = device.index if device.index is not None else torch.cuda.current_device()
     buf = _DUMMY_I32.get(idx)
     if buf is None:
@@ -171,15 +173,17 @@ def _slice_workspace(
 ) -> tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None]:
     """Return 128-byte aligned workspace views from a single per-stream slab.
 
-    Safe under CUDA Graph capture: reuses pre-warmed slabs if large enough, or
-    allocates a private graph-pool slab without mutating ``_WS_SLABS``.
+    Capture allocates from the graph pool so eager growth, reuse and cache
+    clearing cannot invalidate addresses recorded by the graph.
     """
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    slab = _WS_SLABS.get((dev_idx, stream_ptr))
-    vkey = (dev_idx, stream_ptr, total_chunks, num_q_heads, num_sequences if need_meta else 0, need_meta)
-    if slab is not None:
+    is_cap = torch.cuda.is_current_stream_capturing()
+    if not is_cap:
+        dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+        slab_key = (dev_idx, stream_ptr)
+        vkey = (dev_idx, stream_ptr, total_chunks, num_q_heads, num_sequences if need_meta else 0, need_meta)
+        slab = _WS_SLABS.get(slab_key)
         cached_v = _WS_VIEWS.get(vkey)
-        if cached_v is not None and cached_v[0] == slab.data_ptr():
+        if slab is not None and cached_v is not None and cached_v[0] == slab.data_ptr():
             return cached_v[1], cached_v[2]
     n_qbar = total_chunks * num_q_heads * CHUNK_SIZE * HEAD_SIZE
     n_tok = total_chunks * num_q_heads * CHUNK_SIZE * CHUNK_SIZE
@@ -210,21 +214,11 @@ def _slice_workspace(
         offsets.append(cursor)
         cursor += _align128(n_bytes)
 
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    slab_key = (dev_idx, stream_ptr)
-    slab = _WS_SLABS.get(slab_key)
-    is_cap = torch.cuda.is_current_stream_capturing()
-    if slab is None or slab.numel() < cursor:
-        new_slab = torch.empty((cursor,), dtype=torch.uint8, device=device)
-        if not is_cap:
-            _WS_SLABS[slab_key] = new_slab
-        slab = new_slab
-
-    slab_ptr = slab.data_ptr()
-    vkey = (dev_idx, stream_ptr, total_chunks, num_q_heads, num_sequences if need_meta else 0, need_meta)
-    cached_v = _WS_VIEWS.get(vkey)
-    if cached_v is not None and cached_v[0] == slab_ptr:
-        return cached_v[1], cached_v[2]
+    if is_cap:
+        slab = torch.empty(cursor, dtype=torch.uint8, device=device)
+    elif slab is None or slab.numel() < cursor:
+        slab = torch.empty(cursor, dtype=torch.uint8, device=device)
+        _WS_SLABS[slab_key] = slab
 
     views = [slab[off : off + n_bytes].view(dtype).view(shape) for (shape, dtype, n_bytes), off in zip(specs, offsets)]
     ws = tuple(views[:7])
@@ -232,7 +226,7 @@ def _slice_workspace(
     if not is_cap:
         if len(_WS_VIEWS) >= 4096:
             _WS_VIEWS.clear()
-        _WS_VIEWS[vkey] = (slab_ptr, ws, meta)
+        _WS_VIEWS[vkey] = (slab.data_ptr(), ws, meta)
     return ws, meta
 
 
@@ -242,7 +236,7 @@ def preallocate_workspace(
     num_q_heads: int,
     max_sequences: int = 32,
 ) -> int:
-    """Pre-size the current stream's workspace slab (recommended before CUDA Graph capture)."""
+    """Pre-size the current stream's eager workspace slab outside CUDA Graph capture."""
     stream_ptr = torch.cuda.current_stream(device).cuda_stream
     max_chunks = _max_packed_chunks(max_tokens, min(max_sequences, max_tokens))
     _slice_workspace(
@@ -258,9 +252,10 @@ def preallocate_workspace(
 
 
 def clear_workspace() -> None:
-    """Release all cached per-stream SM90 GDN2 workspace slabs and view entries."""
+    """Drop eager workspace and CP caches without affecting captured graphs."""
     _WS_SLABS.clear()
     _WS_VIEWS.clear()
+    clear_cp_caches()
 
 
 def _compile_meta(
