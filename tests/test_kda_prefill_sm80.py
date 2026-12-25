@@ -611,3 +611,60 @@ def test_sm80_prefill_rejects_io_state_overlaps(kind: str):
     with pytest.raises(ValueError, match=match):
         kda_prefill(q, k, v, g, beta, **kwargs)
     assert torch.equal(buf, before)
+
+
+def test_sm80_prefill_accepts_exact_inplace_out_v_and_state_with_tail():
+    B, T, H = 1, 17, 1
+    q, k, v, g, beta, A_log, dt_bias, h0 = _make_inputs(B, T, H, with_state=True, seed=49)
+    o_ref, ht_ref = _run(q, k, v, g, beta, A_log, dt_bias, h0.clone(), output_final_state=True)
+    v_alias = v.clone()
+    h_alias = h0.clone()
+    with torch.no_grad():
+        o_got, ht_got = kda_prefill(
+            q,
+            k,
+            v_alias,
+            g,
+            beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            initial_state=h_alias,
+            final_state=h_alias,
+            output_final_state=True,
+            use_beta_sigmoid_in_kernel=True,
+            safe_gate=True,
+            lower_bound=-5.0,
+            out=v_alias,
+        )
+    _assert_close("output", o_ref, o_got)
+    _assert_close("state", ht_ref, ht_got)
+
+
+def test_sm80_prefill_accepts_exact_inplace_out_v_and_state_varlen():
+    T, H = 21, 1
+    q, k, v, g, beta, A_log, dt_bias, h0 = _make_inputs(1, T, H, with_state=True, n_state=2, seed=50)
+    cu = torch.tensor([0, 5, 21], device="cuda", dtype=torch.int32)
+    o_ref, ht_ref = _run(q, k, v, g, beta, A_log, dt_bias, h0.clone(), output_final_state=True, cu_seqlens=cu)
+    v_alias = v.clone()
+    h_alias = h0.clone()
+    with torch.no_grad():
+        o_got, ht_got = kda_prefill(
+            q,
+            k,
+            v_alias,
+            g,
+            beta,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            initial_state=h_alias,
+            final_state=h_alias,
+            output_final_state=True,
+            use_beta_sigmoid_in_kernel=True,
+            safe_gate=True,
+            lower_bound=-5.0,
+            cu_seqlens=cu,
+            cu_seqlens_cpu=cu.cpu(),
+            out=v_alias,
+        )
+    _assert_close("output", o_ref, o_got)
+    _assert_close("state", ht_ref, ht_got)
