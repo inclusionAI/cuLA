@@ -11,6 +11,7 @@ chunkwise backward GEMMs with warp-level ``mma.sync.m16n8k16``.  All tiles are
 from __future__ import annotations
 
 import math
+import weakref
 
 import cuda.bindings.driver as cuda_drv
 import cutlass
@@ -473,8 +474,8 @@ _cu_stream_cache: dict[int, cuda_drv.CUstream] = {}
 _warm_compiled_cache: dict = {}
 
 
-def _get_current_custream() -> cuda_drv.CUstream:
-    ptr = int(torch.cuda.current_stream().cuda_stream)
+def _get_current_custream(device: torch.device | None = None) -> cuda_drv.CUstream:
+    ptr = int(torch.cuda.current_stream(device).cuda_stream)
     cached = _cu_stream_cache.get(ptr)
     if cached is None:
         if len(_cu_stream_cache) >= 64:
@@ -482,6 +483,77 @@ def _get_current_custream() -> cuda_drv.CUstream:
         cached = cuda_drv.CUstream(ptr)
         _cu_stream_cache[ptr] = cached
     return cached
+
+
+def _validated_cu_seqlens(cu_seqlens: torch.Tensor, total_t: int) -> list[int]:
+    cu_values = cu_seqlens.detach().to("cpu").tolist()
+    if cu_values[0] != 0:
+        raise ValueError(f"cu_seqlens must start at 0, got {cu_values[0]}")
+    if cu_values[-1] != total_t:
+        raise ValueError(f"cu_seqlens[-1] must equal T_total={total_t}, got {cu_values[-1]}")
+    if any(b < a for a, b in zip(cu_values, cu_values[1:])):
+        raise ValueError("cu_seqlens must be non-decreasing")
+    return cu_values
+
+
+def _validate_chunk_map(
+    cu_seqlens: torch.Tensor,
+    chunk_indices: torch.Tensor,
+    total_t: int,
+    chunk_size: int,
+) -> None:
+    """Validate packed chunk metadata and ensure every chunk token row is covered."""
+    cu_values = _validated_cu_seqlens(cu_seqlens, total_t)
+    seq_lens = [b - a for a, b in zip(cu_values, cu_values[1:])]
+    tiles_per_seq = [(length + chunk_size - 1) // chunk_size for length in seq_lens]
+    expected_chunks = sum(tiles_per_seq)
+    total_nt = int(chunk_indices.shape[0])
+    if total_nt != expected_chunks:
+        raise ValueError(f"chunk_indices must cover every sequence chunk: expected {expected_chunks}, got {total_nt}")
+    ci_cpu = chunk_indices.detach().to("cpu")
+    batch = ci_cpu[:, 0].to(torch.int64)
+    tile = ci_cpu[:, 1].to(torch.int64)
+    num_seqs = len(seq_lens)
+    if torch.any(batch < 0) or torch.any(batch >= num_seqs):
+        raise ValueError(f"chunk_indices batch ids must be in [0, {num_seqs})")
+    limits = torch.tensor(tiles_per_seq, dtype=torch.int64)
+    if torch.any(tile < 0) or torch.any(tile >= limits[batch]):
+        raise ValueError("chunk_indices tile ids must be within each sequence's chunk range")
+    if torch.unique(torch.stack((batch, tile), dim=1), dim=0).shape[0] != total_nt:
+        raise ValueError("chunk_indices must not contain duplicate (batch, tile) entries")
+
+
+_CHUNK_MAP_VALIDATION_CACHE: dict[tuple, tuple[weakref.ReferenceType, weakref.ReferenceType, tuple]] = {}
+
+
+def _validate_chunk_map_cached(
+    cu_seqlens: torch.Tensor,
+    chunk_indices: torch.Tensor,
+    total_t: int,
+    chunk_size: int,
+) -> None:
+    key = (id(cu_seqlens), id(chunk_indices), total_t, chunk_size)
+    attrs = (
+        cu_seqlens.data_ptr(),
+        chunk_indices.data_ptr(),
+        tuple(cu_seqlens.shape),
+        tuple(chunk_indices.shape),
+        int(cu_seqlens._version),
+        int(chunk_indices._version),
+        str(cu_seqlens.device),
+        str(chunk_indices.device),
+        cu_seqlens.dtype,
+        chunk_indices.dtype,
+    )
+    entry = _CHUNK_MAP_VALIDATION_CACHE.get(key)
+    if entry is not None:
+        cu_ref, ci_ref, cached_attrs = entry
+        if cu_ref() is cu_seqlens and ci_ref() is chunk_indices and cached_attrs == attrs:
+            return
+    _validate_chunk_map(cu_seqlens, chunk_indices, total_t, chunk_size)
+    if len(_CHUNK_MAP_VALIDATION_CACHE) >= 64:
+        _CHUNK_MAP_VALIDATION_CACHE.pop(next(iter(_CHUNK_MAP_VALIDATION_CACHE)))
+    _CHUNK_MAP_VALIDATION_CACHE[key] = (weakref.ref(cu_seqlens), weakref.ref(chunk_indices), attrs)
 
 
 def _get_compiled_bwd_wy(H: int, HV: int, K: int, V: int, beta_dtype: torch.dtype, device: torch.device):
@@ -594,6 +666,7 @@ def chunk_kda_bwd_wy_dqkg_fused(
         raise ValueError(f"SM80 bwd_wy_dqkg requires V={HEAD_DIM}, got V={V}")
     if B <= 0 or T <= 0:
         raise ValueError(f"B and T must be positive, got B={B}, T={T}")
+    T_total = B * T
     device = q.device
     if not device.type == "cuda":
         raise ValueError("SM80 bwd_wy_dqkg requires CUDA tensors")
@@ -603,6 +676,9 @@ def chunk_kda_bwd_wy_dqkg_fused(
         raise TypeError("scale must be a finite number")
     if not math.isfinite(float(scale)):
         raise ValueError("scale must be finite")
+    with torch.cuda.device(device):
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("SM80 bwd_wy_dqkg does not support CUDA graph capture: chunk-map validation runs on the host")
 
     expected = {
         "q": (q, (B, T, H, K), torch.bfloat16),
@@ -642,7 +718,9 @@ def chunk_kda_bwd_wy_dqkg_fused(
         if tensor.data_ptr() % 16 != 0:
             raise ValueError(f"{name} data pointer must be 16-byte aligned")
 
-    if cu_seqlens is None:
+    cu_seqlens_generated = cu_seqlens is None
+    chunk_indices_generated = chunk_indices is None
+    if cu_seqlens_generated:
         cu_seqlens = prepare_uniform_cu_seqlens(B, T, device, torch.int32)
     if not isinstance(cu_seqlens, torch.Tensor):
         raise TypeError("cu_seqlens must be a tensor")
@@ -650,7 +728,9 @@ def chunk_kda_bwd_wy_dqkg_fused(
         raise ValueError("cu_seqlens must be a rank-1 int32 tensor with at least 2 entries")
     if cu_seqlens.device != device or not cu_seqlens.is_contiguous() or cu_seqlens.data_ptr() % 4 != 0:
         raise ValueError("cu_seqlens must be contiguous on the input device")
-    if chunk_indices is None:
+    if chunk_indices_generated:
+        if not cu_seqlens_generated:
+            _validated_cu_seqlens(cu_seqlens, T_total)
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
     if not isinstance(chunk_indices, torch.Tensor):
         raise TypeError("chunk_indices must be a tensor")
@@ -677,42 +757,44 @@ def chunk_kda_bwd_wy_dqkg_fused(
     if total_units > (1 << 31) - 1:
         raise ValueError(f"SM80 bwd_wy_dqkg work units exceed grid.x limit: {total_units}")
 
-    T_total = B * T
-    dq = torch.empty(1, T_total, HV, K, dtype=torch.float32, device=device)
-    dk = torch.empty(1, T_total, HV, K, dtype=torch.float32, device=device)
-    dv2 = torch.empty(1, T_total, HV, V, dtype=torch.bfloat16, device=device)
-    db = torch.empty(1, T_total, HV, dtype=torch.float32, device=device)
-    dg = torch.empty(1, T_total, HV, K, dtype=torch.float32, device=device)
-    dA = torch.empty(1, T_total, HV, BT, dtype=torch.float32, device=device)
+    with torch.cuda.device(device):
+        if not (cu_seqlens_generated and chunk_indices_generated):
+            _validate_chunk_map_cached(cu_seqlens, chunk_indices, T_total, chunk_size)
+        dq = torch.empty(1, T_total, HV, K, dtype=torch.float32, device=device)
+        dk = torch.empty(1, T_total, HV, K, dtype=torch.float32, device=device)
+        dv2 = torch.empty(1, T_total, HV, V, dtype=torch.bfloat16, device=device)
+        db = torch.empty(1, T_total, HV, dtype=torch.float32, device=device)
+        dg = torch.empty(1, T_total, HV, K, dtype=torch.float32, device=device)
+        dA = torch.empty(1, T_total, HV, BT, dtype=torch.float32, device=device)
 
-    compiled = _get_compiled_bwd_wy(H, HV, K, V, beta.dtype, device)
-    compiled(
-        do.view(T_total, HV, V),
-        h.view(total_nt, HV, K, V),
-        v_new.view(T_total, HV, V),
-        dh.view(total_nt, HV, K, V),
-        g.view(T_total, HV, K),
-        q.view(T_total, H, K),
-        k.view(T_total, H, K),
-        dq.view(T_total, HV, K),
-        dk.view(T_total, HV, K),
-        dg.view(T_total, HV, K),
-        dv.view(T_total, HV, V),
-        v.view(T_total, HV, V),
-        A.view(T_total, HV, BT),
-        dA.view(T_total, HV, BT),
-        dv2.view(T_total, HV, V),
-        db.view(T_total, HV),
-        beta.view(T_total, HV),
-        cu_seqlens,
-        chunk_indices,
-        cu_seqlens.shape[0] - 1,
-        T_total,
-        total_nt,
-        total_units,
-        cutlass.Float32(float(scale)),
-        _get_current_custream(),
-    )
+        compiled = _get_compiled_bwd_wy(H, HV, K, V, beta.dtype, device)
+        compiled(
+            do.view(T_total, HV, V),
+            h.view(total_nt, HV, K, V),
+            v_new.view(T_total, HV, V),
+            dh.view(total_nt, HV, K, V),
+            g.view(T_total, HV, K),
+            q.view(T_total, H, K),
+            k.view(T_total, H, K),
+            dq.view(T_total, HV, K),
+            dk.view(T_total, HV, K),
+            dg.view(T_total, HV, K),
+            dv.view(T_total, HV, V),
+            v.view(T_total, HV, V),
+            A.view(T_total, HV, BT),
+            dA.view(T_total, HV, BT),
+            dv2.view(T_total, HV, V),
+            db.view(T_total, HV),
+            beta.view(T_total, HV),
+            cu_seqlens,
+            chunk_indices,
+            cu_seqlens.shape[0] - 1,
+            T_total,
+            total_nt,
+            total_units,
+            cutlass.Float32(float(scale)),
+            _get_current_custream(device),
+        )
 
     dq = dq.reshape(B, T, HV, K)
     dk = dk.reshape(B, T, HV, K)

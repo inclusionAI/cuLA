@@ -92,9 +92,9 @@ reference path; well inside the existing `1e-2` backward tolerance.
 
 | Shape | cuLA SM80 (ms) | Triton reference (ms) | Triton/cuLA |
 |---|---:|---:|---:|
-| `B=1,T=512,H=HV=4` | 0.1380 | 0.1024 | 0.74x |
-| `B=1,T=512,H=HV=8` | 0.1394 | 0.1270 | 0.91x |
-| `B=1,T=512,H=4,HV=8` (GVA) | 0.1394 | 0.1235 | 0.89x |
+| `B=1,T=512,H=HV=4` | 0.1393 | 0.1023 | 0.73x |
+| `B=1,T=512,H=HV=8` | 0.1425 | 0.1266 | 0.89x |
+| `B=1,T=512,H=4,HV=8` (GVA) | 0.1389 | 0.1249 | 0.90x |
 
 This correctness-first port is currently 1.1x-1.35x slower than the Triton baseline on these
 shapes; the simple scalar-cooperative load path is the main follow-up optimization target (no
@@ -102,9 +102,26 @@ WGMMA/TMA on SM80).
 
 ### Validation
 
-- A100-40GB pytest: `tests/test_kda_bwd_wy_dqkg_sm80.py` `12 passed` (fixed, GVA, ragged
-  varlen, partial chunks, zero-length packed sequences, beta BF16/FP32, validation failures,
-  dispatch selector; pure-torch chunk reference).
+- A100-40GB pytest: `tests/test_kda_bwd_wy_dqkg_sm80.py` `15 passed` (fixed, GVA, ragged
+  varlen, partial chunks, zero-length packed sequences, beta BF16/FP32, malformed
+  `cu_seqlens`/`chunk_indices` coverage/duplicate/OOB rejection, stale-cache invalidation
+  after in-place metadata mutation, CUDA graph capture rejection, dispatch selector;
+  pure-torch chunk reference).
 - A100-40GB compute-sanitizer: memcheck **0 errors**; racecheck **0 hazards** on fixed
   `H=2,HV=2,T=64` and ragged `cu=[0,48,112,128]` GVA cases.
 - `ruff check .` / `ruff format --check .` clean; registry surface tests pass.
+
+### Edge-case hardening notes
+
+- `cu_seqlens` values are validated (`start == 0`, `last == T_total`, non-decreasing) before
+  any `prepare_chunk_indices` call, so malformed metadata raises `ValueError` instead of a
+  CUDA-side indexing error.
+- `chunk_indices` coverage is validated against the packed sequence chunk counts: missing,
+  duplicate, extra, negative, or out-of-range `(batch, tile)` entries are rejected. Outputs
+  are therefore fully written for every valid map (including zero-length sequences).
+- Validation is cached per `(data_ptr, shape, _version, device, dtype)` with weak references;
+  in-place metadata mutations invalidate the cache. Generated default fixed metadata skips
+  the host validation path. CUDA graph capture is explicitly rejected because validation
+  performs a metadata readback.
+- Launch compilation, stream lookup, and invocation run under `torch.cuda.device(input_device)`
+  to support non-current CUDA devices safely.

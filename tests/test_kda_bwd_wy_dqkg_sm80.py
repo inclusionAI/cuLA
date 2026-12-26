@@ -276,3 +276,72 @@ def test_sm80_bwd_wy_dqkg_rejects_bad_inputs():
     bad["chunk_indices"] = torch.empty(0, 2, dtype=torch.int32, device="cuda")
     with pytest.raises(ValueError, match="at least one chunk"):
         chunk_kda_bwd_wy_dqkg_fused(**bad)
+
+
+def test_sm80_bwd_wy_dqkg_rejects_bad_chunk_maps():
+    inputs, _, _ = _inputs(1, 64, 2, 2, seed=11)
+    bad = dict(inputs)
+    bad["chunk_indices"] = torch.tensor([[0, 1]], dtype=torch.int32, device="cuda")
+    with pytest.raises(ValueError, match="tile ids"):
+        chunk_kda_bwd_wy_dqkg_fused(**bad)
+    for bad_ci, match in [
+        ([[1, 0]], "batch ids"),
+        ([[-1, 0]], "batch ids"),
+        ([[0, -1]], "tile ids"),
+    ]:
+        bad = dict(inputs)
+        bad["chunk_indices"] = torch.tensor(bad_ci, dtype=torch.int32, device="cuda")
+        with pytest.raises(ValueError, match=match):
+            chunk_kda_bwd_wy_dqkg_fused(**bad)
+
+    inputs128, _, _ = _inputs(1, 128, 2, 2, seed=12)
+    bad = dict(inputs128)
+    bad["chunk_indices"] = torch.tensor([[0, 0], [0, 0]], dtype=torch.int32, device="cuda")
+    with pytest.raises(ValueError, match="duplicate"):
+        chunk_kda_bwd_wy_dqkg_fused(**bad)
+    bad = dict(inputs128)
+    bad["chunk_indices"] = torch.tensor([[0, 0]], dtype=torch.int32, device="cuda")
+    bad["h"] = inputs128["h"][:, :1]
+    bad["dh"] = inputs128["dh"][:, :1]
+    with pytest.raises(ValueError, match="cover every sequence chunk"):
+        chunk_kda_bwd_wy_dqkg_fused(**bad)
+    bad = dict(inputs)
+    bad["chunk_indices"] = torch.tensor([[0, 0], [0, 0]], dtype=torch.int32, device="cuda")
+    bad["h"] = torch.cat((inputs["h"], inputs["h"]), dim=1)
+    bad["dh"] = torch.cat((inputs["dh"], inputs["dh"]), dim=1)
+    with pytest.raises(ValueError, match="cover every sequence chunk"):
+        chunk_kda_bwd_wy_dqkg_fused(**bad)
+
+    for cu_vals, match in [
+        ([1, 64], "must start at 0"),
+        ([0, 32], "T_total=64"),
+        ([0, 80, 64], "non-decreasing"),
+        ([0, -1, 64], "non-decreasing"),
+    ]:
+        bad = dict(inputs)
+        bad["cu_seqlens"] = torch.tensor(cu_vals, dtype=torch.int32, device="cuda")
+        bad["chunk_indices"] = torch.tensor([[0, 0]], dtype=torch.int32, device="cuda")
+        with pytest.raises(ValueError, match=match):
+            chunk_kda_bwd_wy_dqkg_fused(**bad)
+        bad = dict(inputs)
+        bad["cu_seqlens"] = torch.tensor(cu_vals, dtype=torch.int32, device="cuda")
+        with pytest.raises(ValueError, match=match):
+            chunk_kda_bwd_wy_dqkg_fused(**bad)
+
+
+def test_sm80_bwd_wy_dqkg_rejects_cuda_graph_capture():
+    inputs, _, _ = _inputs(1, 64, 2, 2, seed=13)
+    chunk_kda_bwd_wy_dqkg_fused(**inputs)
+    graph = torch.cuda.CUDAGraph()
+    with pytest.raises(RuntimeError, match="CUDA graph capture"), torch.cuda.graph(graph):
+        chunk_kda_bwd_wy_dqkg_fused(**inputs)
+
+
+def test_sm80_bwd_wy_dqkg_revalidates_mutated_chunk_map():
+    inputs, _, _ = _inputs(1, 64, 2, 2, seed=14)
+    inputs["cu_seqlens"] = torch.tensor([0, 64], dtype=torch.int32, device="cuda")
+    inputs["chunk_indices"] = torch.tensor([[0, 0]], dtype=torch.int32, device="cuda")
+    chunk_kda_bwd_wy_dqkg_fused(**inputs)
+    inputs["chunk_indices"][0, 0] = 1
+    with pytest.raises(ValueError, match="batch ids"):
+        chunk_kda_bwd_wy_dqkg_fused(**inputs)
