@@ -64,3 +64,64 @@ python benchmarks/bench_kda_sm90_prefill.py --mode both --heads 64
 ```
 
 This command reproduces the timing tables only: it discards final states and does not run compute-sanitizer. The `ht` parity figures were measured separately with final states enabled, and sanitizer was run on the full dense, dense tail, and packed varlen tail cases listed above.
+
+## KDA backward WY dq+kg (`kda_bwd_wy_dqkg_sm80`)
+
+Correctness-first SM80 port (`cula/ops/kda/sm80/bwd_wy_dqkg.py`), one 128-thread CTA per
+`(chunk, value-head)`, warp-level `mma.sync.m16n8k16` (64x64 tiles, padded SMEM,
+universal copies). Validated on A100-40GB against the in-repo Triton/FLA v0.5.0 fused kernel
+`cula.kda.chunk_bwd.chunk_kda_bwd_wy_dqkg_fused` (`BT=64`, `K=V=128`, BF16 inputs, FP32
+`g`; outputs `dq, dk, dv2, db, dg, dA`).
+
+### Parity vs Triton/FLA reference (A100-40GB)
+
+Relative L2 error on fixed and packed GVA/varlen cases:
+
+| Case | dq | dk | dv2 | db | dg | dA |
+|---|---:|---:|---:|---:|---:|---:|
+| fixed MHA `B=1,T=256,H=HV=4` | 0 | 1.6e-8 | 0 | 1.8e-7 | 7.4e-4 | 0 |
+| fixed GVA `B=2,T=200,H=2,HV=8` | 0 | 1.6e-8 | 0 | 1.7e-7 | 8.4e-4 | 0 |
+| varlen GVA `H=4,HV=16`, cu `[0,73,200,384,400]` | 0 | 1.6e-8 | 0 | 1.8e-7 | 8.3e-4 | 0 |
+| fixed GVA `B=1,T=128,H=4,HV=8`, beta BF16 | 0 | 1.6e-8 | 0 | 1.7e-7 | 7.4e-4 | 0 |
+
+The `dg` difference is confined to the last valid token row (the `m_last * dgk` term; `dg`
+elsewhere matches to ~1e-8) and is consistent with FP32 `h*dh` accumulation vs the Triton
+reference path; well inside the existing `1e-2` backward tolerance.
+
+### Timing (A100-40GB, CUDA events, 2 warmups / 8 measured)
+
+| Shape | cuLA SM80 (ms) | Triton reference (ms) | Triton/cuLA |
+|---|---:|---:|---:|
+| `B=1,T=512,H=HV=4` | 0.1393 | 0.1023 | 0.73x |
+| `B=1,T=512,H=HV=8` | 0.1425 | 0.1266 | 0.89x |
+| `B=1,T=512,H=4,HV=8` (GVA) | 0.1389 | 0.1249 | 0.90x |
+
+This correctness-first port is currently 1.1x-1.35x slower than the Triton baseline on these
+shapes; the simple scalar-cooperative load path is the main follow-up optimization target (no
+WGMMA/TMA on SM80).
+
+### Validation
+
+- A100-40GB pytest: `tests/test_kda_bwd_wy_dqkg_sm80.py` `15 passed` (fixed, GVA, ragged
+  varlen, partial chunks, zero-length packed sequences, beta BF16/FP32, malformed
+  `cu_seqlens`/`chunk_indices` coverage/duplicate/OOB rejection, stale-cache invalidation
+  after in-place metadata mutation, CUDA graph capture rejection, dispatch selector;
+  pure-torch chunk reference).
+- A100-40GB compute-sanitizer: memcheck **0 errors**; racecheck **0 hazards** on fixed
+  `H=2,HV=2,T=64` and ragged `cu=[0,48,112,128]` GVA cases.
+- `ruff check .` / `ruff format --check .` clean; registry surface tests pass.
+
+### Edge-case hardening notes
+
+- `cu_seqlens` values are validated (`start == 0`, `last == T_total`, non-decreasing) before
+  any `prepare_chunk_indices` call, so malformed metadata raises `ValueError` instead of a
+  CUDA-side indexing error.
+- `chunk_indices` coverage is validated against the packed sequence chunk counts: missing,
+  duplicate, extra, negative, or out-of-range `(batch, tile)` entries are rejected. Outputs
+  are therefore fully written for every valid map (including zero-length sequences).
+- Validation is cached per `(data_ptr, shape, _version, device, dtype)` with weak references;
+  in-place metadata mutations invalidate the cache. Generated default fixed metadata skips
+  the host validation path. CUDA graph capture is explicitly rejected because validation
+  performs a metadata readback.
+- Launch compilation, stream lookup, and invocation run under `torch.cuda.device(input_device)`
+  to support non-current CUDA devices safely.
