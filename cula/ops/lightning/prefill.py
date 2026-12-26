@@ -115,8 +115,8 @@ def _validate_packed_state_args(
             raise TypeError("initial_state_indices must be a tensor")
         if tuple(initial_state_indices.shape) != (N,):
             raise ValueError(f"initial_state_indices must have shape ({N},), got {tuple(initial_state_indices.shape)}")
-        if initial_state_indices.dtype != torch.int32:
-            raise ValueError("initial_state_indices must be int32")
+        if initial_state_indices.dtype not in (torch.int32, torch.int64):
+            raise ValueError("initial_state_indices must be int32 or int64")
     if state_pool is not None:
         if not isinstance(state_pool, torch.Tensor) or state_pool.ndim != 4:
             raise ValueError("state_pool must be a rank-4 tensor")

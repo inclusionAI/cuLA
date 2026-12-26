@@ -317,6 +317,9 @@ def test_packed_mapping_tail_store_and_state_pool_contract() -> None:
     assert "tensormap_workspace_slot = batch_idx * cutlass.Int32(self.value_heads) + value_head_idx" in kernel_text
     assert "sequence_length_use = cu_seqlens[batch_idx + cutlass.Int32(1)] - sequence_bos" in kernel_text
     assert "state_idx = initial_state_indices[batch_idx]" in kernel_text
+    assert "if state_idx >= cutlass.Int32(0):" in kernel_text
+    assert "if initial_state_indices[sequence_idx] >= cutlass.Int32(0):" in persistent_scheduler_text
+    assert "sanitize_state_indices(initial_state_indices, pool_size, Q.device)" in wrapper_text
     assert "cute.domain_offset((sequence_bos, cutlass.Int32(0)), q_head)" in kernel_text
     assert "cute.domain_offset((cutlass.Int32(0), sequence_bos), k_head)" in kernel_text
     assert "needs_tail_tensormap = sequence_idx < cutlass.Int32(self.num_sequences - 1)" in epilogue_text
@@ -502,3 +505,70 @@ def test_zero_state_semantics_cover_all_length_boundaries(sequence_length: int) 
     assert tokenwise_state is None
     assert chunkwise_state is None
     torch.testing.assert_close(chunkwise, tokenwise, atol=2.0e-6, rtol=2.0e-5)
+
+
+def _sm90_varlen_case(seq_len: int, n_seq: int, pool_size: int, indices_list, seed: int = 0):
+    import cula.lightning as public
+
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    T = seq_len * n_seq
+    q = torch.randn(1, T, 2, 128, device="cuda", dtype=torch.bfloat16, generator=generator) * 0.05
+    k = torch.randn(1, T, 2, 128, device="cuda", dtype=torch.bfloat16, generator=generator) * 0.05
+    v = torch.randn(1, T, 4, 128, device="cuda", dtype=torch.bfloat16, generator=generator) * 0.05
+    decay = torch.full((4,), 0.1, device="cuda", dtype=torch.float32)
+    cu = torch.arange(0, T + 1, seq_len, device="cuda", dtype=torch.int32)
+    pool = torch.randn(pool_size, 4, 128, 128, device="cuda", dtype=torch.float32) * 0.01
+    indices = torch.tensor(indices_list, device="cuda", dtype=torch.int32)
+    return public, q, k, v, decay, cu, pool, indices
+
+
+@pytest.mark.parametrize("persistent", [True, False])
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+    reason="SM90 CUDA device required",
+)
+def test_sm90_packed_state_indices_skip_negative_oob_and_duplicate(persistent: bool):
+    public, q, k, v, decay, cu, pool, indices = _sm90_varlen_case(64, 4, 3, [0, 0, -1, 3], seed=17)
+    initial_pool = pool.clone()
+    out, updated = public.lightning_attn_fwd_varlen(q, k, v, decay, cu, state_pool=pool, initial_state_indices=indices)
+    ref_out, ref_state = tokenwise_lightning_reference(
+        q[:, :64], k[:, :64], v[:, :64], decay, scale=1.0, initial_state=initial_pool[:1], output_final_state=True
+    )
+    assert out.shape == (1, 256, 4, 128)
+    torch.testing.assert_close(out[:, :64].float(), ref_out.float(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(updated[0], ref_state[0], atol=2e-2, rtol=2e-2)
+    assert torch.equal(updated[1], initial_pool[1])
+    assert torch.equal(updated[2], initial_pool[2])
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+    reason="SM90 CUDA device required",
+)
+def test_sm90_explicit_state_slots_capture_replay_matches_eager():
+    public, q, k, v, decay, cu, initial_pool, indices = _sm90_varlen_case(64, 2, 2, [1, 0], seed=18)
+    eager_pool = initial_pool.clone()
+    eager_out, _ = public.lightning_attn_fwd_varlen(q, k, v, decay, cu, state_pool=eager_pool, initial_state_indices=indices)
+    warm_pool = initial_pool.clone()
+    warm_indices = indices.clone()
+    public.lightning_attn_fwd_varlen(q, k, v, decay, cu, state_pool=warm_pool, initial_state_indices=warm_indices)
+    torch.cuda.synchronize()
+    pool_cap = initial_pool.clone()
+    indices_cap = indices.clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out_cap, pool_cap = public.lightning_attn_fwd_varlen(
+            q, k, v, decay, cu, state_pool=pool_cap, initial_state_indices=indices_cap
+        )
+    pool_cap.copy_(initial_pool)
+    out_cap.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out_cap.float(), eager_out.float(), atol=0.0, rtol=0.0)
+    torch.testing.assert_close(pool_cap, eager_pool, atol=0.0, rtol=0.0)
+    # Replay with a duplicate slot must not race on the shared slot.
+    indices_cap.copy_(torch.tensor([0, 0], dtype=torch.int32, device="cuda"))
+    pool_cap.copy_(initial_pool)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(pool_cap[1], initial_pool[1])

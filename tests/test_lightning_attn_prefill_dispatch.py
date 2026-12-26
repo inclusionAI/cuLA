@@ -492,3 +492,66 @@ def test_public_chunkwise_decay_preserves_lazy_sm100_cute_entrypoint() -> None:
     params = list(inspect.signature(public.LinearAttentionChunkwiseDecay.__call__).parameters)
     assert params[:4] == ["self", "q_in", "k_in", "v_in"]
     assert "workspace_in" in params and "stream" in params
+
+
+def test_packed_state_validation_accepts_int64_indices():
+    from cula.ops.lightning._state_indices import sanitize_state_indices
+
+    idx = torch.tensor([2, 0, 2, -1, 4], dtype=torch.int64)
+    safe = sanitize_state_indices(idx, 3, torch.device("cpu"))
+    assert safe.dtype == torch.int32
+    assert safe.tolist() == [2, 0, -1, -1, -1]
+
+
+def test_packed_dispatch_accepts_int64_indices_for_sm100(monkeypatch: pytest.MonkeyPatch):
+    calls = []
+
+    def backend(*args, **kwargs):
+        calls.append(kwargs)
+        return "o", "state"
+
+    module = SimpleNamespace(lightning_attn_fwd_varlen=backend)
+    monkeypatch.setattr(dispatch, "_backend_module", lambda _: ("sm100", module))
+    q = torch.empty(1, 128, 2, 128, device="meta", dtype=torch.bfloat16)
+    k = torch.empty_like(q)
+    v = torch.empty(1, 128, 4, 128, device="meta", dtype=torch.bfloat16)
+    decay = torch.empty(4, device="meta", dtype=torch.float32)
+    cu = torch.empty(3, device="meta", dtype=torch.int32)
+    pool = torch.empty(2, 4, 128, 128, device="meta", dtype=torch.float32)
+    indices = torch.empty(2, device="meta", dtype=torch.int64)
+    assert dispatch.lightning_attn_fwd_varlen(q, k, v, decay, cu, state_pool=pool, initial_state_indices=indices) == (
+        "o",
+        "state",
+    )
+    assert calls[-1]["initial_state_indices"] is indices
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA device required")
+def test_state_index_sanitizer_is_capture_safe_and_rechecks_replay():
+    from cula.ops.lightning._state_indices import sanitize_state_indices
+
+    device = torch.device("cuda")
+    indices = torch.tensor([1, 0], dtype=torch.int32, device=device)
+    sanitize_state_indices(indices, 2, device)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        safe = sanitize_state_indices(indices, 2, device)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert safe.tolist() == [1, 0]
+    indices.copy_(torch.tensor([0, 0], dtype=torch.int32, device=device))
+    graph.replay()
+    torch.cuda.synchronize()
+    assert safe.tolist() == [0, -1]
+    indices.copy_(torch.tensor([-1, 2], dtype=torch.int32, device=device))
+    graph.replay()
+    torch.cuda.synchronize()
+    assert safe.tolist() == [-1, -1]
+
+
+def test_sm100_wrapper_uses_device_sanitizer_and_kernel_guard():
+    source = (Path(__file__).resolve().parents[1] / "cula/ops/lightning/prefill_sm100.py").read_text()
+    assert "sanitize_state_indices(initial_state_indices, state_pool.shape[0], Q.device)" in source
+    assert "if state_idx < Int32(0):" in source
+    assert "if state_idx >= Int32(0):" in source
