@@ -375,3 +375,138 @@ def test_prefill_decode_e2e(H, HV):
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v", "--tb=short"])
+
+
+@pytest.mark.cula_fast
+def test_decode_reuses_compiled_kernel_across_batch_and_pool_sizes():
+    """Dynamic B and pool dimensions must reuse one compiled kernel per small/big regime."""
+    from cula.ops.lightning.decode import _get_compiled_kernel, _get_decode_cache
+
+    _get_compiled_kernel.cache_clear()
+    H, HV, D = 4, 8, 128
+    scale = D**-0.5
+    decay = torch.linspace(0.01, 0.2, HV, device="cuda", dtype=torch.float32)
+
+    small_caches = []
+    for B, pool_size in ((1, 8), (3, 16), (17, 32), (32, 48)):
+        q, k, v, state_k = make_inputs(B, H, D, HV=HV, seed=B)
+        pool = torch.zeros(pool_size, HV, D, D, device="cuda", dtype=torch.float32)
+        offsets = torch.arange(B, device="cuda", dtype=torch.int32)
+        pool[offsets] = state_k.transpose(-1, -2)
+        pool_flat = pool.view(pool_size * HV, D, D)
+        out = torch.empty(B, HV, D, device="cuda", dtype=torch.bfloat16)
+
+        linear_attention_decode(q, k, v, pool_flat, out, scale, 0, 0, 0, 0, 0, offsets, decay, D, D, D)
+        small_caches.append(_get_decode_cache(q, k, v, pool_flat, scale))
+
+        o_ref, s_ref = torch_la_decode_ref(q, k, v, state_k, decay, scale)
+        torch.testing.assert_close(out.float(), o_ref.float(), atol=5e-2, rtol=5e-2)
+        actual_state = pool[offsets].transpose(-1, -2)
+        torch.testing.assert_close(actual_state, s_ref, atol=1e-3, rtol=1e-3)
+
+    big_caches = []
+    for B, pool_size in ((33, 48), (48, 64), (64, 96)):
+        q, k, v, state_k = make_inputs(B, H, D, HV=HV, seed=B)
+        pool = torch.zeros(pool_size, HV, D, D, device="cuda", dtype=torch.float32)
+        offsets = torch.arange(B, device="cuda", dtype=torch.int32)
+        pool[offsets] = state_k.transpose(-1, -2)
+        pool_flat = pool.view(pool_size * HV, D, D)
+        out = torch.empty(B, HV, D, device="cuda", dtype=torch.bfloat16)
+
+        linear_attention_decode(q, k, v, pool_flat, out, scale, 0, 0, 0, 0, 0, offsets, decay, D, D, D)
+        big_caches.append(_get_decode_cache(q, k, v, pool_flat, scale))
+
+        o_ref, s_ref = torch_la_decode_ref(q, k, v, state_k, decay, scale)
+        torch.testing.assert_close(out.float(), o_ref.float(), atol=5e-2, rtol=5e-2)
+        actual_state = pool[offsets].transpose(-1, -2)
+        torch.testing.assert_close(actual_state, s_ref, atol=1e-3, rtol=1e-3)
+
+    assert all(c is small_caches[0] for c in small_caches)
+    assert all(c is big_caches[0] for c in big_caches)
+    assert small_caches[0] is not big_caches[0]
+    assert _get_compiled_kernel.cache_info().misses == 2
+
+    # Regression: a B=1 sliced output/offsets view with non-standard batch stride
+    # passes is_contiguous(); compiling/running it first must not break a subsequent
+    # standard contiguous multi-batch call sharing the same cache entry.
+    _get_compiled_kernel.cache_clear()
+    out_buf = torch.full((2, HV, D), -99.0, device="cuda", dtype=torch.bfloat16)
+    out_sliced = out_buf[::2]  # shape (1, HV, D), stride (2*HV*D, D, 1)
+    assert out_sliced.is_contiguous() and out_sliced.stride(0) == 2 * HV * D
+    q1, k1, v1, state_k1 = make_inputs(1, H, D, HV=HV, seed=101)
+    pool1 = torch.zeros(4, HV, D, D, device="cuda", dtype=torch.float32)
+    offsets_buf = torch.tensor([2, 0], device="cuda", dtype=torch.int32)
+    offsets1 = offsets_buf[::2]  # shape (1,), stride (2,)
+    pool1[offsets1] = state_k1.transpose(-1, -2)
+    pool1_flat = pool1.view(4 * HV, D, D)
+    linear_attention_decode(q1, k1, v1, pool1_flat, out_sliced, scale, 0, 0, 0, 0, 0, offsets1, decay, D, D, D)
+    o1_ref, s1_ref = torch_la_decode_ref(q1, k1, v1, state_k1, decay, scale)
+    torch.testing.assert_close(out_sliced.float(), o1_ref.float(), atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(pool1[offsets1].transpose(-1, -2), s1_ref, atol=1e-3, rtol=1e-3)
+    assert (out_buf[1] == -99.0).all()
+
+    q3, k3, v3, state_k3 = make_inputs(3, H, D, HV=HV, seed=103)
+    pool3 = torch.zeros(6, HV, D, D, device="cuda", dtype=torch.float32)
+    offsets3 = torch.tensor([0, 3, 5], device="cuda", dtype=torch.int32)
+    pool3[offsets3] = state_k3.transpose(-1, -2)
+    pool3_flat = pool3.view(6 * HV, D, D)
+    out3 = torch.empty(3, HV, D, device="cuda", dtype=torch.bfloat16)
+    linear_attention_decode(q3, k3, v3, pool3_flat, out3, scale, 0, 0, 0, 0, 0, offsets3, decay, D, D, D)
+    o3_ref, s3_ref = torch_la_decode_ref(q3, k3, v3, state_k3, decay, scale)
+    torch.testing.assert_close(out3.float(), o3_ref.float(), atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(pool3[offsets3].transpose(-1, -2), s3_ref, atol=1e-3, rtol=1e-3)
+    assert _get_compiled_kernel.cache_info().misses == 1
+
+
+@pytest.mark.cula_fast
+def test_decode_rejects_shifted_output_overlap_and_allows_exact_inplace_v():
+    """Shifted out/v views on cache hits must fail before mutating state; exact in-place v stays valid."""
+    from cula.ops.lightning.decode import _get_compiled_kernel
+
+    _get_compiled_kernel.cache_clear()
+    H, HV, D = 1, 1, 128
+    scale = D**-0.5
+    decay = torch.tensor([0.1], device="cuda", dtype=torch.float32)
+
+    for B in (2, 33):
+        # 1. Warm the regime cache with disjoint tensors.
+        q_w, k_w, v_w, state_w = make_inputs(B, H, D, HV=HV, seed=200 + B)
+        pool_w = torch.zeros(B + 2, HV, D, D, device="cuda", dtype=torch.float32)
+        off_w = torch.arange(B, device="cuda", dtype=torch.int32)
+        pool_w[off_w] = state_w.transpose(-1, -2)
+        out_w = torch.empty(B, HV, D, device="cuda", dtype=torch.bfloat16)
+        linear_attention_decode(
+            q_w, k_w, v_w, pool_w.view((B + 2) * HV, D, D), out_w, scale, 0, 0, 0, 0, 0, off_w, decay, D, D, D
+        )
+
+        # 2. Shifted overlap between v and out hitting the cached kernel must raise and leave state untouched.
+        q, k, _, state_k = make_inputs(B, H, D, HV=HV, seed=300 + B)
+        buf = torch.randn((B + 1) * HV * D, device="cuda", dtype=torch.bfloat16)
+        v_shifted = buf[: B * HV * D].view(B, HV, D)
+        out_shifted = buf[HV * D :].view(B, HV, D)
+        pool = torch.zeros(B + 2, HV, D, D, device="cuda", dtype=torch.float32)
+        offsets = torch.arange(B, device="cuda", dtype=torch.int32)
+        pool[offsets] = state_k.transpose(-1, -2)
+        pool_before = pool.clone()
+        with pytest.raises(ValueError, match="overlap"):
+            linear_attention_decode(
+                q, k, v_shifted, pool.view((B + 2) * HV, D, D), out_shifted, scale, 0, 0, 0, 0, 0, offsets, decay, D, D, D
+            )
+        torch.testing.assert_close(pool, pool_before, atol=0.0, rtol=0.0)
+
+        # 3. Overlapping out with q must also raise without touching state.
+        with pytest.raises(ValueError, match="overlap"):
+            linear_attention_decode(
+                q, k, v_shifted, pool.view((B + 2) * HV, D, D), q, scale, 0, 0, 0, 0, 0, offsets, decay, D, D, D
+            )
+        torch.testing.assert_close(pool, pool_before, atol=0.0, rtol=0.0)
+
+        # 4. Exact in-place out aliasing v must remain supported and numerically accurate.
+        v_inplace = v_shifted.clone()
+        pool_in = pool_before.clone()
+        o_ref, s_ref = torch_la_decode_ref(q, k, v_inplace.clone(), state_k, decay, scale)
+        linear_attention_decode(
+            q, k, v_inplace, pool_in.view((B + 2) * HV, D, D), v_inplace, scale, 0, 0, 0, 0, 0, offsets, decay, D, D, D
+        )
+        torch.testing.assert_close(v_inplace.float(), o_ref.float(), atol=5e-2, rtol=5e-2)
+        torch.testing.assert_close(pool_in[offsets].transpose(-1, -2), s_ref, atol=1e-3, rtol=1e-3)

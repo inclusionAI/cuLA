@@ -43,7 +43,7 @@ import cutlass
 import cutlass.cute as cute
 import torch
 from cutlass.cute.nvgpu import cpasync
-from cutlass.cute.runtime import from_dlpack
+from cutlass.cute.runtime import make_fake_tensor
 
 from cula.utils import USE_FAST_MATH
 
@@ -83,7 +83,6 @@ def la_decode_kernel_small_batch_pretranspose(
     o: cute.Tensor,  # [B, T, HV, V] - output
     h0_indices: cute.Tensor,  # [B] - initial state indices
     scale: cutlass.Constexpr[float],
-    B: cutlass.Constexpr[int],
     T: cutlass.Constexpr[int],
     H: cutlass.Constexpr[int],
     HV: cutlass.Constexpr[int],
@@ -251,7 +250,6 @@ def la_decode_kernel_big_batch_pretranspose(
     o: cute.Tensor,  # [B, T, HV, V] - output
     h0_indices: cute.Tensor,  # [B] - initial state indices
     scale: cutlass.Constexpr[float],
-    B: cutlass.Constexpr[int],
     T: cutlass.Constexpr[int],
     H: cutlass.Constexpr[int],
     HV: cutlass.Constexpr[int],
@@ -414,7 +412,6 @@ def run_la_decode_kernel_big_batch_pretranspose(
     softmax_scale: cutlass.Constexpr[float],
     H: cutlass.Constexpr[int],
     HV: cutlass.Constexpr[int],
-    B: cutlass.Constexpr[int],
     T: cutlass.Constexpr[int],
     K: cutlass.Constexpr[int],
     V: cutlass.Constexpr[int],
@@ -426,6 +423,7 @@ def run_la_decode_kernel_big_batch_pretranspose(
         h0_source.layout.shape[1],
         h0_source.layout.shape[2],
     )
+    B = q.layout.shape[0]
 
     # Create cp.async copy with cache-global mode (bypass L1)
     copy_atom = cute.make_copy_atom(
@@ -471,7 +469,6 @@ def run_la_decode_kernel_big_batch_pretranspose(
         o,
         h0_indices,
         softmax_scale,
-        B,
         T,
         H,
         HV,
@@ -500,7 +497,6 @@ def run_la_decode_kernel_small_batch_pretranspose(
     softmax_scale: cutlass.Constexpr[float],
     H: cutlass.Constexpr[int],
     HV: cutlass.Constexpr[int],
-    B: cutlass.Constexpr[int],
     T: cutlass.Constexpr[int],
     K: cutlass.Constexpr[int],
     V: cutlass.Constexpr[int],
@@ -512,6 +508,7 @@ def run_la_decode_kernel_small_batch_pretranspose(
         h0_source.layout.shape[1],
         h0_source.layout.shape[2],
     )
+    B = q.layout.shape[0]
 
     # Create cp.async copy with cache-global mode (bypass L1)
     copy_atom = cute.make_copy_atom(
@@ -557,7 +554,6 @@ def run_la_decode_kernel_small_batch_pretranspose(
         o,
         h0_indices,
         softmax_scale,
-        B,
         T,
         H,
         HV,
@@ -576,28 +572,113 @@ def run_la_decode_kernel_small_batch_pretranspose(
 
 @functools.cache
 def _get_compiled_kernel(
-    B: int,
+    is_small_batch: bool,
     T: int,
     H: int,
     HV: int,
     K: int,
     V: int,
-    pool_dim0: int,
     softmax_scale: float,
     use_fast_math: bool,
     input_layout: tuple,
 ):
-    """Get or create compiled kernel cache."""
+    """Get or create compiled kernel cache keyed independently of B and pool size."""
     return {}
+
+
+def _tensor_byte_bounds(t: torch.Tensor) -> tuple[int, int]:
+    """Return tight [lo, hi) accessed byte bounds for a non-empty tensor."""
+    ptr = t.data_ptr()
+    es = t.element_size()
+    lo_off = 0
+    hi_off = 0
+    for size, stride in zip(t.shape, t.stride()):
+        if size > 1:
+            delta = (size - 1) * stride
+            if delta < 0:
+                lo_off += delta
+            else:
+                hi_off += delta
+    return ptr + lo_off * es, ptr + (hi_off + 1) * es
+
+
+def _strided_tensor_overlaps_range(t: torch.Tensor, out_lo: int, out_hi: int) -> bool:
+    """Exact stride-aware check whether any element of `t` falls inside dense `[out_lo, out_hi)`."""
+    if t.numel() == 0:
+        return False
+    t_lo, t_hi = _tensor_byte_bounds(t)
+    if not (out_lo < t_hi and t_lo < out_hi):
+        return False
+    if t.is_contiguous():
+        return True
+    es = t.element_size()
+    # Exact check along outer dimensions when inner dims are contiguous (e.g. packed QKV views).
+    if t.ndim == 3 and t.stride(2) == 1 and t.stride(1) == t.shape[2]:
+        row_bytes = t.shape[1] * t.shape[2] * es
+        base = t.data_ptr()
+        step = t.stride(0) * es
+        for b in range(t.shape[0]):
+            r_lo = base + b * step
+            if out_lo < r_lo + row_bytes and r_lo < out_hi:
+                return True
+        return False
+    # Conservative fallback for arbitrary non-contiguous layouts whose bounding box overlaps out.
+    return True
+
+
+def _is_exact_inplace_view(out: torch.Tensor, other: torch.Tensor) -> bool:
+    """True iff `out` and `other` map every logical index to the exact same element."""
+    if out.data_ptr() != other.data_ptr() or out.dtype != other.dtype or out.shape != other.shape:
+        return False
+    return all(out.stride(d) == other.stride(d) for d in range(out.ndim) if out.shape[d] > 1)
+
+
+def _validate_no_unsafe_output_overlap(
+    out: torch.Tensor,
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    s: torch.Tensor,
+    s_offsets: torch.Tensor,
+    decay_scales: torch.Tensor,
+) -> None:
+    """Reject output aliasing that would race with concurrent CTA reads or corrupt state.
+
+    Exact in-place `out` aliasing `v` is permitted because every CTA reads its own
+    `(b, hv)` slice of `v` before writing the matching slice of `out`. Any partial or
+    shifted overlap with `v`, or any overlap with `q`, `k`, `s`, `s_offsets`, or
+    `decay_scales`, is rejected before launch.
+    """
+    if out.numel() == 0:
+        return
+    out_lo, out_hi = _tensor_byte_bounds(out)
+    for name, tensor in (
+        ("q", q),
+        ("k", k),
+        ("s", s),
+        ("s_offsets", s_offsets),
+        ("decay_scales", decay_scales),
+    ):
+        if tensor.device == out.device and _strided_tensor_overlaps_range(tensor, out_lo, out_hi):
+            raise ValueError(f"linear_attention_decode does not allow out to overlap {name}")
+    if v.device == out.device and _strided_tensor_overlaps_range(v, out_lo, out_hi):
+        if not _is_exact_inplace_view(out, v):
+            raise ValueError(
+                "linear_attention_decode does not allow shifted or partial overlap between out and v; "
+                "use a disjoint output buffer or an exact in-place view of v"
+            )
 
 
 def _get_decode_cache(q, k, v, state, softmax_scale):
     """Share the wrapper's DLPack specialization with direct benchmark launches."""
     B, H, K = q.shape
     _, HV, V = v.shape
-    # Packed QKV slices have a larger batch stride than separate tensors.
+    is_small_batch = B <= 32
+    # Packed QKV slices have a larger batch stride than separate tensors; strides
+    # are independent of B, so one compiled kernel serves all B within the regime
+    # and any state pool size.
     input_layout = (q.device, q.dtype, q.stride(), k.stride(), v.stride())
-    return _get_compiled_kernel(B, 1, H, HV, K, V, state.shape[0], softmax_scale, USE_FAST_MATH, input_layout)
+    return _get_compiled_kernel(is_small_batch, 1, H, HV, K, V, softmax_scale, USE_FAST_MATH, input_layout)
 
 
 def linear_attention_decode(
@@ -683,9 +764,16 @@ def linear_attention_decode(
     if V_SPLIT_DIM != HEAD_DIM:
         raise NotImplementedError(f"CuTe kernel doesn't support V splitting (V_SPLIT_DIM={V_SPLIT_DIM})")
 
+    _validate_no_unsafe_output_overlap(out, q, k, v, s, s_offsets, decay_scales)
+
     cache = _get_decode_cache(q, k, v, s, softmax_scale)
 
-    h0_source = s
+    # Canonicalize contiguous tensor views so size-1 dimensions with non-standard
+    # strides (e.g. out = empty((2, HV, HEAD_DIM))[::2] when B == 1) always match
+    # the compiled canonical strides without copying.
+    h0_source = s.view(s.shape[0], HEAD_DIM, HEAD_DIM)
+    o_view = out.view(B, HV, HEAD_DIM)
+    h0_idx = s_offsets.view(B)
 
     # Validate state pool dimensions
     assert s.shape[0] % HV == 0, f"s.shape[0] must be divisible by HV={HV}, got {s.shape[0]}"
@@ -702,18 +790,55 @@ def linear_attention_decode(
         q_view = q
         k_view = k
         v_view = v
-        o_view = out
 
-        h0_indices = s_offsets
-
-        # Convert to CuTe format for compilation
-        h0_tensor = from_dlpack(h0_source, assumed_align=16)
-        decay_tensor = from_dlpack(decay_scales, assumed_align=16)
-        q_tensor = from_dlpack(q_view, assumed_align=16)
-        k_tensor = from_dlpack(k_view, assumed_align=16)
-        v_tensor = from_dlpack(v_view, assumed_align=16)
-        o_tensor = from_dlpack(o_view, assumed_align=16)
-        h0_idx_tensor = from_dlpack(h0_indices, assumed_align=16)
+        # Use symbolic batch (B) and state-pool leading dimensions while keeping
+        # static head/feature dims and strides (preserving 128-bit cp.async alignment
+        # and packed QKV batch-stride specialization).
+        q_cute_dtype = cutlass.BFloat16 if q_view.dtype == torch.bfloat16 else cutlass.Float32
+        sym_b = cute.sym_int()
+        sym_pool = cute.sym_int()
+        h0_tensor = make_fake_tensor(
+            cutlass.Float32,
+            (sym_pool, HEAD_DIM, HEAD_DIM),
+            stride=(HEAD_DIM * HEAD_DIM, HEAD_DIM, 1),
+            assumed_align=16,
+        )
+        decay_tensor = make_fake_tensor(
+            cutlass.Float32,
+            (HV,),
+            stride=(1,),
+            assumed_align=16,
+        )
+        q_tensor = make_fake_tensor(
+            q_cute_dtype,
+            (sym_b, H, HEAD_DIM),
+            stride=q_view.stride(),
+            assumed_align=16,
+        )
+        k_tensor = make_fake_tensor(
+            q_cute_dtype,
+            (sym_b, H, HEAD_DIM),
+            stride=k_view.stride(),
+            assumed_align=16,
+        )
+        v_tensor = make_fake_tensor(
+            q_cute_dtype,
+            (sym_b, HV, HEAD_DIM),
+            stride=v_view.stride(),
+            assumed_align=16,
+        )
+        o_tensor = make_fake_tensor(
+            q_cute_dtype,
+            (sym_b, HV, HEAD_DIM),
+            stride=(HV * HEAD_DIM, HEAD_DIM, 1),
+            assumed_align=16,
+        )
+        h0_idx_tensor = make_fake_tensor(
+            cutlass.Int32,
+            (sym_b,),
+            stride=(1,),
+            assumed_align=16,
+        )
 
         compiled = cute.compile(
             run_func,
@@ -727,7 +852,6 @@ def linear_attention_decode(
             softmax_scale=softmax_scale,
             H=H,
             HV=HV,
-            B=B,
             T=1,
             K=HEAD_DIM,
             V=HEAD_DIM,
@@ -739,7 +863,7 @@ def linear_attention_decode(
     compiled = cache["compiled"]
     stream = cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
 
-    compiled(h0_source, decay_scales, q, k, v, out, s_offsets, stream)
+    compiled(h0_source, decay_scales, q, k, v, o_view, h0_idx, stream)
 
 
 def seg_la_d_kernel_cute(
