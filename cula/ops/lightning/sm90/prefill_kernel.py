@@ -634,237 +634,238 @@ class LightningSm90PrefillKernel(LightningSm90PrefillSchedule):
             sequence_bos = cu_seqlens[batch_idx]
             sequence_length_use = cu_seqlens[batch_idx + cutlass.Int32(1)] - sequence_bos
             state_idx = initial_state_indices[batch_idx]
-        qk_head_idx = value_head_idx // cutlass.Int32(self.group_size)
-        decay_head_idx = value_head_idx
-        if cutlass.const_expr(self.decay_heads == self.qk_heads):
-            decay_head_idx = qk_head_idx
+        if state_idx >= cutlass.Int32(0):
+            qk_head_idx = value_head_idx // cutlass.Int32(self.group_size)
+            decay_head_idx = value_head_idx
+            if cutlass.const_expr(self.decay_heads == self.qk_heads):
+                decay_head_idx = qk_head_idx
 
-        smem = utils.SmemAllocator()
-        storage = smem.allocate(self.shared_storage)
-        s_decay_lut = storage.decay_lut.get_tensor(cute.make_layout((DECAY_LUT_ENTRIES,)))
-        s_q = storage.q.get_tensor(q_layout_staged.outer, swizzle=q_layout_staged.inner)
-        s_k_state = storage.k.get_tensor(
-            k_state_layout_staged.outer,
-            swizzle=k_state_layout_staged.inner,
-        )
-        s_k_qk = storage.k.get_tensor(
-            k_qk_layout_staged.outer,
-            swizzle=k_qk_layout_staged.inner,
-        )
-        s_v = storage.v.get_tensor(v_layout_staged.outer, swizzle=v_layout_staged.inner)
-        s_qk = storage.qk.get_tensor(
-            qk_publication_layout.outer,
-            swizzle=qk_publication_layout.inner,
-        )
-        s_o = storage.o.get_tensor(o_layout_staged.outer, swizzle=o_layout_staged.inner)
-
-        # One CTA owns one value/state head, so the decay load is CTA-uniform.
-        # Compute k=0..64 before register redistribution; the shared LUT then
-        # has no live register dependency across either role branch.
-        self.populate_decay_lut(
-            tidx,
-            decay_s,
-            decay_head_idx,
-            s_decay_lut,
-        )
-        cute.arch.sync_threads()
-
-        q_head = q_tma_tensor[(None, None, (qk_head_idx, tensor_batch_idx))]
-        k_head = k_tma_tensor[(None, None, (qk_head_idx, tensor_batch_idx))]
-        v_head = v_tma_tensor[(None, None, (value_head_idx, tensor_batch_idx))]
-        if cutlass.const_expr(self.is_varlen):
-            q_head = cute.domain_offset((sequence_bos, cutlass.Int32(0)), q_head)
-            k_head = cute.domain_offset((cutlass.Int32(0), sequence_bos), k_head)
-            v_head = cute.domain_offset((cutlass.Int32(0), sequence_bos), v_head)
-        tiled_q = cute.local_tile(q_head, (64, HEAD_DIM), (None, None))
-        tiled_k = cute.local_tile(k_head, (HEAD_DIM, 64), (None, None))
-        tiled_v = cute.local_tile(v_head, (VALUE_DIM, 64), (None, None))
-        q_smem, q_gmem = cpasync.tma_partition(
-            q_tma_atom,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(s_q, 0, 2),
-            cute.group_modes(tiled_q, 0, 2),
-        )
-        k_smem, k_gmem = cpasync.tma_partition(
-            k_tma_atom,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(s_k_state, 0, 2),
-            cute.group_modes(tiled_k, 0, 2),
-        )
-        v_smem, v_gmem = cpasync.tma_partition(
-            v_tma_atom,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(s_v, 0, 2),
-            cute.group_modes(tiled_v, 0, 2),
-        )
-        num_chunks = (sequence_length_use + cutlass.Int32(63)) // cutlass.Int32(64)
-
-        load_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, 1)
-        load_consumer_group = pipeline.CooperativeGroup(
-            pipeline.Agent.Thread,
-            MATH_SIGNALING_THREADS,
-        )
-        math_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, MATH_THREAD_COUNT)
-        epilogue_group = pipeline.CooperativeGroup(
-            pipeline.Agent.Thread,
-            self.epilogue_threads,
-        )
-        q_pipeline = pipeline.PipelineTmaAsync.create(
-            barrier_storage=storage.q_mbarriers.data_ptr(),
-            num_stages=Q_STAGES,
-            producer_group=load_producer_group,
-            consumer_group=load_consumer_group,
-            tx_count=self.q_tma_bytes,
-            cta_layout_vmnk=cute.make_layout((1, 1, 1, 1)),
-            tidx=tidx,
-            defer_sync=True,
-        )
-        k_pipeline = pipeline.PipelineTmaAsync.create(
-            barrier_storage=storage.k_mbarriers.data_ptr(),
-            num_stages=K_STAGES,
-            producer_group=load_producer_group,
-            consumer_group=load_consumer_group,
-            tx_count=self.k_tma_bytes,
-            cta_layout_vmnk=cute.make_layout((1, 1, 1, 1)),
-            tidx=tidx,
-            defer_sync=True,
-        )
-        v_pipeline = pipeline.PipelineTmaAsync.create(
-            barrier_storage=storage.v_mbarriers.data_ptr(),
-            num_stages=V_STAGES,
-            producer_group=load_producer_group,
-            consumer_group=load_consumer_group,
-            tx_count=self.v_tma_bytes,
-            cta_layout_vmnk=cute.make_layout((1, 1, 1, 1)),
-            tidx=tidx,
-            defer_sync=True,
-        )
-        o_pipeline = pipeline.PipelineAsync.create(
-            barrier_storage=storage.o_mbarriers.data_ptr(),
-            num_stages=O_STAGES,
-            producer_group=math_group,
-            consumer_group=epilogue_group,
-            defer_sync=False,
-        )
-        q_producer, q_consumer = q_pipeline.make_participants()
-        k_producer, k_consumer = k_pipeline.make_participants()
-        v_producer, v_consumer = v_pipeline.make_participants()
-        tma_store_pipeline = pipeline.PipelineTmaStore.create(
-            num_stages=O_STAGES,
-            producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
-        )
-        o_producer_state = pipeline.make_pipeline_state(
-            pipeline.PipelineUserType.Producer,
-            O_STAGES,
-        )
-        o_wait_state = pipeline.make_pipeline_state(
-            pipeline.PipelineUserType.Consumer,
-            O_STAGES,
-        )
-        o_release_state = pipeline.make_pipeline_state(
-            pipeline.PipelineUserType.Consumer,
-            O_STAGES,
-        )
-        qk_published_barrier = pipeline.NamedBarrier(
-            barrier_id=QK_PUBLISHED_BARRIER_ID,
-            num_threads=MATH_THREAD_COUNT,
-        )
-        qk_consumed_barrier = pipeline.NamedBarrier(
-            barrier_id=QK_CONSUMED_BARRIER_ID,
-            num_threads=MATH_THREAD_COUNT,
-        )
-        o_epilogue_barrier = pipeline.NamedBarrier(
-            barrier_id=3,
-            num_threads=self.epilogue_threads,
-        )
-
-        if warp_group_idx == 0:
-            cute.arch.setmaxregister_decrease(self.register_targets[0])
-            if warp_idx == 0:
-                self.run_tma_load_producer(
-                    q_producer,
-                    num_chunks,
-                    q_tma_atom,
-                    q_gmem,
-                    q_smem,
-                    True,
-                )
-            elif warp_idx == 1:
-                self.run_tma_load_producer(
-                    k_producer,
-                    num_chunks,
-                    k_tma_atom,
-                    k_gmem,
-                    k_smem,
-                    False,
-                )
-            elif warp_idx == 2:
-                self.run_tma_load_producer(
-                    v_producer,
-                    num_chunks,
-                    v_tma_atom,
-                    v_gmem,
-                    v_smem,
-                    False,
-                )
-            else:
-                self.run_epilogue_store(
-                    tidx,
-                    warp_idx,
-                    sequence_length_use,
-                    sequence_bos,
-                    num_chunks,
-                    o_wait_state,
-                    o_release_state,
-                    o_pipeline,
-                    tma_store_pipeline,
-                    o_epilogue_barrier,
-                    o_tma_atom,
-                    o_tma_tensor,
-                    value_head_idx,
-                    tensor_batch_idx,
-                    batch_idx,
-                    tensormap_workspace_slot,
-                    g_tensormaps,
-                    s_o,
-                )
-        else:
-            cute.arch.setmaxregister_increase(self.register_targets[1])
-            self.run_math(
-                tidx,
-                warp_group_idx,
-                s_decay_lut,
-                sequence_length_use,
-                num_chunks,
-                o_producer_state,
-                q_consumer,
-                k_consumer,
-                v_consumer,
-                o_pipeline,
-                qk_published_barrier,
-                qk_consumed_barrier,
-                qk_ss_mma,
-                state_rs_mma,
-                o1_rs_mma,
-                o2_rs_mma,
-                qk_r2s_tiled_copy,
-                state_a_s2r_tiled_copy,
-                o2_a_s2r_tiled_copy,
-                s_q,
-                s_k_state,
-                s_k_qk,
-                s_v,
-                s_qk,
-                s_o,
-                initial_state,
-                final_state,
-                value_head_idx,
-                state_idx,
-                scale,
+            smem = utils.SmemAllocator()
+            storage = smem.allocate(self.shared_storage)
+            s_decay_lut = storage.decay_lut.get_tensor(cute.make_layout((DECAY_LUT_ENTRIES,)))
+            s_q = storage.q.get_tensor(q_layout_staged.outer, swizzle=q_layout_staged.inner)
+            s_k_state = storage.k.get_tensor(
+                k_state_layout_staged.outer,
+                swizzle=k_state_layout_staged.inner,
             )
+            s_k_qk = storage.k.get_tensor(
+                k_qk_layout_staged.outer,
+                swizzle=k_qk_layout_staged.inner,
+            )
+            s_v = storage.v.get_tensor(v_layout_staged.outer, swizzle=v_layout_staged.inner)
+            s_qk = storage.qk.get_tensor(
+                qk_publication_layout.outer,
+                swizzle=qk_publication_layout.inner,
+            )
+            s_o = storage.o.get_tensor(o_layout_staged.outer, swizzle=o_layout_staged.inner)
+
+            # One CTA owns one value/state head, so the decay load is CTA-uniform.
+            # Compute k=0..64 before register redistribution; the shared LUT then
+            # has no live register dependency across either role branch.
+            self.populate_decay_lut(
+                tidx,
+                decay_s,
+                decay_head_idx,
+                s_decay_lut,
+            )
+            cute.arch.sync_threads()
+
+            q_head = q_tma_tensor[(None, None, (qk_head_idx, tensor_batch_idx))]
+            k_head = k_tma_tensor[(None, None, (qk_head_idx, tensor_batch_idx))]
+            v_head = v_tma_tensor[(None, None, (value_head_idx, tensor_batch_idx))]
+            if cutlass.const_expr(self.is_varlen):
+                q_head = cute.domain_offset((sequence_bos, cutlass.Int32(0)), q_head)
+                k_head = cute.domain_offset((cutlass.Int32(0), sequence_bos), k_head)
+                v_head = cute.domain_offset((cutlass.Int32(0), sequence_bos), v_head)
+            tiled_q = cute.local_tile(q_head, (64, HEAD_DIM), (None, None))
+            tiled_k = cute.local_tile(k_head, (HEAD_DIM, 64), (None, None))
+            tiled_v = cute.local_tile(v_head, (VALUE_DIM, 64), (None, None))
+            q_smem, q_gmem = cpasync.tma_partition(
+                q_tma_atom,
+                0,
+                cute.make_layout(1),
+                cute.group_modes(s_q, 0, 2),
+                cute.group_modes(tiled_q, 0, 2),
+            )
+            k_smem, k_gmem = cpasync.tma_partition(
+                k_tma_atom,
+                0,
+                cute.make_layout(1),
+                cute.group_modes(s_k_state, 0, 2),
+                cute.group_modes(tiled_k, 0, 2),
+            )
+            v_smem, v_gmem = cpasync.tma_partition(
+                v_tma_atom,
+                0,
+                cute.make_layout(1),
+                cute.group_modes(s_v, 0, 2),
+                cute.group_modes(tiled_v, 0, 2),
+            )
+            num_chunks = (sequence_length_use + cutlass.Int32(63)) // cutlass.Int32(64)
+
+            load_producer_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, 1)
+            load_consumer_group = pipeline.CooperativeGroup(
+                pipeline.Agent.Thread,
+                MATH_SIGNALING_THREADS,
+            )
+            math_group = pipeline.CooperativeGroup(pipeline.Agent.Thread, MATH_THREAD_COUNT)
+            epilogue_group = pipeline.CooperativeGroup(
+                pipeline.Agent.Thread,
+                self.epilogue_threads,
+            )
+            q_pipeline = pipeline.PipelineTmaAsync.create(
+                barrier_storage=storage.q_mbarriers.data_ptr(),
+                num_stages=Q_STAGES,
+                producer_group=load_producer_group,
+                consumer_group=load_consumer_group,
+                tx_count=self.q_tma_bytes,
+                cta_layout_vmnk=cute.make_layout((1, 1, 1, 1)),
+                tidx=tidx,
+                defer_sync=True,
+            )
+            k_pipeline = pipeline.PipelineTmaAsync.create(
+                barrier_storage=storage.k_mbarriers.data_ptr(),
+                num_stages=K_STAGES,
+                producer_group=load_producer_group,
+                consumer_group=load_consumer_group,
+                tx_count=self.k_tma_bytes,
+                cta_layout_vmnk=cute.make_layout((1, 1, 1, 1)),
+                tidx=tidx,
+                defer_sync=True,
+            )
+            v_pipeline = pipeline.PipelineTmaAsync.create(
+                barrier_storage=storage.v_mbarriers.data_ptr(),
+                num_stages=V_STAGES,
+                producer_group=load_producer_group,
+                consumer_group=load_consumer_group,
+                tx_count=self.v_tma_bytes,
+                cta_layout_vmnk=cute.make_layout((1, 1, 1, 1)),
+                tidx=tidx,
+                defer_sync=True,
+            )
+            o_pipeline = pipeline.PipelineAsync.create(
+                barrier_storage=storage.o_mbarriers.data_ptr(),
+                num_stages=O_STAGES,
+                producer_group=math_group,
+                consumer_group=epilogue_group,
+                defer_sync=False,
+            )
+            q_producer, q_consumer = q_pipeline.make_participants()
+            k_producer, k_consumer = k_pipeline.make_participants()
+            v_producer, v_consumer = v_pipeline.make_participants()
+            tma_store_pipeline = pipeline.PipelineTmaStore.create(
+                num_stages=O_STAGES,
+                producer_group=pipeline.CooperativeGroup(pipeline.Agent.Thread, 1),
+            )
+            o_producer_state = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Producer,
+                O_STAGES,
+            )
+            o_wait_state = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Consumer,
+                O_STAGES,
+            )
+            o_release_state = pipeline.make_pipeline_state(
+                pipeline.PipelineUserType.Consumer,
+                O_STAGES,
+            )
+            qk_published_barrier = pipeline.NamedBarrier(
+                barrier_id=QK_PUBLISHED_BARRIER_ID,
+                num_threads=MATH_THREAD_COUNT,
+            )
+            qk_consumed_barrier = pipeline.NamedBarrier(
+                barrier_id=QK_CONSUMED_BARRIER_ID,
+                num_threads=MATH_THREAD_COUNT,
+            )
+            o_epilogue_barrier = pipeline.NamedBarrier(
+                barrier_id=3,
+                num_threads=self.epilogue_threads,
+            )
+
+            if warp_group_idx == 0:
+                cute.arch.setmaxregister_decrease(self.register_targets[0])
+                if warp_idx == 0:
+                    self.run_tma_load_producer(
+                        q_producer,
+                        num_chunks,
+                        q_tma_atom,
+                        q_gmem,
+                        q_smem,
+                        True,
+                    )
+                elif warp_idx == 1:
+                    self.run_tma_load_producer(
+                        k_producer,
+                        num_chunks,
+                        k_tma_atom,
+                        k_gmem,
+                        k_smem,
+                        False,
+                    )
+                elif warp_idx == 2:
+                    self.run_tma_load_producer(
+                        v_producer,
+                        num_chunks,
+                        v_tma_atom,
+                        v_gmem,
+                        v_smem,
+                        False,
+                    )
+                else:
+                    self.run_epilogue_store(
+                        tidx,
+                        warp_idx,
+                        sequence_length_use,
+                        sequence_bos,
+                        num_chunks,
+                        o_wait_state,
+                        o_release_state,
+                        o_pipeline,
+                        tma_store_pipeline,
+                        o_epilogue_barrier,
+                        o_tma_atom,
+                        o_tma_tensor,
+                        value_head_idx,
+                        tensor_batch_idx,
+                        batch_idx,
+                        tensormap_workspace_slot,
+                        g_tensormaps,
+                        s_o,
+                    )
+            else:
+                cute.arch.setmaxregister_increase(self.register_targets[1])
+                self.run_math(
+                    tidx,
+                    warp_group_idx,
+                    s_decay_lut,
+                    sequence_length_use,
+                    num_chunks,
+                    o_producer_state,
+                    q_consumer,
+                    k_consumer,
+                    v_consumer,
+                    o_pipeline,
+                    qk_published_barrier,
+                    qk_consumed_barrier,
+                    qk_ss_mma,
+                    state_rs_mma,
+                    o1_rs_mma,
+                    o2_rs_mma,
+                    qk_r2s_tiled_copy,
+                    state_a_s2r_tiled_copy,
+                    o2_a_s2r_tiled_copy,
+                    s_q,
+                    s_k_state,
+                    s_k_qk,
+                    s_v,
+                    s_qk,
+                    s_o,
+                    initial_state,
+                    final_state,
+                    value_head_idx,
+                    state_idx,
+                    scale,
+                )
 
     @cute.kernel
     def kernel_varlen_persistent(
@@ -1018,46 +1019,48 @@ class LightningSm90PrefillKernel(LightningSm90PrefillSchedule):
         total_work_units = cutlass.Int32(self.num_sequences * self.value_heads)
         work_stride = cutlass.Int32(self.persistent_ctas)
         while work_idx < total_work_units:
-            self.run_persistent_work_unit(
-                tidx,
-                warp_idx,
-                warp_group_idx,
-                work_idx,
-                cta_idx,
-                decay_s,
-                initial_state,
-                final_state,
-                cu_seqlens,
-                initial_state_indices,
-                g_tensormaps,
-                scale,
-                qk_ss_mma,
-                state_rs_mma,
-                o1_rs_mma,
-                o2_rs_mma,
-                qk_r2s_tiled_copy,
-                state_a_s2r_tiled_copy,
-                o2_a_s2r_tiled_copy,
-                q_tma_atom,
-                q_tma_tensor,
-                k_tma_atom,
-                k_tma_tensor,
-                v_tma_atom,
-                v_tma_tensor,
-                o_tma_atom,
-                o_tma_tensor,
-                s_decay_lut,
-                s_q,
-                s_k_state,
-                s_k_qk,
-                s_v,
-                s_qk,
-                s_o,
-                q_mbarriers,
-                k_mbarriers,
-                v_mbarriers,
-                o_mbarriers,
-            )
+            sequence_idx = work_idx // cutlass.Int32(self.value_heads)
+            if initial_state_indices[sequence_idx] >= cutlass.Int32(0):
+                self.run_persistent_work_unit(
+                    tidx,
+                    warp_idx,
+                    warp_group_idx,
+                    work_idx,
+                    cta_idx,
+                    decay_s,
+                    initial_state,
+                    final_state,
+                    cu_seqlens,
+                    initial_state_indices,
+                    g_tensormaps,
+                    scale,
+                    qk_ss_mma,
+                    state_rs_mma,
+                    o1_rs_mma,
+                    o2_rs_mma,
+                    qk_r2s_tiled_copy,
+                    state_a_s2r_tiled_copy,
+                    o2_a_s2r_tiled_copy,
+                    q_tma_atom,
+                    q_tma_tensor,
+                    k_tma_atom,
+                    k_tma_tensor,
+                    v_tma_atom,
+                    v_tma_tensor,
+                    o_tma_atom,
+                    o_tma_tensor,
+                    s_decay_lut,
+                    s_q,
+                    s_k_state,
+                    s_k_qk,
+                    s_v,
+                    s_qk,
+                    s_o,
+                    q_mbarriers,
+                    k_mbarriers,
+                    v_mbarriers,
+                    o_mbarriers,
+                )
             # WGMMA/TMA use the async shared-memory proxy.  Complete that
             # proxy's view before the CTA barrier permits the next work unit
             # to overwrite reused shared tiles and pipeline storage.

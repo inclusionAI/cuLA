@@ -15,6 +15,7 @@ import torch
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 from packaging.specifiers import SpecifierSet
 
+from cula.ops.lightning._state_indices import sanitize_state_indices
 from cula.ops.lightning.sm90.prefill_kernel import (
     HEAD_DIM,
     SUPPORTED_CUTLASS_DSL_SPECIFIER,
@@ -143,8 +144,11 @@ def _validate_varlen_inputs(
         raise ValueError("cu_seqlens must be a contiguous CUDA int32 tensor")
     N = cu_seqlens.shape[0] - 1
     if initial_state_indices is not None:
-        if initial_state_indices.shape != (N,) or initial_state_indices.dtype != torch.int32:
-            raise ValueError(f"initial_state_indices must have int32 shape ({N},)")
+        if initial_state_indices.shape != (N,) or initial_state_indices.dtype not in (
+            torch.int32,
+            torch.int64,
+        ):
+            raise ValueError(f"initial_state_indices must have int32 or int64 shape ({N},)")
         if not initial_state_indices.is_cuda or not initial_state_indices.is_contiguous():
             raise ValueError("initial_state_indices must be a contiguous CUDA tensor")
     if state_pool is not None:
@@ -455,6 +459,8 @@ def lightning_attn_fwd_varlen(
         )
     if initial_state_indices is None:
         initial_state_indices = torch.arange(N, dtype=torch.int32, device=Q.device)
+    else:
+        initial_state_indices = sanitize_state_indices(initial_state_indices, pool_size, Q.device)
     output = torch.empty_like(V)
     sm_count = get_device_sm_count(Q.device)
     work_units = N * HV
