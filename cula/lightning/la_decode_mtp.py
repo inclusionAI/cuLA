@@ -454,6 +454,63 @@ def get_compiled_la_mtp_handle(
     Call ``linear_attention_decode_mtp`` once with the same config first so the
     cache entry is populated.
     """
+    if device.type == "cuda" and torch.cuda.get_device_capability(device)[0] == 8:
+        from cula.ops.lightning import decode_mtp_sm80
+        from cula.ops.lightning.sm80_handle import run_on_stream
+
+        variants = decode_mtp_sm80._compiled_variants
+        config = (B, T, H, HV, pool_size, cache_intermediate_states, disable_state_update)
+        if not any(key[:5] == config[:5] and key[6:] == config[5:] for key in variants):
+            raise RuntimeError("MTP kernel not compiled for this config; call linear_attention_decode_mtp once first.")
+
+        def run_compiled(
+            h0_source,
+            intermediate_states,
+            decay_scales,
+            q,
+            k,
+            v,
+            o,
+            s_offsets,
+            cu_seqlens,
+            stream,
+        ):
+            del cu_seqlens  # reserved; SM80 kernel does not consume it
+            key = (
+                B,
+                T,
+                H,
+                HV,
+                pool_size,
+                tuple(intermediate_states.shape),
+                cache_intermediate_states,
+                disable_state_update,
+            )
+            compiled = variants.get(key)
+            if compiled is None:
+                raise RuntimeError(
+                    "MTP kernel not compiled for intermediate_states shape "
+                    f"{tuple(intermediate_states.shape)}; call linear_attention_decode_mtp "
+                    "once with that buffer shape first."
+                )
+            state = h0_source if h0_source.ndim == 4 else h0_source.view(pool_size, HV, V, K)
+            return run_on_stream(
+                stream,
+                lambda: compiled(
+                    q,
+                    k,
+                    v,
+                    state,
+                    intermediate_states,
+                    o,
+                    decay_scales,
+                    s_offsets,
+                    cutlass.Float32(float(softmax_scale)),
+                ),
+            )
+
+        return run_compiled
+
     cache, _ = _la_mtp_compile_cache(
         B,
         T,
@@ -513,6 +570,26 @@ def linear_attention_decode_mtp(
     ``cu_seqlens`` must be 16-byte aligned; pass a fresh ``torch.empty(N, dtype=int32)``
     (CUDA allocator guarantees alignment) — do NOT pass a slice that may misalign.
     """
+    if q.is_cuda and torch.cuda.get_device_capability(q.device)[0] == 8:
+        from cula.ops.lightning import decode_mtp_sm80
+
+        return decode_mtp_sm80.linear_attention_decode_mtp(
+            q,
+            k,
+            v,
+            s,
+            intermediate_states,
+            out,
+            decay_scales=decay_scales,
+            s_offsets=s_offsets,
+            cu_seqlens=cu_seqlens,
+            softmax_scale=softmax_scale,
+            T=T,
+            cache_intermediate_states=cache_intermediate_states,
+            disable_state_update=disable_state_update,
+            is_varlen=is_varlen,
+        )
+
     B, T_q, H, K = q.shape
     assert T_q == T, f"q.shape[1]={T_q} doesn't match T={T}"
     if K != 128:
