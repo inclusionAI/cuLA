@@ -696,3 +696,133 @@ def test_sm90_varlen_cuda_graph_capture_survives_eager_workspace_growth() -> Non
         assert (s_buf == 0x5A).all(), "CUDA graph replay corrupted sentinel allocation!"
     torch.testing.assert_close(out_g.float(), ref_o.float(), atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(pool_s, ref_s, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.cula_fast
+@pytest.mark.sm90_only
+def test_sm90_varlen_cuda_graph_capture_cross_device_survives_eager_workspace_growth() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    sm90_indices = [i for i in range(torch.cuda.device_count()) if torch.cuda.get_device_capability(i)[0] == 9]
+    if len(sm90_indices) < 2:
+        pytest.skip("At least two SM90 GPUs are required")
+
+    from cula import utils as cula_utils
+    from cula.ops.lightning import prefill_sm90 as p90
+
+    dev_a = torch.device(f"cuda:{sm90_indices[0]}")
+    dev_b = torch.device(f"cuda:{sm90_indices[1]}")
+
+    torch.manual_seed(23)
+    H, HV, D = 2, 4, 128
+    scale = D**-0.5
+
+    with torch.cuda.device(dev_b):
+        decay = torch.linspace(0.02, 0.2, HV, device=dev_b, dtype=torch.float32)
+        small_lens = [1, 65]
+        small_t = sum(small_lens)
+        cu_small = torch.tensor([0, 1, 66], dtype=torch.int32, device=dev_b)
+        idx_small = torch.tensor([0, 1], dtype=torch.int32, device=dev_b)
+        q_s = (torch.randn(1, small_t, H, D, device=dev_b) * 0.2).to(torch.bfloat16)
+        k_s = (torch.randn(1, small_t, H, D, device=dev_b) * 0.2).to(torch.bfloat16)
+        v_s = (torch.randn(1, small_t, HV, D, device=dev_b) * 0.2).to(torch.bfloat16)
+        pool_s_init = torch.randn(2, HV, D, D, device=dev_b, dtype=torch.float32) * 0.2
+        pool_s = pool_s_init.clone()
+
+        # Reference on disjoint buffers on device B
+        ref_o, ref_s = p90.lightning_attn_fwd_varlen(
+            q_s,
+            k_s,
+            v_s,
+            decay,
+            cu_small,
+            scale=scale,
+            state_pool=pool_s_init.clone(),
+            initial_state_indices=idx_small,
+            persistent=False,
+        )
+        assert ref_o.device == dev_b and ref_o.abs().max().item() > 0
+
+        stream_b = torch.cuda.Stream(device=dev_b)
+        cula_utils._cache_buf.clear()
+        with torch.cuda.stream(stream_b):
+            # Warm small nonpersistent pack on device B to populate B's eager cache
+            p90.lightning_attn_fwd_varlen(
+                q_s,
+                k_s,
+                v_s,
+                decay,
+                cu_small,
+                scale=scale,
+                state_pool=pool_s_init.clone(),
+                initial_state_indices=idx_small,
+                persistent=False,
+            )
+            stream_b.synchronize()
+
+            stream_b_ptr = int(stream_b.cuda_stream)
+            b_keys_before = {k: v for k, v in cula_utils._cache_buf.items() if k[1] == dev_b and k[2] == stream_b_ptr}
+            assert b_keys_before, "expected warmed eager cache entries on device B"
+            eager_ptrs_before = {k: v.data_ptr() for k, v in b_keys_before.items()}
+
+            captured_bufs: list[torch.Tensor] = []
+            orig_get_cache_buf = cula_utils._get_cache_buf
+
+            def _spy_get_cache_buf(name: str, nbytes: int, device: torch.device) -> torch.Tensor:
+                buf = orig_get_cache_buf(name, nbytes, device)
+                captured_bufs.append(buf)
+                return buf
+
+            pool_s.copy_(pool_s_init)
+            graph = torch.cuda.CUDAGraph()
+            orig_p90_get_cache_buf = p90._get_cache_buf
+            p90._get_cache_buf = _spy_get_cache_buf
+            try:
+                # Switch current device to A around the call with B's tensors
+                with torch.cuda.graph(graph, stream=stream_b), torch.cuda.device(dev_a):
+                    out_g, _ = p90.lightning_attn_fwd_varlen(
+                        q_s,
+                        k_s,
+                        v_s,
+                        decay,
+                        cu_small,
+                        scale=scale,
+                        state_pool=pool_s,
+                        initial_state_indices=idx_small,
+                        persistent=False,
+                    )
+            finally:
+                p90._get_cache_buf = orig_p90_get_cache_buf
+
+            assert out_g.device == dev_b
+            assert captured_bufs, "expected TensorMap scratch allocation during capture"
+            for buf in captured_bufs:
+                assert buf.device == dev_b
+                assert buf.data_ptr() not in eager_ptrs_before.values(), (
+                    "captured scratch must be independent of device B eager cache"
+                )
+            for k, ptr in eager_ptrs_before.items():
+                assert cula_utils._cache_buf[k].data_ptr() == ptr
+
+            # Grow device B's eager cache on stream_b with a larger pack (16 * 4 = 64 slots)
+            big_lens = [17] * 16
+            big_t = sum(big_lens)
+            cu_big = torch.arange(0, big_t + 1, 17, dtype=torch.int32, device=dev_b)
+            q_b = (torch.randn(1, big_t, H, D, device=dev_b) * 0.2).to(torch.bfloat16)
+            k_b = (torch.randn(1, big_t, H, D, device=dev_b) * 0.2).to(torch.bfloat16)
+            v_b = (torch.randn(1, big_t, HV, D, device=dev_b) * 0.2).to(torch.bfloat16)
+            p90.lightning_attn_fwd_varlen(q_b, k_b, v_b, decay, cu_big, scale=scale, persistent=False)
+
+            # Allocate sentinel tensors on device B that could reclaim freed eager cache memory
+            sentinels = [torch.full((1024,), 0x5A, dtype=torch.uint8, device=dev_b) for _ in range(8)]
+
+            # Replay captured graph on device B and verify sentinel + numerical parity
+            pool_s.copy_(pool_s_init)
+            out_g.zero_()
+            graph.replay()
+            stream_b.synchronize()
+
+    for s_buf in sentinels:
+        assert (s_buf == 0x5A).all(), "cross-device CUDA graph replay corrupted sentinel allocation!"
+    torch.testing.assert_close(out_g.float(), ref_o.float(), atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(pool_s, ref_s, atol=1e-4, rtol=1e-4)
