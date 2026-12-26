@@ -143,6 +143,14 @@ _KERNELS = (
         "Fused W/Y-related KDA backward gradients.",
     ),
     KernelSpec(
+        "kda_bwd_wy_dqkg_sm80",
+        "kda",
+        "primitive",
+        ("sm80",),
+        "experimental",
+        "Ampere fused W/Y-related KDA backward gradients.",
+    ),
+    KernelSpec(
         "kda_bwd_wy_dqkg_sm90",
         "kda",
         "primitive",
