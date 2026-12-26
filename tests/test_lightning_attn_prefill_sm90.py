@@ -331,7 +331,7 @@ def test_packed_mapping_tail_store_and_state_pool_contract() -> None:
     assert "local_epilogue_tid" not in epilogue_text
     assert "if token < valid_tokens:" not in epilogue_text
     assert "cu_seqlens.dtype != torch.int32" in validation_text
-    assert "initial_state_indices.dtype != torch.int32" in validation_text
+    assert "initial_state_indices.dtype not in (" in validation_text
     assert "state_pool.shape[1:] != (HV, VALUE_DIM, HEAD_DIM)" in validation_text
     assert "torch.arange(N, dtype=torch.int32, device=Q.device)" in wrapper_text
     assert "state_pool_view, state_pool_view" in wrapper_text

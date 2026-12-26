@@ -144,8 +144,11 @@ def _validate_varlen_inputs(
         raise ValueError("cu_seqlens must be a contiguous CUDA int32 tensor")
     N = cu_seqlens.shape[0] - 1
     if initial_state_indices is not None:
-        if initial_state_indices.shape != (N,) or initial_state_indices.dtype != torch.int32:
-            raise ValueError(f"initial_state_indices must have int32 shape ({N},)")
+        if initial_state_indices.shape != (N,) or initial_state_indices.dtype not in (
+            torch.int32,
+            torch.int64,
+        ):
+            raise ValueError(f"initial_state_indices must have int32 or int64 shape ({N},)")
         if not initial_state_indices.is_cuda or not initial_state_indices.is_contiguous():
             raise ValueError("initial_state_indices must be a contiguous CUDA tensor")
     if state_pool is not None:
