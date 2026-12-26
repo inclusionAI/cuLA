@@ -719,9 +719,7 @@ def _get_decode_cache(q, k, v, state, softmax_scale):
             hv = v.shape[1]
             compiled = decode_sm80._compiled_variants.get((b, h, hv, h0_source.shape[0]))
             if compiled is None:
-                raise RuntimeError(
-                    "SM80 decode kernel not compiled for this shape; call linear_attention_decode once first."
-                )
+                raise RuntimeError("SM80 decode kernel not compiled for this shape; call linear_attention_decode once first.")
             return run_on_stream(
                 stream,
                 lambda: compiled(
