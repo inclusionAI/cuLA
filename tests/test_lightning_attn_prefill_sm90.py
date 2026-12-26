@@ -328,7 +328,7 @@ def test_packed_mapping_tail_store_and_state_pool_contract() -> None:
     assert "local_epilogue_tid" not in epilogue_text
     assert "if token < valid_tokens:" not in epilogue_text
     assert "cu_seqlens.dtype != torch.int32" in validation_text
-    assert "initial_state_indices.dtype != torch.int32" in validation_text
+    assert "initial_state_indices.dtype not in (" in validation_text
     assert "state_pool.shape[1:] != (HV, VALUE_DIM, HEAD_DIM)" in validation_text
     assert "torch.arange(N, dtype=torch.int32, device=Q.device)" in wrapper_text
     assert "state_pool, state_pool" in wrapper_text
@@ -572,3 +572,19 @@ def test_sm90_explicit_state_slots_capture_replay_matches_eager():
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(pool_cap[1], initial_pool[1])
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+    reason="SM90 CUDA device required",
+)
+def test_sm90_accepts_int64_state_indices():
+    public, q, k, v, decay, cu, pool, indices = _sm90_varlen_case(64, 2, 2, [1, 0], seed=19)
+    out32, pool32 = public.lightning_attn_fwd_varlen(
+        q, k, v, decay, cu, state_pool=pool.clone(), initial_state_indices=indices.to(torch.int32), persistent=False
+    )
+    out64, pool64 = public.lightning_attn_fwd_varlen(
+        q, k, v, decay, cu, state_pool=pool.clone(), initial_state_indices=indices.to(torch.int64), persistent=False
+    )
+    torch.testing.assert_close(out64.float(), out32.float(), atol=0.0, rtol=0.0)
+    torch.testing.assert_close(pool64, pool32, atol=0.0, rtol=0.0)
