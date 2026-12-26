@@ -258,13 +258,10 @@ def test_sm90_public_wrapper_has_direct_tvm_ffi_and_exact_cache_keys() -> None:
     assert packed_compile.count("make_fake_stream(use_tvm_ffi_env_stream=True)") == 1
     assert "scale" not in fixed_cache
     assert "scale" not in packed_cache
-    assert (
-        "key = (batch_size, sequence_length, qk_heads, value_heads, decay_heads, has_initial_state, output_final_state)"
-        in fixed_cache
-    )
-    assert (
-        "key = (total_length, qk_heads, value_heads, decay_heads, num_sequences, state_pool_size, persistent, persistent_ctas)"
-    ) in packed_cache
+    assert "key = (qk_heads, value_heads, decay_heads, has_initial_state, output_final_state)" in fixed_cache
+    assert "key = (qk_heads, value_heads, decay_heads, persistent)" in packed_cache
+    assert "cute.sym_int()" in fixed_compile
+    assert "cute.sym_int()" in packed_compile
 
 
 def test_sm90_public_metadata_validation_precedes_compile_and_launch() -> None:

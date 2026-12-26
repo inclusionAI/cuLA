@@ -112,8 +112,8 @@ class LightningSm90PrefillKernel(LightningSm90PrefillSchedule):
     def __init__(
         self,
         *,
-        batch_size: int,
-        sequence_length: int,
+        batch_size: int | None = None,
+        sequence_length: int | None = None,
         heads: int | None = None,
         qk_heads: int | None = None,
         value_heads: int | None = None,
@@ -137,14 +137,18 @@ class LightningSm90PrefillKernel(LightningSm90PrefillSchedule):
         if decay_heads is None:
             decay_heads = value_heads
         for name, value in (
-            ("batch_size", batch_size),
-            ("sequence_length", sequence_length),
             ("qk_heads", qk_heads),
             ("value_heads", value_heads),
             ("decay_heads", decay_heads),
         ):
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ValueError(f"{name} must be a positive integer, found {value!r}")
+        for name, value in (
+            ("batch_size", batch_size),
+            ("sequence_length", sequence_length),
+        ):
+            if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+                raise ValueError(f"{name} must be a positive integer or None, found {value!r}")
         if value_heads < qk_heads or value_heads % qk_heads:
             raise ValueError("value_heads must be >= qk_heads with an integral GVA group")
         if decay_heads not in {qk_heads, value_heads}:
@@ -159,22 +163,24 @@ class LightningSm90PrefillKernel(LightningSm90PrefillSchedule):
         if not isinstance(persistent, bool):
             raise TypeError("persistent must be boolean")
         if is_varlen:
-            if batch_size != 1:
+            if batch_size is None:
+                batch_size = 1
+            elif batch_size != 1:
                 raise ValueError("packed varlen requires physical batch size one")
             for name, value in (
                 ("num_sequences", num_sequences),
                 ("state_pool_size", state_pool_size),
             ):
-                if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-                    raise ValueError(f"{name} must be a positive integer for packed varlen")
+                if value is not None and (isinstance(value, bool) or not isinstance(value, int) or value < 1):
+                    raise ValueError(f"{name} must be a positive integer or None for packed varlen")
             if not needs_initial_state or not needs_final_state:
                 raise ValueError("packed varlen requires in-place initial/final state support")
-            total_work_units = num_sequences * value_heads
             if persistent:
-                if isinstance(persistent_ctas, bool) or not isinstance(persistent_ctas, int):
-                    raise ValueError("persistent_ctas must be an integer for persistent packed mode")
-                if persistent_ctas < 1 or persistent_ctas > total_work_units:
-                    raise ValueError("persistent_ctas must be within the packed work-unit count")
+                if persistent_ctas is not None:
+                    if isinstance(persistent_ctas, bool) or not isinstance(persistent_ctas, int) or persistent_ctas < 1:
+                        raise ValueError("persistent_ctas must be a positive integer for persistent packed mode")
+                    if num_sequences is not None and persistent_ctas > num_sequences * value_heads:
+                        raise ValueError("persistent_ctas must be within the packed work-unit count")
             elif persistent_ctas is not None:
                 raise ValueError("persistent_ctas is invalid for non-persistent packed mode")
         elif num_sequences is not None or state_pool_size is not None:
@@ -239,7 +245,7 @@ class LightningSm90PrefillKernel(LightningSm90PrefillSchedule):
         if cutlass.const_expr(output_in.element_type != cutlass.BFloat16):
             raise TypeError("output must use BF16 elements")
 
-        B = self.batch_size
+        B = self.batch_size if cutlass.const_expr(self.batch_size is not None) else q_in.shape[0]
         # Keep T runtime-typed while building TensorMaps.  With a static T=1,
         # CuTe DSL 4.5.1 coalesces the (D,T) descriptor to 1D and emits
         # UTMALDG.1D for a still-2D 128x64 tile, which traps on Hopper.  The
@@ -250,29 +256,36 @@ class LightningSm90PrefillKernel(LightningSm90PrefillSchedule):
         H = self.qk_heads
         HV = self.value_heads
         D = HEAD_DIM
-        expected_qk_elements = B * specialized_T * H * D
-        expected_vo_elements = B * specialized_T * HV * D
-        state_batches = self.state_pool_size if self.is_varlen else B
-        expected_state_elements = state_batches * HV * VALUE_DIM * HEAD_DIM
-        if cutlass.const_expr(cute.size(q_in) != expected_qk_elements):
-            raise ValueError("Q size does not match the compiled specialization")
-        if cutlass.const_expr(cute.size(k_in) != expected_qk_elements):
-            raise ValueError("K size does not match the compiled specialization")
-        if cutlass.const_expr(cute.size(v_in) != expected_vo_elements):
-            raise ValueError("V size does not match the compiled specialization")
-        if cutlass.const_expr(cute.size(output_in) != expected_vo_elements):
-            raise ValueError("output size does not match the compiled specialization")
+        if cutlass.const_expr(self.is_varlen):
+            state_batches = (
+                self.state_pool_size if cutlass.const_expr(self.state_pool_size is not None) else initial_state_in.shape[0]
+            )
+        else:
+            state_batches = B
+        if cutlass.const_expr(self.batch_size is not None and specialized_T is not None):
+            expected_qk_elements = B * specialized_T * H * D
+            expected_vo_elements = B * specialized_T * HV * D
+            if cutlass.const_expr(cute.size(q_in) != expected_qk_elements):
+                raise ValueError("Q size does not match the compiled specialization")
+            if cutlass.const_expr(cute.size(k_in) != expected_qk_elements):
+                raise ValueError("K size does not match the compiled specialization")
+            if cutlass.const_expr(cute.size(v_in) != expected_vo_elements):
+                raise ValueError("V size does not match the compiled specialization")
+            if cutlass.const_expr(cute.size(output_in) != expected_vo_elements):
+                raise ValueError("output size does not match the compiled specialization")
         if cutlass.const_expr(cute.size(decay_s) != self.decay_heads):
             raise ValueError("decay_s size does not match the compiled specialization")
-        if cutlass.const_expr(self.needs_initial_state):
-            if cutlass.const_expr(
-                cute.size(initial_state_in) != expected_state_elements,
-            ):
-                raise ValueError("initial state size does not match the compiled specialization")
-        if cutlass.const_expr(self.needs_final_state):
-            if cutlass.const_expr(cute.size(final_state_in) != expected_state_elements):
-                raise ValueError("final state size does not match the compiled specialization")
-        if cutlass.const_expr(self.is_varlen):
+        if cutlass.const_expr(self.state_pool_size is not None if self.is_varlen else self.batch_size is not None):
+            expected_state_elements = state_batches * HV * VALUE_DIM * HEAD_DIM
+            if cutlass.const_expr(self.needs_initial_state):
+                if cutlass.const_expr(
+                    cute.size(initial_state_in) != expected_state_elements,
+                ):
+                    raise ValueError("initial state size does not match the compiled specialization")
+            if cutlass.const_expr(self.needs_final_state):
+                if cutlass.const_expr(cute.size(final_state_in) != expected_state_elements):
+                    raise ValueError("final state size does not match the compiled specialization")
+        if cutlass.const_expr(self.is_varlen and self.num_sequences is not None):
             if cutlass.const_expr(cute.size(cu_seqlens_in) != self.num_sequences + 1):
                 raise ValueError("cu_seqlens size does not match the compiled specialization")
             if cutlass.const_expr(cute.size(initial_state_indices_in) != self.num_sequences):
@@ -520,10 +533,20 @@ class LightningSm90PrefillKernel(LightningSm90PrefillSchedule):
         )
         grid = (1, HV, B)
         if cutlass.const_expr(self.is_varlen):
-            grid = (1, HV, self.num_sequences)
+            num_sequences = (
+                self.num_sequences
+                if cutlass.const_expr(self.num_sequences is not None)
+                else cu_seqlens_in.shape[0] - cutlass.Int32(1)
+            )
+            grid = (1, HV, num_sequences)
         if cutlass.const_expr(self.persistent):
             kernel = self.kernel_varlen_persistent(*kernel_args)
-            grid = (self.persistent_ctas, 1, 1)
+            launch_ctas = (
+                self.persistent_ctas
+                if cutlass.const_expr(self.persistent_ctas is not None)
+                else tensormaps_in.shape[0] // cutlass.Int32(TENSORMAP_BYTES)
+            )
+            grid = (launch_ctas, 1, 1)
         else:
             kernel = self.kernel_nonpersistent(*kernel_args)
         kernel.launch(
@@ -827,6 +850,13 @@ class LightningSm90PrefillKernel(LightningSm90PrefillSchedule):
                     value_head_idx,
                     tensor_batch_idx,
                     batch_idx,
+                    (
+                        cutlass.Int32(self.num_sequences)
+                        if cutlass.const_expr(self.num_sequences is not None)
+                        else (
+                            cu_seqlens.shape[0] - cutlass.Int32(1) if cutlass.const_expr(self.is_varlen) else cutlass.Int32(0)
+                        )
+                    ),
                     tensormap_workspace_slot,
                     g_tensormaps,
                     s_o,
@@ -1015,8 +1045,17 @@ class LightningSm90PrefillKernel(LightningSm90PrefillSchedule):
         """Static-strided scheduling over packed work units."""
 
         work_idx = cutlass.Int32(cta_idx)
-        total_work_units = cutlass.Int32(self.num_sequences * self.value_heads)
-        work_stride = cutlass.Int32(self.persistent_ctas)
+        num_sequences = (
+            cutlass.Int32(self.num_sequences)
+            if cutlass.const_expr(self.num_sequences is not None)
+            else cu_seqlens.shape[0] - cutlass.Int32(1)
+        )
+        total_work_units = num_sequences * cutlass.Int32(self.value_heads)
+        work_stride = (
+            cutlass.Int32(self.persistent_ctas)
+            if cutlass.const_expr(self.persistent_ctas is not None)
+            else cute.arch.grid_dim()[0]
+        )
         while work_idx < total_work_units:
             self.run_persistent_work_unit(
                 tidx,
@@ -1289,6 +1328,11 @@ class LightningSm90PrefillKernel(LightningSm90PrefillSchedule):
                     value_head_idx,
                     cutlass.Int32(0),
                     sequence_idx,
+                    (
+                        cutlass.Int32(self.num_sequences)
+                        if cutlass.const_expr(self.num_sequences is not None)
+                        else cu_seqlens.shape[0] - cutlass.Int32(1)
+                    ),
                     tensormap_workspace_slot,
                     g_tensormaps,
                     s_o,
@@ -1679,6 +1723,7 @@ class LightningSm90PrefillKernel(LightningSm90PrefillSchedule):
         head_idx: cutlass.Int32,
         batch_idx: cutlass.Int32,
         sequence_idx: cutlass.Int32,
+        num_sequences: cutlass.Int32,
         tensormap_workspace_slot: cutlass.Int32,
         g_tensormaps: cute.Tensor,
         s_o: cute.Tensor,
@@ -1686,7 +1731,7 @@ class LightningSm90PrefillKernel(LightningSm90PrefillSchedule):
         output_head = o_tma_tensor[(None, None, (head_idx, batch_idx))]
         needs_tail_tensormap = False
         if cutlass.const_expr(self.is_varlen):
-            needs_tail_tensormap = sequence_idx < cutlass.Int32(self.num_sequences - 1) and sequence_length % cutlass.Int32(
+            needs_tail_tensormap = sequence_idx < (num_sequences - cutlass.Int32(1)) and sequence_length % cutlass.Int32(
                 64
             ) != cutlass.Int32(0)
             if needs_tail_tensormap:

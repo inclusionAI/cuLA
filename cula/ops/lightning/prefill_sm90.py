@@ -30,8 +30,8 @@ FIXED_BACKEND_IDENTITY = "cula.lightning.sm90a.cutedsl.prefill.fixed"
 VARLEN_NONPERSISTENT_BACKEND_IDENTITY = "cula.lightning.sm90a.cutedsl.prefill.varlen.nonpersistent"
 VARLEN_PERSISTENT_BACKEND_IDENTITY = "cula.lightning.sm90a.cutedsl.prefill.varlen.persistent_static"
 
-_compiled_fixed_variants: dict[tuple[int, int, int, int, int, bool, bool], object] = {}
-_compiled_varlen_variants: dict[tuple[int, int, int, int, int, int, bool, int | None], object] = {}
+_compiled_fixed_variants: dict[tuple[int, int, int, bool, bool], object] = {}
+_compiled_varlen_variants: dict[tuple[int, int, int, bool], object] = {}
 _supported_cutlass_dsl_versions = SpecifierSet(SUPPORTED_CUTLASS_DSL_SPECIFIER)
 
 
@@ -179,8 +179,6 @@ def _fake_compact(dtype, shape: tuple[int, ...]):
 
 
 def _compile_fixed_variant(
-    batch_size: int,
-    sequence_length: int,
     qk_heads: int,
     value_heads: int,
     decay_heads: int,
@@ -188,34 +186,34 @@ def _compile_fixed_variant(
     output_final_state: bool,
 ):
     schedule = LightningSm90PrefillKernel(
-        batch_size=batch_size,
-        sequence_length=sequence_length,
         qk_heads=qk_heads,
         value_heads=value_heads,
         decay_heads=decay_heads,
         needs_initial_state=has_initial_state,
         needs_final_state=output_final_state,
     )
+    sym_b = cute.sym_int()
+    sym_t = cute.sym_int()
     q_fake = _fake_compact(
         cutlass.BFloat16,
-        (batch_size, sequence_length, qk_heads, HEAD_DIM),
+        (sym_b, sym_t, qk_heads, HEAD_DIM),
     )
     k_fake = _fake_compact(
         cutlass.BFloat16,
-        (batch_size, sequence_length, qk_heads, HEAD_DIM),
+        (sym_b, sym_t, qk_heads, HEAD_DIM),
     )
     v_fake = _fake_compact(
         cutlass.BFloat16,
-        (batch_size, sequence_length, value_heads, VALUE_DIM),
+        (sym_b, sym_t, value_heads, VALUE_DIM),
     )
     output_fake = _fake_compact(
         cutlass.BFloat16,
-        (batch_size, sequence_length, value_heads, VALUE_DIM),
+        (sym_b, sym_t, value_heads, VALUE_DIM),
     )
     decay_fake = _fake_compact(cutlass.Float32, (decay_heads,))
     state_fake = _fake_compact(
         cutlass.Float32,
-        (batch_size, value_heads, VALUE_DIM, HEAD_DIM),
+        (sym_b, value_heads, VALUE_DIM, HEAD_DIM),
     )
     initial_fake = state_fake if has_initial_state else decay_fake
     final_fake = state_fake if output_final_state else decay_fake
@@ -232,15 +230,13 @@ def _compile_fixed_variant(
         decay_fake,
         decay_fake,
         cutlass.Float32(1.0),
-        cutlass.Int32(sequence_length),
+        cutlass.Int32(1),
         output_fake,
         stream_fake,
     )
 
 
 def _get_compiled_fixed_variant(
-    batch_size: int,
-    sequence_length: int,
     qk_heads: int,
     value_heads: int,
     decay_heads: int,
@@ -248,8 +244,6 @@ def _get_compiled_fixed_variant(
     output_final_state: bool,
 ):
     key = (
-        batch_size,
-        sequence_length,
         qk_heads,
         value_heads,
         decay_heads,
@@ -264,52 +258,48 @@ def _get_compiled_fixed_variant(
 
 
 def _compile_varlen_variant(
-    total_length: int,
     qk_heads: int,
     value_heads: int,
     decay_heads: int,
-    num_sequences: int,
-    state_pool_size: int,
     persistent: bool,
-    persistent_ctas: int | None,
 ):
     schedule = LightningSm90PrefillKernel(
         batch_size=1,
-        sequence_length=total_length,
         qk_heads=qk_heads,
         value_heads=value_heads,
         decay_heads=decay_heads,
         needs_initial_state=True,
         needs_final_state=True,
         is_varlen=True,
-        num_sequences=num_sequences,
-        state_pool_size=state_pool_size,
         persistent=persistent,
-        persistent_ctas=persistent_ctas,
     )
+    sym_t = cute.sym_int()
+    sym_pool = cute.sym_int()
+    sym_cu = cute.sym_int()
+    sym_n = cute.sym_int()
     q_fake = _fake_compact(
         cutlass.BFloat16,
-        (1, total_length, qk_heads, HEAD_DIM),
+        (1, sym_t, qk_heads, HEAD_DIM),
     )
     k_fake = _fake_compact(
         cutlass.BFloat16,
-        (1, total_length, qk_heads, HEAD_DIM),
+        (1, sym_t, qk_heads, HEAD_DIM),
     )
     v_fake = _fake_compact(
         cutlass.BFloat16,
-        (1, total_length, value_heads, VALUE_DIM),
+        (1, sym_t, value_heads, VALUE_DIM),
     )
     output_fake = _fake_compact(
         cutlass.BFloat16,
-        (1, total_length, value_heads, VALUE_DIM),
+        (1, sym_t, value_heads, VALUE_DIM),
     )
     decay_fake = _fake_compact(cutlass.Float32, (decay_heads,))
     state_fake = _fake_compact(
         cutlass.Float32,
-        (state_pool_size, value_heads, VALUE_DIM, HEAD_DIM),
+        (sym_pool, value_heads, VALUE_DIM, HEAD_DIM),
     )
-    cu_seqlens_fake = _fake_compact(cutlass.Int32, (num_sequences + 1,))
-    indices_fake = _fake_compact(cutlass.Int32, (num_sequences,))
+    cu_seqlens_fake = _fake_compact(cutlass.Int32, (sym_cu,))
+    indices_fake = _fake_compact(cutlass.Int32, (sym_n,))
     tensormaps_fake = make_fake_compact_tensor(
         cutlass.Uint8,
         (cute.sym_int(),),
@@ -328,31 +318,23 @@ def _compile_varlen_variant(
         indices_fake,
         tensormaps_fake,
         cutlass.Float32(1.0),
-        cutlass.Int32(total_length),
+        cutlass.Int32(1),
         output_fake,
         stream_fake,
     )
 
 
 def _get_compiled_varlen_variant(
-    total_length: int,
     qk_heads: int,
     value_heads: int,
     decay_heads: int,
-    num_sequences: int,
-    state_pool_size: int,
     persistent: bool,
-    persistent_ctas: int | None,
 ):
     key = (
-        total_length,
         qk_heads,
         value_heads,
         decay_heads,
-        num_sequences,
-        state_pool_size,
         persistent,
-        persistent_ctas,
     )
     compiled = _compiled_varlen_variants.get(key)
     if compiled is None:
@@ -384,6 +366,8 @@ def lightning_attn_fwd(
         initial_state,
         scale,
     )
+    if B < 1:
+        raise ValueError("SM90 Lightning prefill requires a positive batch size")
     if T < 1:
         raise ValueError("SM90 Lightning prefill requires a positive sequence length")
     _require_sm90_environment(Q.device)
@@ -392,16 +376,19 @@ def lightning_attn_fwd(
         torch.empty((B, HV, VALUE_DIM, HEAD_DIM), dtype=torch.float32, device=Q.device) if output_final_state else None
     )
     compiled = _get_compiled_fixed_variant(
-        B,
-        T,
         H,
         HV,
         decay_heads,
         initial_state is not None,
         output_final_state,
     )
-    initial_arg = initial_state if initial_state is not None else decay
-    final_arg = final_state if final_state is not None else decay
+    Q = Q.view(B, T, H, HEAD_DIM)
+    K = K.view(B, T, H, HEAD_DIM)
+    V = V.view(B, T, HV, VALUE_DIM)
+    decay = decay.view(decay_heads)
+    output = output.view(B, T, HV, VALUE_DIM)
+    initial_arg = initial_state.view(B, HV, VALUE_DIM, HEAD_DIM) if initial_state is not None else decay
+    final_arg = final_state.view(B, HV, VALUE_DIM, HEAD_DIM) if final_state is not None else decay
     compiled(
         Q,
         K,
@@ -465,28 +452,33 @@ def lightning_attn_fwd_varlen(
         persistent_ctas = None
         workspace_slots = work_units
     # Match the device's stable logical CTA-slot ownership for tail TensorMaps.
+    tensormaps_bytes = workspace_slots * TENSORMAP_BYTES
     tensormaps = _get_cache_buf(
         "lightning_sm90_prefill_tensormaps",
-        workspace_slots * TENSORMAP_BYTES,
+        tensormaps_bytes,
         Q.device,
-    )
+    )[:tensormaps_bytes]
     compiled = _get_compiled_varlen_variant(
-        T,
         H,
         HV,
         decay_heads,
-        N,
-        pool_size,
         persistent,
-        persistent_ctas,
     )
+    Q = Q.view(1, T, H, HEAD_DIM)
+    K = K.view(1, T, H, HEAD_DIM)
+    V = V.view(1, T, HV, VALUE_DIM)
+    decay = decay.view(decay_heads)
+    state_pool_view = state_pool.view(pool_size, HV, VALUE_DIM, HEAD_DIM)
+    cu_seqlens = cu_seqlens.view(N + 1)
+    initial_state_indices = initial_state_indices.view(N)
+    output = output.view(1, T, HV, VALUE_DIM)
     compiled(
         Q,
         K,
         V,
         decay,
-        state_pool,
-        state_pool,
+        state_pool_view,
+        state_pool_view,
         cu_seqlens,
         initial_state_indices,
         tensormaps,
