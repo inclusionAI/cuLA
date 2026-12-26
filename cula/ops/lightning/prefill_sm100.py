@@ -1746,31 +1746,36 @@ class LinearAttentionChunkwiseDecay:
                         _NUM_ITERS = _STRIP // _ROWS_PER_ITER  # 16
                         row_in_iter = local_tidx // _COLS_PER_THREAD
                         col_base = (local_tidx % _COLS_PER_THREAD) * _VEC
+                        # Skipped slots start from a neutral (zero) state instead of
+                        # reading another sequence's slot 0.
+                        init_flat.fill(cutlass.Float32(0.0))
                         for strip_idx in cutlass.range(_D // _STRIP):
                             strip_base = strip_idx * (_STRIP * _D)
                             # Cooperative coalesced GMEM → padded SMEM (row-by-row)
-                            for ci in cutlass.range(_NUM_ITERS, unroll_full=True):
-                                row = ci * _ROWS_PER_ITER + row_in_iter
-                                g_vec = cute.make_tensor(
-                                    gState_h0.iterator + strip_base + row * _D + col_base,
-                                    cute.make_layout(_VEC),
-                                )
-                                s_vec = cute.make_tensor(
-                                    state_buf_ptr + row * _SMEM_STRIDE + col_base,
-                                    cute.make_layout(_VEC),
-                                )
-                                cute.autovec_copy(g_vec, s_vec)
+                            if state_idx >= Int32(0):
+                                for ci in cutlass.range(_NUM_ITERS, unroll_full=True):
+                                    row = ci * _ROWS_PER_ITER + row_in_iter
+                                    g_vec = cute.make_tensor(
+                                        gState_h0.iterator + strip_base + row * _D + col_base,
+                                        cute.make_layout(_VEC),
+                                    )
+                                    s_vec = cute.make_tensor(
+                                        state_buf_ptr + row * _SMEM_STRIDE + col_base,
+                                        cute.make_layout(_VEC),
+                                    )
+                                    cute.autovec_copy(g_vec, s_vec)
                             cute.arch.barrier(barrier_id=5, number_of_threads=_CE_THREADS)
                             # Each thread reads its V-row from padded SMEM
                             strip_start = strip_idx * _STRIP
-                            if local_tidx >= strip_start:
-                                if local_tidx < strip_start + _STRIP:
-                                    local_v = local_tidx - strip_start
-                                    s_row = cute.make_tensor(
-                                        state_buf_ptr + local_v * _SMEM_STRIDE,
-                                        cute.make_layout(_D),
-                                    )
-                                    cute.autovec_copy(s_row, init_flat)
+                            if state_idx >= Int32(0):
+                                if local_tidx >= strip_start:
+                                    if local_tidx < strip_start + _STRIP:
+                                        local_v = local_tidx - strip_start
+                                        s_row = cute.make_tensor(
+                                            state_buf_ptr + local_v * _SMEM_STRIDE,
+                                            cute.make_layout(_D),
+                                        )
+                                        cute.autovec_copy(s_row, init_flat)
                             cute.arch.barrier(barrier_id=5, number_of_threads=_CE_THREADS)
 
                         # Store raw h0 as BF16 to kv16 TMEM for SQ MMA at idx=0

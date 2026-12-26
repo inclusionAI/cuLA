@@ -530,7 +530,9 @@ def _sm90_varlen_case(seq_len: int, n_seq: int, pool_size: int, indices_list, se
 def test_sm90_packed_state_indices_skip_negative_oob_and_duplicate(persistent: bool):
     public, q, k, v, decay, cu, pool, indices = _sm90_varlen_case(64, 4, 3, [0, 0, -1, 3], seed=17)
     initial_pool = pool.clone()
-    out, updated = public.lightning_attn_fwd_varlen(q, k, v, decay, cu, state_pool=pool, initial_state_indices=indices)
+    out, updated = public.lightning_attn_fwd_varlen(
+        q, k, v, decay, cu, state_pool=pool, initial_state_indices=indices, persistent=persistent
+    )
     ref_out, ref_state = tokenwise_lightning_reference(
         q[:, :64], k[:, :64], v[:, :64], decay, scale=1.0, initial_state=initial_pool[:1], output_final_state=True
     )
