@@ -527,6 +527,45 @@ def get_compiled_verify_kvbuffer_handle(
     The returned handle has one stable signature for both MMA and shuffle paths:
     ``(..., k_buf, v_buf, stream)``. It computes the runtime grid size internally.
     """
+    if torch.device(device).type == "cuda" and torch.cuda.get_device_capability(device)[0] == 8:
+        from cula.ops.lightning import kvbuffer_sm80
+        from cula.ops.lightning.sm80_handle import run_on_stream
+
+        compiled = kvbuffer_sm80._verify_cache.get((B, T, H, HV, pool_size, write_kv))
+        if compiled is None:
+            raise RuntimeError("Verify kernel not compiled for this config; call linear_attention_verify_kvbuffer once first.")
+
+        def run_compiled(
+            h0_source,
+            decay_scales,
+            q,
+            k,
+            v,
+            o,
+            h0_indices,
+            k_buf,
+            v_buf,
+            stream,
+        ):
+            state = h0_source if h0_source.ndim == 4 else h0_source.view(pool_size, HV, V, K)
+            return run_on_stream(
+                stream,
+                lambda: compiled(
+                    state,
+                    decay_scales,
+                    q,
+                    k,
+                    v,
+                    o,
+                    h0_indices,
+                    k_buf,
+                    v_buf,
+                    cutlass.Float32(float(softmax_scale)),
+                ),
+            )
+
+        return run_compiled
+
     cache, (tile_v, _, _, _) = _verify_kvbuffer_compile_cache(
         B,
         T,
@@ -601,6 +640,23 @@ def linear_attention_verify_kvbuffer(
     for smaller T (where MMA's GEMMs are under-utilised). Both share the same
     interface, grid, and KVBuffer write semantics.
     """
+    if q.is_cuda and torch.cuda.get_device_capability(q.device)[0] == 8:
+        from cula.ops.lightning import kvbuffer_sm80
+
+        return kvbuffer_sm80.linear_attention_verify_kvbuffer_sm80(
+            q,
+            k,
+            v,
+            s,
+            out,
+            decay_scales,
+            h0_indices,
+            softmax_scale,
+            T,
+            k_buf=k_buf,
+            v_buf=v_buf,
+        )
+
     if T < MMA_MIN_T:
         return linear_attention_verify_kvbuffer_shuffle(
             q,
