@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import ast
+import threading
 from dataclasses import dataclass
 from itertools import pairwise
 from pathlib import Path
@@ -132,11 +133,13 @@ def test_backend_identity_contract() -> None:
 
 
 def test_gdn2_has_no_gdn_namespace_dependency() -> None:
-    source_root = Path(__file__).resolve().parents[2] / "cula"
-    imported_modules: set[str] = set()
-    for path in sorted((source_root / "gdn2").rglob("*.py")) + sorted(
+    source_root = Path(__file__).resolve().parents[1] / "cula"
+    source_files = sorted((source_root / "gdn2").rglob("*.py")) + sorted(
         (source_root / "ops" / "gdn2").rglob("*.py"),
-    ):
+    )
+    assert source_files, f"Expected GDN2 Python sources under {source_root}"
+    imported_modules: set[str] = set()
+    for path in source_files:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.module is not None:
@@ -658,15 +661,18 @@ def test_cutlass_dsl_version_gate(monkeypatch: pytest.MonkeyPatch) -> None:
     # Endpoints are exercised on H20; interior versions follow the vendor's
     # release ordering. Local/post releases of a supported version stay
     # supported; pre-releases and unparseable strings do not.
-    supported = ("4.5.1", "4.6.0", "4.6.2", "4.7.0", "4.8.1", "4.5.1+cu13", "4.5.1.post1")
+    supported = ("4.6.2", "4.7.0", "4.8.1", "4.6.2+cu13", "4.6.2.post1")
     unsupported = (
         None,
         "4.4.2",
         "4.5.0",
+        "4.5.1",
+        "4.6.0",
+        "4.6.1",
         "4.9.0",
         "5.0.0",
-        "4.5",
-        "4.6.0rc1",
+        "4.6",
+        "4.6.2rc1",
         "not-a-version",
     )
     for version in supported:
@@ -674,8 +680,8 @@ def test_cutlass_dsl_version_gate(monkeypatch: pytest.MonkeyPatch) -> None:
     for version in unsupported:
         assert _probe(version) is None, version
 
-    # Verify chunk_gdn2 rejects unsupported versions at dispatch time even on SM90.
-    if torch.cuda.is_available():
+    # Verify chunk_gdn2 rejects unsupported versions at dispatch time on SM90.
+    if torch.cuda.is_available() and torch.cuda.get_device_capability() == (9, 0):
         monkeypatch.setattr(gdn2_prefill, "_installed_cutlass_dsl_version", lambda: "4.9.0")
         gdn2_prefill._supported_cutlass_dsl_version.cache_clear()
         try:
@@ -1563,6 +1569,131 @@ def test_workspace_view_cache_bounded_and_clearable() -> None:
     torch.cuda.synchronize()
     assert torch.equal(out_o, ref_o)
     assert torch.equal(out_s, ref_s)
+
+
+@requires_sm90
+@torch.inference_mode()
+def test_workspace_slab_growth_releases_stale_views() -> None:
+    """Replacing a stream's eager slab must evict views backed by the old slab."""
+    sm90_prefill.clear_workspace()
+    s_grow = torch.cuda.Stream()
+    s_other = torch.cuda.Stream()
+    dev = torch.device("cuda", torch.cuda.current_device())
+    key_grow = (dev.index, s_grow.cuda_stream)
+    key_other = (dev.index, s_other.cuda_stream)
+
+    # Seed an unrelated stream so we also verify growth eviction is stream-scoped.
+    with torch.cuda.stream(s_other):
+        sm90_prefill._slice_workspace(dev, s_other.cuda_stream, 2, 4, 1, need_meta=False)
+    other_ptr = sm90_prefill._WS_SLABS[key_other].untyped_storage().data_ptr()
+
+    prev_bytes = 0
+    for total_chunks in (1, 2, 4, 8, 12):
+        with torch.cuda.stream(s_grow):
+            sm90_prefill._slice_workspace(dev, s_grow.cuda_stream, total_chunks, 4, 1, need_meta=False)
+        slab = sm90_prefill._WS_SLABS[key_grow]
+        assert slab.numel() > prev_bytes
+        prev_bytes = slab.numel()
+
+        live_ptrs = {slab.untyped_storage().data_ptr()}
+        grow_views = [entry for k, entry in sm90_prefill._WS_VIEWS.items() if k[:2] == key_grow]
+        assert len(grow_views) == 1
+        for _, ws, meta in grow_views:
+            for tensor in ws:
+                live_ptrs.add(tensor.untyped_storage().data_ptr())
+            if meta is not None:
+                for tensor in meta:
+                    live_ptrs.add(tensor.untyped_storage().data_ptr())
+        assert len(live_ptrs) == 1
+        assert sm90_prefill._WS_SLABS[key_other].untyped_storage().data_ptr() == other_ptr
+        assert any(k[:2] == key_other for k in sm90_prefill._WS_VIEWS)
+
+
+@requires_sm90
+@torch.inference_mode()
+def test_same_stream_multithreaded_submission_isolated(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two host threads submitting to one explicit CUDA stream must not overwrite each other's factors."""
+    batch_a = _make_batch((128,), 4, 8, cu_dtype=torch.int32, seed=701, normalize_qk=True)
+    batch_b = _make_batch((128,), 4, 8, cu_dtype=torch.int32, seed=702, normalize_qk=True)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+
+    def _run(batch):
+        q, k, v, g, b, w, cu, init = batch
+        return chunk_gdn2(q, k, v, g, b, w, cu_seqlens=cu, initial_state=init, output_final_state=True)
+
+    # Warm kernels and compute serial references on the same stream.
+    with torch.cuda.stream(stream):
+        ref_a_o, ref_a_s = _run(batch_a)
+        ref_b_o, ref_b_s = _run(batch_b)
+    torch.cuda.synchronize()
+    assert not torch.equal(ref_a_o, ref_b_o)
+
+    a_after_k1 = threading.Event()
+    b_finished = threading.Event()
+    b_overlapped_a = False
+    first_k1_hooked = False
+    hook_lock = threading.Lock()
+    orig_compile_k1 = sm90_prefill._compile_k1
+
+    def _wrapped_compile_k1(*args, **kwargs):
+        real_k1 = orig_compile_k1(*args, **kwargs)
+
+        def _k1_with_interleave(*k1_args, **k1_kwargs):
+            nonlocal first_k1_hooked, b_overlapped_a
+            real_k1(*k1_args, **k1_kwargs)
+            is_first = False
+            with hook_lock:
+                if not first_k1_hooked:
+                    first_k1_hooked = True
+                    is_first = True
+            if is_first:
+                a_after_k1.set()
+                # Without per-stream submission locking, Thread B runs K1+K2
+                # here and overwrites the shared slab before Thread A runs K2.
+                if b_finished.wait(timeout=0.2):
+                    b_overlapped_a = True
+
+        return _k1_with_interleave
+
+    monkeypatch.setattr(sm90_prefill, "_compile_k1", _wrapped_compile_k1)
+
+    results: dict[str, tuple[torch.Tensor, torch.Tensor]] = {}
+    errors: list[BaseException] = []
+
+    def _worker_a() -> None:
+        try:
+            with torch.inference_mode(), torch.cuda.stream(stream):
+                results["a"] = _run(batch_a)
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+            a_after_k1.set()
+
+    def _worker_b() -> None:
+        try:
+            assert a_after_k1.wait(timeout=5.0)
+            with torch.inference_mode(), torch.cuda.stream(stream):
+                results["b"] = _run(batch_b)
+            b_finished.set()
+        except BaseException as exc:  # pragma: no cover - surfaced below
+            errors.append(exc)
+            b_finished.set()
+
+    t_a = threading.Thread(target=_worker_a)
+    t_b = threading.Thread(target=_worker_b)
+    t_a.start()
+    t_b.start()
+    t_a.join(timeout=15.0)
+    t_b.join(timeout=15.0)
+    assert not t_a.is_alive() and not t_b.is_alive()
+    assert not errors, errors
+    torch.cuda.synchronize()
+
+    assert not b_overlapped_a
+    assert torch.equal(results["a"][0], ref_a_o)
+    assert torch.equal(results["a"][1], ref_a_s)
+    assert torch.equal(results["b"][0], ref_b_o)
+    assert torch.equal(results["b"][1], ref_b_s)
 
 
 @requires_sm90

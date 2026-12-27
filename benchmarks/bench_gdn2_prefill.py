@@ -430,6 +430,7 @@ def main() -> None:
     if not torch.cuda.is_available():
         raise SystemExit("CUDA is required")
     device = torch.device("cuda", args.device)
+    torch.cuda.set_device(device)
     capability = torch.cuda.get_device_capability(device)
     if capability != (9, 0):
         raise SystemExit(f"GDN2 prefill requires SM90, got {capability}")

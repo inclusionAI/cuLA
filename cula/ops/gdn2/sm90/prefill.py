@@ -13,6 +13,8 @@ Executes the two-stage Hopper SM90a pipeline:
 
 from __future__ import annotations
 
+import contextlib
+import threading
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -46,6 +48,9 @@ _compiled_k2: dict[tuple, object] = {}
 _compiled_meta: dict[tuple, object] = {}
 
 # Per-(device, stream) single-slab workspace pool (monotonically growing outside graph capture).
+_WS_CACHE_LOCK = threading.Lock()
+_STREAM_LOCKS_GUARD = threading.Lock()
+_STREAM_LOCKS: dict[tuple[int, int], threading.Lock] = {}
 _WS_SLABS: dict[tuple[int, int], torch.Tensor] = {}
 _WS_VIEWS: dict[
     tuple[int, int, int, int, int, bool],
@@ -57,6 +62,19 @@ _SM_COUNT_CACHE: dict[int, int] = {}
 _CU_STREAM_CACHE: dict[int, cuda.CUstream] = {}
 _GET_RAW_STREAM = getattr(torch._C, "_cuda_getCurrentRawStream", None)
 _GET_CUDA_DEV = getattr(torch._C, "_cuda_getDevice", None)
+
+
+def _stream_submission_lock(dev_idx: int, stream_ptr: int) -> threading.Lock:
+    key = (dev_idx, stream_ptr)
+    lock = _STREAM_LOCKS.get(key)
+    if lock is not None:
+        return lock
+    with _STREAM_LOCKS_GUARD:
+        lock = _STREAM_LOCKS.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _STREAM_LOCKS[key] = lock
+        return lock
 
 
 def _get_dummy_i32(device: torch.device) -> torch.Tensor:
@@ -181,10 +199,11 @@ def _slice_workspace(
         dev_idx = device.index if device.index is not None else torch.cuda.current_device()
         slab_key = (dev_idx, stream_ptr)
         vkey = (dev_idx, stream_ptr, total_chunks, num_q_heads, num_sequences if need_meta else 0, need_meta)
-        slab = _WS_SLABS.get(slab_key)
-        cached_v = _WS_VIEWS.get(vkey)
-        if slab is not None and cached_v is not None and cached_v[0] == slab.data_ptr():
-            return cached_v[1], cached_v[2]
+        with _WS_CACHE_LOCK:
+            slab = _WS_SLABS.get(slab_key)
+            cached_v = _WS_VIEWS.get(vkey)
+            if slab is not None and cached_v is not None and cached_v[0] == slab.data_ptr():
+                return cached_v[1], cached_v[2]
     n_qbar = total_chunks * num_q_heads * CHUNK_SIZE * HEAD_SIZE
     n_tok = total_chunks * num_q_heads * CHUNK_SIZE * CHUNK_SIZE
     n_gsd = total_chunks * num_q_heads * HEAD_SIZE * 4
@@ -216,17 +235,25 @@ def _slice_workspace(
 
     if is_cap:
         slab = torch.empty(cursor, dtype=torch.uint8, device=device)
-    elif slab is None or slab.numel() < cursor:
-        slab = torch.empty(cursor, dtype=torch.uint8, device=device)
-        _WS_SLABS[slab_key] = slab
+    else:
+        with _WS_CACHE_LOCK:
+            slab = _WS_SLABS.get(slab_key)
+            if slab is None or slab.numel() < cursor:
+                for stale_key in [k for k in _WS_VIEWS if k[0] == dev_idx and k[1] == stream_ptr]:
+                    del _WS_VIEWS[stale_key]
+                _WS_SLABS.pop(slab_key, None)
+                slab = torch.empty(cursor, dtype=torch.uint8, device=device)
+                _WS_SLABS[slab_key] = slab
 
     views = [slab[off : off + n_bytes].view(dtype).view(shape) for (shape, dtype, n_bytes), off in zip(specs, offsets)]
     ws = tuple(views[:7])
     meta = (views[7], views[8], views[9]) if need_meta else None
     if not is_cap:
-        if len(_WS_VIEWS) >= 4096:
-            _WS_VIEWS.clear()
-        _WS_VIEWS[vkey] = (slab.data_ptr(), ws, meta)
+        with _WS_CACHE_LOCK:
+            if _WS_SLABS.get(slab_key) is slab:
+                if len(_WS_VIEWS) >= 4096:
+                    _WS_VIEWS.clear()
+                _WS_VIEWS[vkey] = (slab.data_ptr(), ws, meta)
     return ws, meta
 
 
@@ -237,24 +264,28 @@ def preallocate_workspace(
     max_sequences: int = 32,
 ) -> int:
     """Pre-size the current stream's eager workspace slab outside CUDA Graph capture."""
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
     stream_ptr = torch.cuda.current_stream(device).cuda_stream
     max_chunks = _max_packed_chunks(max_tokens, min(max_sequences, max_tokens))
-    _slice_workspace(
-        device,
-        stream_ptr,
-        max_chunks,
-        num_q_heads,
-        max_sequences,
-        need_meta=True,
-    )
-    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
-    return int(_WS_SLABS[(dev_idx, stream_ptr)].numel())
+    with _stream_submission_lock(dev_idx, stream_ptr):
+        _slice_workspace(
+            device,
+            stream_ptr,
+            max_chunks,
+            num_q_heads,
+            max_sequences,
+            need_meta=True,
+        )
+        with _WS_CACHE_LOCK:
+            slab = _WS_SLABS.get((dev_idx, stream_ptr))
+            return int(slab.numel()) if slab is not None else 0
 
 
 def clear_workspace() -> None:
     """Drop eager workspace and CP caches without affecting captured graphs."""
-    _WS_SLABS.clear()
-    _WS_VIEWS.clear()
+    with _WS_CACHE_LOCK:
+        _WS_SLABS.clear()
+        _WS_VIEWS.clear()
     clear_cp_caches()
 
 
@@ -471,6 +502,7 @@ def launch_sm90_gdn2(
     try:
         stream_ptr = _GET_RAW_STREAM(dev_idx) if _GET_RAW_STREAM is not None else torch.cuda.current_stream(device).cuda_stream
         stream = _cu_stream_cached(stream_ptr)
+        is_capturing = torch.cuda.is_current_stream_capturing()
         cp_mode = inputs.cp_mode if inputs.cp_mode is not None else CPMode.AUTO
         if cp_mode is CPMode.OFF or (
             cp_mode is CPMode.AUTO and (not single_seq or inputs.total_tokens < 4096 or inputs.num_v_heads * 8 > sm_count)
@@ -484,141 +516,74 @@ def launch_sm90_gdn2(
                 num_v_heads=inputs.num_v_heads,
                 sm_count=sm_count,
                 mode=cp_mode,
-                is_capturing=torch.cuda.is_current_stream_capturing(),
+                is_capturing=is_capturing,
             )
 
-        ws, meta = _slice_workspace(
-            device,
-            stream_ptr,
-            total_chunks,
-            inputs.num_q_heads,
-            inputs.num_sequences,
-            need_meta=not single_seq,
-        )
-        ws_q_bar, ws_erase_bar, ws_key_tail, ws_aqk, ws_akk, ws_gs_delta, ws_gamma_end = ws
-
-        if single_seq:
-            # Zero metadata kernel overhead on N == 1! Pass a fixed int32 dummy
-            # tensor so K1's ABI stays invariant across int32 and int64 cu_seqlens.
-            dummy_i32 = _get_dummy_i32(device)
-            chunk_starts = dummy_i32
-            chunk_valid_lens = dummy_i32
-            seq_chunk_offsets = dummy_i32
-        else:
-            assert meta is not None
-            seq_chunk_offsets, chunk_starts, chunk_valid_lens = meta
-            meta_fn = _compile_meta(
-                inputs.cu_seqlens,
-                seq_chunk_offsets,
-                chunk_starts,
-                chunk_valid_lens,
-                inputs.num_sequences,
+        submission_lock = contextlib.nullcontext() if is_capturing else _stream_submission_lock(dev_idx, stream_ptr)
+        with submission_lock:
+            ws, meta = _slice_workspace(
+                device,
+                stream_ptr,
                 total_chunks,
-                stream,
-            )
-            meta_fn(
-                inputs.cu_seqlens,
-                seq_chunk_offsets,
-                chunk_starts,
-                chunk_valid_lens,
-                inputs.num_sequences,
-                total_chunks,
-                stream,
-            )
-
-        # Stage 1: K1 runs once for both serial K2 and intracard split-sequence CP.
-        k1_fn = _compile_k1(
-            inputs.q,
-            inputs.k,
-            inputs.b,
-            inputs.g,
-            chunk_starts,
-            chunk_valid_lens,
-            ws,
-            inputs.total_tokens,
-            total_chunks,
-            inputs.num_q_heads,
-            inputs.scale,
-            single_sequence=single_seq,
-            strided_inputs=inputs.strided_inputs,
-            stream=stream,
-        )
-        k1_fn(
-            inputs.q,
-            inputs.k,
-            inputs.b,
-            inputs.g,
-            chunk_starts,
-            chunk_valid_lens,
-            ws_q_bar,
-            ws_erase_bar,
-            ws_key_tail,
-            ws_aqk,
-            ws_akk,
-            ws_gs_delta,
-            ws_gamma_end,
-            inputs.total_tokens,
-            total_chunks,
-            inputs.num_q_heads,
-            inputs.scale,
-            stream,
-        )
-
-        # Stage 2: either intracard split-sequence CP or standard serial K2
-        if cp_plan is not None:
-            run_intracard_cp(
-                v=inputs.v,
-                w=inputs.w,
-                ws=ws,
-                output=inputs.output,
-                initial_state=inputs.initial_state,
-                output_state=inputs.output_state,
-                initial_state_indices=inputs.initial_state_indices,
-                final_state_indices=inputs.final_state_indices,
-                num_q_heads=inputs.num_q_heads,
-                num_v_heads=inputs.num_v_heads,
-                total_tokens=inputs.total_tokens,
-                scale=inputs.scale,
-                strided_inputs=inputs.strided_inputs,
-                plan=cp_plan,
-                sm_count=sm_count,
-                compile_k2_fn=_compile_k2,
-            )
-            impl_tag = "intracard_cp"
-            cp_parts = cp_plan.num_partitions
-        else:
-            use_v64 = _select_v64_k2(inputs, sm_count)
-            use_lpt32 = (not single_seq) and (inputs.num_sequences <= MAX_SEQUENCES)
-            k2_fn = _compile_k2(
-                inputs.v,
-                inputs.w,
-                ws,
-                inputs.cu_seqlens,
-                seq_chunk_offsets,
-                initial_state_indices,
-                final_state_indices,
-                initial_state,
-                inputs.output,
-                final_state,
-                inputs.num_sequences,
                 inputs.num_q_heads,
-                inputs.num_v_heads,
+                inputs.num_sequences,
+                need_meta=not single_seq,
+            )
+            ws_q_bar, ws_erase_bar, ws_key_tail, ws_aqk, ws_akk, ws_gs_delta, ws_gamma_end = ws
+
+            if single_seq:
+                # Zero metadata kernel overhead on N == 1! Pass a fixed int32 dummy
+                # tensor so K1's ABI stays invariant across int32 and int64 cu_seqlens.
+                dummy_i32 = _get_dummy_i32(device)
+                chunk_starts = dummy_i32
+                chunk_valid_lens = dummy_i32
+                seq_chunk_offsets = dummy_i32
+            else:
+                assert meta is not None
+                seq_chunk_offsets, chunk_starts, chunk_valid_lens = meta
+                meta_fn = _compile_meta(
+                    inputs.cu_seqlens,
+                    seq_chunk_offsets,
+                    chunk_starts,
+                    chunk_valid_lens,
+                    inputs.num_sequences,
+                    total_chunks,
+                    stream,
+                )
+                meta_fn(
+                    inputs.cu_seqlens,
+                    seq_chunk_offsets,
+                    chunk_starts,
+                    chunk_valid_lens,
+                    inputs.num_sequences,
+                    total_chunks,
+                    stream,
+                )
+
+            # Stage 1: K1 runs once for both serial K2 and intracard split-sequence CP.
+            k1_fn = _compile_k1(
+                inputs.q,
+                inputs.k,
+                inputs.b,
+                inputs.g,
+                chunk_starts,
+                chunk_valid_lens,
+                ws,
                 inputs.total_tokens,
                 total_chunks,
+                inputs.num_q_heads,
                 inputs.scale,
-                has_initial_state=inputs.initial_state is not None,
-                store_final_state=inputs.output_final_state,
-                use_v64=use_v64,
                 single_sequence=single_seq,
-                use_lpt32=use_lpt32,
-                use_init_idx=inputs.initial_state_indices is not None,
-                use_final_idx=inputs.final_state_indices is not None,
                 strided_inputs=inputs.strided_inputs,
                 stream=stream,
             )
-            k2_fn(
-                inputs.v,
-                inputs.w,
+            k1_fn(
+                inputs.q,
+                inputs.k,
+                inputs.b,
+                inputs.g,
+                chunk_starts,
+                chunk_valid_lens,
                 ws_q_bar,
                 ws_erase_bar,
                 ws_key_tail,
@@ -626,23 +591,92 @@ def launch_sm90_gdn2(
                 ws_akk,
                 ws_gs_delta,
                 ws_gamma_end,
-                inputs.cu_seqlens,
-                seq_chunk_offsets,
-                initial_state_indices,
-                final_state_indices,
-                initial_state,
-                inputs.output,
-                final_state,
-                inputs.num_sequences,
-                inputs.num_q_heads,
-                inputs.num_v_heads,
                 inputs.total_tokens,
                 total_chunks,
+                inputs.num_q_heads,
                 inputs.scale,
                 stream,
             )
-            impl_tag = "k1k2"
-            cp_parts = 1
+
+            # Stage 2: either intracard split-sequence CP or standard serial K2
+            if cp_plan is not None:
+                run_intracard_cp(
+                    v=inputs.v,
+                    w=inputs.w,
+                    ws=ws,
+                    output=inputs.output,
+                    initial_state=inputs.initial_state,
+                    output_state=inputs.output_state,
+                    initial_state_indices=inputs.initial_state_indices,
+                    final_state_indices=inputs.final_state_indices,
+                    num_q_heads=inputs.num_q_heads,
+                    num_v_heads=inputs.num_v_heads,
+                    total_tokens=inputs.total_tokens,
+                    scale=inputs.scale,
+                    strided_inputs=inputs.strided_inputs,
+                    plan=cp_plan,
+                    sm_count=sm_count,
+                    compile_k2_fn=_compile_k2,
+                )
+                impl_tag = "intracard_cp"
+                cp_parts = cp_plan.num_partitions
+            else:
+                use_v64 = _select_v64_k2(inputs, sm_count)
+                use_lpt32 = (not single_seq) and (inputs.num_sequences <= MAX_SEQUENCES)
+                k2_fn = _compile_k2(
+                    inputs.v,
+                    inputs.w,
+                    ws,
+                    inputs.cu_seqlens,
+                    seq_chunk_offsets,
+                    initial_state_indices,
+                    final_state_indices,
+                    initial_state,
+                    inputs.output,
+                    final_state,
+                    inputs.num_sequences,
+                    inputs.num_q_heads,
+                    inputs.num_v_heads,
+                    inputs.total_tokens,
+                    total_chunks,
+                    inputs.scale,
+                    has_initial_state=inputs.initial_state is not None,
+                    store_final_state=inputs.output_final_state,
+                    use_v64=use_v64,
+                    single_sequence=single_seq,
+                    use_lpt32=use_lpt32,
+                    use_init_idx=inputs.initial_state_indices is not None,
+                    use_final_idx=inputs.final_state_indices is not None,
+                    strided_inputs=inputs.strided_inputs,
+                    stream=stream,
+                )
+                k2_fn(
+                    inputs.v,
+                    inputs.w,
+                    ws_q_bar,
+                    ws_erase_bar,
+                    ws_key_tail,
+                    ws_aqk,
+                    ws_akk,
+                    ws_gs_delta,
+                    ws_gamma_end,
+                    inputs.cu_seqlens,
+                    seq_chunk_offsets,
+                    initial_state_indices,
+                    final_state_indices,
+                    initial_state,
+                    inputs.output,
+                    final_state,
+                    inputs.num_sequences,
+                    inputs.num_q_heads,
+                    inputs.num_v_heads,
+                    inputs.total_tokens,
+                    total_chunks,
+                    inputs.scale,
+                    stream,
+                )
+                impl_tag = "k1k2"
+                cp_parts = 1
     finally:
         if switched_dev:
             torch.cuda.set_device(prev_dev)

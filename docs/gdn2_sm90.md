@@ -18,7 +18,7 @@ Entry point: `cula.gdn2.chunk_gdn2` (along with `warmup_sm90_gdn2`,
 | Log decay (`g`) | Finite, elementwise in `[-5, 0]`. The `-50` reset regression checks finiteness only. |
 | State layout | Dense `[N, Hv, V, K]` or paged `[num_slots, Hv, V, K]` with `initial_state_indices` / `final_state_indices` (`-1` sentinel) |
 | Input layout | Contiguous or non-contiguous 3D token-major views (16-byte inner alignment) |
-| CuTe DSL | `nvidia-cutlass-dsl>=4.5.1,<4.9` |
+| CuTe DSL | `nvidia-cutlass-dsl>=4.6.2,<4.9` |
 | Backend identity | `sm90a_cutedsl_gdn2_prefill_v1` |
 
 Unsupported devices, CuTe DSL versions, or shapes fail before compilation or
@@ -71,8 +71,12 @@ diagnostics. The default path checks metadata without reading device values.
   from the CUDA Graph private memory pool managed by PyTorch. Keep external
   input and output buffers alive at their captured addresses across replays.
 - `cula.ops.gdn2.sm90.prefill.clear_workspace()` drops eager slabs, cached
-  views and CP caches. Eager cache growth and clearing leave captured
-  scratch valid for the graph lifetime.
+  views and CP caches. Replacing an eager slab on shape growth evicts stale
+  views for that stream immediately. Eager cache growth and clearing leave
+  captured scratch valid for the graph lifetime.
+- Eager host submission from workspace selection through final K2/CP enqueue
+  is serialized per `(device, stream)`, so concurrent host threads sharing one
+  explicit CUDA stream cannot overwrite each other's Stage 1 factors.
 
 ## Two-Stage Kernel Architecture
 

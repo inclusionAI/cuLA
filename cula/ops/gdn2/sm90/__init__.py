@@ -26,7 +26,7 @@ SUPPORTED_G_MIN = -5.0
 
 # Supported nvidia-cutlass-dsl range for the Hopper SM90a GDN2 backend.
 # Verified on both 4.6.2 and 4.8.1 on H20 SM90a.
-CUTLASS_DSL_REQUIREMENT = "nvidia-cutlass-dsl>=4.5.1,<4.9"
+CUTLASS_DSL_REQUIREMENT = "nvidia-cutlass-dsl>=4.6.2,<4.9"
 
 
 class NotSplittableError(ValueError):
