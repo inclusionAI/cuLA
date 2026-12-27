@@ -12,7 +12,7 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 
-from cula.ops.lightning._alias import _check_disjoint, _check_out_v_alias, _overlaps
+from cula.ops.lightning._alias import _check_alignment, _check_disjoint, _check_out_v_alias, _overlaps
 from cula.ops.lightning.sm80.decode_mtp import (
     HEAD_DIM as _HEAD_DIM,
 )
@@ -117,6 +117,8 @@ def linear_attention_decode_mtp(
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4 or out.ndim != 4:
         raise ValueError("q, k, v, out must be rank-4 tensors")
     B, T_q, H, K = q.shape
+    if B <= 0 or T <= 0 or H <= 0:
+        raise ValueError(f"B, T, and H must be positive, got B={B}, T={T}, H={H}")
     if T_q != T:
         raise ValueError(f"q.shape[1]={T_q} doesn't match T={T}")
     if K != _HEAD_DIM:
@@ -126,7 +128,7 @@ def linear_attention_decode_mtp(
     if v.shape[:2] != (B, T) or v.shape[3] != _HEAD_DIM:
         raise ValueError(f"v must have shape ({B},{T},HV,{_HEAD_DIM}), got {tuple(v.shape)}")
     HV = v.shape[2]
-    if HV < H or HV % H:
+    if HV <= 0 or HV < H or HV % H:
         raise ValueError(f"HV ({HV}) must be >= H ({H}) and divisible by H")
     if out.shape != (B, T, HV, _HEAD_DIM):
         raise ValueError(f"out must have shape {(B, T, HV, _HEAD_DIM)}, got {tuple(out.shape)}")
@@ -165,6 +167,18 @@ def linear_attention_decode_mtp(
         raise ValueError(f"decay_scales must have shape ({H},)")
     if s_offsets.shape != (B,):
         raise ValueError(f"s_offsets must have shape ({B},), got {tuple(s_offsets.shape)}")
+    _check_alignment(
+        (
+            ("q", q),
+            ("k", k),
+            ("v", v),
+            ("s", s),
+            ("intermediate_states", intermediate_states),
+            ("out", out),
+            ("decay_scales", decay_scales),
+            ("s_offsets", s_offsets),
+        )
+    )
     if not isinstance(cache_intermediate_states, bool) or not isinstance(disable_state_update, bool):
         raise TypeError("cache_intermediate_states and disable_state_update must be boolean")
     destinations = [("out", out), ("s", s)]
@@ -186,27 +200,28 @@ def linear_attention_decode_mtp(
                 continue
             _check_disjoint(dst, dname, src, sname)
     _require_sm80_environment(q.device)
-    compiled = _get_compiled_variant(
-        B,
-        T,
-        H,
-        HV,
-        s.shape[0],
-        tuple(intermediate_states.shape),
-        cache_intermediate_states,
-        disable_state_update,
-    )
-    compiled(
-        q,
-        k,
-        v,
-        s,
-        intermediate_states,
-        out,
-        decay_scales,
-        s_offsets,
-        cutlass.Float32(float(softmax_scale)),
-    )
+    with torch.cuda.device(q.device):
+        compiled = _get_compiled_variant(
+            B,
+            T,
+            H,
+            HV,
+            s.shape[0],
+            tuple(intermediate_states.shape),
+            cache_intermediate_states,
+            disable_state_update,
+        )
+        compiled(
+            q,
+            k,
+            v,
+            s,
+            intermediate_states,
+            out,
+            decay_scales,
+            s_offsets,
+            cutlass.Float32(float(softmax_scale)),
+        )
 
 
 __all__ = ["MTP_BACKEND_IDENTITY", "linear_attention_decode_mtp"]

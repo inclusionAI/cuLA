@@ -525,3 +525,93 @@ def test_sm80_packed_bf16_batch_growth_cache_separation(order) -> None:
         torch.testing.assert_close(out.float(), o_ref.float(), atol=2e-2, rtol=2e-2)
         state_out = torch.stack([pool[offsets[b]].transpose(-1, -2) for b in range(B)], dim=0)
         torch.testing.assert_close(state_out, s_ref, atol=2e-3, rtol=2e-3)
+
+
+def test_sm80_decode_rejects_non_cuda_mixed_device_and_empty_batch() -> None:
+    H = 4
+    scale = D**-0.5
+    q = torch.zeros(1, H, D, dtype=torch.bfloat16)
+    k = torch.zeros_like(q)
+    v = torch.zeros(1, H, D, dtype=torch.bfloat16)
+    s = torch.zeros(H, D, D, dtype=torch.float32)
+    out = torch.zeros_like(v)
+    offsets = torch.zeros(1, dtype=torch.int32)
+    decay = torch.zeros(H, dtype=torch.float32)
+    with pytest.raises(ValueError, match="CUDA device"):
+        linear_attention_decode(q, k, v, s, out, scale, 0, 0, 0, 0, 0, offsets, decay, D, D, D)
+    qc = q.cuda()
+    kc = k.cuda()
+    vc = v.cuda()
+    sc = s.cuda()
+    outc = out.cuda()
+    offsetsc = offsets.cuda()
+    with pytest.raises(ValueError, match="CUDA device"):
+        linear_attention_decode(qc, kc, vc, sc, outc, scale, 0, 0, 0, 0, 0, offsetsc, decay, D, D, D)
+    q0 = torch.empty(0, H, D, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(ValueError, match="positive"):
+        linear_attention_decode(
+            q0,
+            torch.empty_like(q0),
+            torch.empty(0, H, D, dtype=torch.bfloat16, device="cuda"),
+            sc,
+            torch.empty(0, H, D, dtype=torch.bfloat16, device="cuda"),
+            scale,
+            0,
+            0,
+            0,
+            0,
+            0,
+            torch.empty(0, dtype=torch.int32, device="cuda"),
+            decay.cuda(),
+            D,
+            D,
+            D,
+        )
+
+
+def test_sm80_handle_run_on_stream_accepts_torch_stream() -> None:
+    from cula.ops.lightning.sm80_handle import run_on_stream
+
+    device = torch.device("cuda", torch.cuda.current_device())
+    stream = torch.cuda.Stream(device=device)
+    seen = []
+    result = run_on_stream(
+        stream,
+        lambda: seen.append(torch.cuda.current_stream(device).cuda_stream) or 7,
+        device=device,
+    )
+    torch.cuda.synchronize(device)
+    assert result == 7
+    assert seen == [stream.cuda_stream]
+
+
+def test_sm80_decode_rejects_unaligned_tensor_bases() -> None:
+    B, H = 2, 4
+    scale = D**-0.5
+    q, k, v, state = _make_inputs(B, H, seed=41)
+    decay = 0.5 * torch.arange(H, device="cuda", dtype=torch.float32) / H
+    state_pool = state.permute(0, 1, 3, 2).contiguous().reshape(B * H, D, D)
+    out = torch.zeros(B, H, D, device="cuda", dtype=torch.bfloat16)
+    offsets = torch.arange(B, device="cuda", dtype=torch.int32)
+    base = torch.empty(q.numel() + 1, device="cuda", dtype=torch.bfloat16)
+    q_bad = base[1:].view_as(q)
+    assert q_bad.is_contiguous() and q_bad.data_ptr() % 16 != 0
+    with pytest.raises(ValueError, match="16-byte aligned"):
+        linear_attention_decode(
+            q_bad,
+            k,
+            v,
+            state_pool,
+            out,
+            scale,
+            0,
+            0,
+            0,
+            0,
+            0,
+            offsets,
+            decay,
+            D,
+            D,
+            D,
+        )

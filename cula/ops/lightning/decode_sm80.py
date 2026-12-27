@@ -12,7 +12,7 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 
-from cula.ops.lightning._alias import _validate_decode_aliases
+from cula.ops.lightning._alias import _check_alignment, _validate_decode_aliases
 from cula.ops.lightning.sm80.decode_kernel import (
     HEAD_DIM as _DECODE_HEAD_DIM,
 )
@@ -118,6 +118,17 @@ def linear_attention_decode(
     if out.shape != (batch, value_heads, _DECODE_HEAD_DIM):
         raise ValueError(f"out must have shape {(batch, value_heads, _DECODE_HEAD_DIM)}, got {tuple(out.shape)}")
     _validate_decode_aliases(q, k, v, s, out, decay_scales, s_offsets)
+    _check_alignment(
+        (
+            ("q", q),
+            ("k", k),
+            ("v", v),
+            ("s", s),
+            ("out", out),
+            ("decay_scales", decay_scales),
+            ("s_offsets", s_offsets),
+        )
+    )
     if batch > 65535 or value_heads > 65535:
         raise ValueError(f"SM80 single-token decode grid limits exceeded: B={batch}, HV={value_heads} (max 65535)")
     if s.ndim != 3 or s.shape[1:] != (_DECODE_HEAD_DIM, _DECODE_HEAD_DIM):
@@ -148,8 +159,9 @@ def linear_attention_decode(
     if s_offsets.shape != (batch,):
         raise ValueError(f"s_offsets must have shape ({batch},), got {tuple(s_offsets.shape)}")
     _require_sm80_environment(q.device)
-    compiled = _get_compiled_variant(batch, qk_heads, value_heads, s.shape[0])
-    compiled(q, k, v, s, out, decay_scales, s_offsets, cutlass.Float32(float(softmax_scale)))
+    with torch.cuda.device(q.device):
+        compiled = _get_compiled_variant(batch, qk_heads, value_heads, s.shape[0])
+        compiled(q, k, v, s, out, decay_scales, s_offsets, cutlass.Float32(float(softmax_scale)))
 
 
 __all__ = ["DECODE_BACKEND_IDENTITY", "linear_attention_decode"]

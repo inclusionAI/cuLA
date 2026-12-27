@@ -39,6 +39,13 @@ def _overlaps(a: torch.Tensor, b: torch.Tensor) -> bool:
     return a_lo < b_hi and b_lo < a_hi
 
 
+def _check_alignment(tensors) -> None:
+    """Compiled CuTe kernels assume 16-byte-aligned tensor bases."""
+    for name, tensor in tensors:
+        if tensor.data_ptr() % 16 != 0:
+            raise ValueError(f"{name} data pointer must be 16-byte aligned")
+
+
 def _check_out_v_alias(out: torch.Tensor, v: torch.Tensor) -> None:
     if _overlaps(out, v) and not (
         out.data_ptr() == v.data_ptr() and out.shape == v.shape and out.stride() == v.stride() and out.dtype == v.dtype

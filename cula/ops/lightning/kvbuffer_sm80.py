@@ -12,7 +12,7 @@ import cutlass.cute as cute
 import torch
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 
-from cula.ops.lightning._alias import _check_disjoint, _check_out_v_alias, _overlaps
+from cula.ops.lightning._alias import _check_alignment, _check_disjoint, _check_out_v_alias, _overlaps
 from cula.ops.lightning.sm80.kvbuffer import (
     HEAD_DIM as _HEAD_DIM,
 )
@@ -101,8 +101,10 @@ def linear_attention_verify_kvbuffer_sm80(
     V = v.shape[3]
     if V != _HEAD_DIM:
         raise ValueError(f"SM80 verify requires V={_HEAD_DIM}, got {V}")
-    if H <= 0 or HV < H or HV % H:
-        raise ValueError(f"HV ({HV}) must be >= H ({H}) and divisible by H")
+    if B <= 0 or H <= 0 or HV <= 0 or HV < H or HV % H:
+        raise ValueError(f"B and H must be positive and HV ({HV}) must be >= H ({H}) and divisible by H")
+    if s.shape[0] <= 0:
+        raise ValueError(f"s must have a positive state pool size, got {s.shape[0]}")
     if k.shape != q.shape:
         raise ValueError("k must have the same shape as q")
     if B > 65535 or HV > 65535:
@@ -153,23 +155,25 @@ def linear_attention_verify_kvbuffer_sm80(
     if write_kv:
         tensors += [("k_buf", k_buf, torch.float32), ("v_buf", v_buf, torch.float32)]
     _check_common(tensors, q.device)
+    _check_alignment((name, tensor) for name, tensor, _ in tensors)
     _require_sm80_environment(q.device)
-    compiled = _verify_compiled(B, T, H, HV, s.shape[0], write_kv)
-    if not write_kv:
-        k_buf = torch.empty(1, T, H, _HEAD_DIM, device=q.device, dtype=torch.float32)
-        v_buf = torch.empty(1, T, HV, _HEAD_DIM, device=q.device, dtype=torch.float32)
-    compiled(
-        s,
-        decay_scales,
-        q,
-        k,
-        v,
-        out,
-        h0_indices,
-        k_buf,
-        v_buf,
-        cutlass.Float32(float(softmax_scale)),
-    )
+    with torch.cuda.device(q.device):
+        compiled = _verify_compiled(B, T, H, HV, s.shape[0], write_kv)
+        if not write_kv:
+            k_buf = torch.empty(1, T, H, _HEAD_DIM, device=q.device, dtype=torch.float32)
+            v_buf = torch.empty(1, T, HV, _HEAD_DIM, device=q.device, dtype=torch.float32)
+        compiled(
+            s,
+            decay_scales,
+            q,
+            k,
+            v,
+            out,
+            h0_indices,
+            k_buf,
+            v_buf,
+            cutlass.Float32(float(softmax_scale)),
+        )
 
 
 def _update_compiled(batch: int, num_tokens: int, qk_heads: int, value_heads: int, pool: int, num_layers: int, fused: bool):
@@ -213,6 +217,8 @@ def _update_compiled(batch: int, num_tokens: int, qk_heads: int, value_heads: in
 
 def linear_attention_state_update_kvbuffer_sm80(k_buf, v_buf, s, decay_scales, h0_indices, accepted_len, T) -> None:
     """SM80 state update. Invalid slots or accepted lengths outside ``[0, T]`` are skipped."""
+    if k_buf.ndim != 4 or v_buf.ndim != 4 or s.ndim != 4 or h0_indices.ndim != 1 or accepted_len.ndim != 1:
+        raise ValueError("k_buf/v_buf/s must be rank-4 and h0_indices/accepted_len rank-1")
     pool, T_k, H, K = k_buf.shape
     if T_k != T:
         raise ValueError(f"k_buf T={T_k} doesn't match T={T}")
@@ -221,8 +227,8 @@ def linear_attention_state_update_kvbuffer_sm80(k_buf, v_buf, s, decay_scales, h
     _, _, HV, V = v_buf.shape
     if V != _HEAD_DIM or s.shape != (pool, HV, _HEAD_DIM, _HEAD_DIM):
         raise ValueError("v_buf/s shapes mismatch")
-    if H <= 0 or HV < H or HV % H:
-        raise ValueError(f"HV ({HV}) must be >= H ({H}) and divisible by H")
+    if pool <= 0 or T <= 0 or H <= 0 or HV <= 0 or HV < H or HV % H:
+        raise ValueError(f"pool/T/H must be positive and HV ({HV}) must be >= H ({H}) and divisible by H")
     if v_buf.shape != (pool, T, HV, _HEAD_DIM):
         raise ValueError(f"v_buf must have shape {(pool, T, HV, _HEAD_DIM)}, got {tuple(v_buf.shape)}")
     if decay_scales.shape != (H,):
@@ -240,23 +246,32 @@ def linear_attention_state_update_kvbuffer_sm80(k_buf, v_buf, s, decay_scales, h
         ("accepted_len", accepted_len),
     ):
         _check_disjoint(s, "s", src, name)
-    _check_common(
-        [
-            ("k_buf", k_buf, torch.float32),
-            ("v_buf", v_buf, torch.float32),
-            ("s", s, torch.float32),
-            ("decay_scales", decay_scales, torch.float32),
-            ("h0_indices", h0_indices, torch.int32),
-            ("accepted_len", accepted_len, torch.int32),
-        ],
-        s.device,
-    )
+    update_tensors = [
+        ("k_buf", k_buf, torch.float32),
+        ("v_buf", v_buf, torch.float32),
+        ("s", s, torch.float32),
+        ("decay_scales", decay_scales, torch.float32),
+        ("h0_indices", h0_indices, torch.int32),
+        ("accepted_len", accepted_len, torch.int32),
+    ]
+    _check_common(update_tensors, s.device)
+    _check_alignment((name, tensor) for name, tensor, _ in update_tensors)
     _require_sm80_environment(s.device)
-    compiled = _update_compiled(B, T, H, HV, pool, 1, False)
-    compiled(k_buf, v_buf, s, decay_scales, h0_indices, accepted_len)
+    with torch.cuda.device(s.device):
+        compiled = _update_compiled(B, T, H, HV, pool, 1, False)
+        compiled(k_buf, v_buf, s, decay_scales, h0_indices, accepted_len)
 
 
 def linear_attention_state_update_kvbuffer_fused_sm80(k_buf, v_buf, s, decay_scales, h0_indices, accepted_len, T) -> None:
+    if (
+        k_buf.ndim != 5
+        or v_buf.ndim != 5
+        or s.ndim != 5
+        or decay_scales.ndim != 2
+        or h0_indices.ndim != 1
+        or accepted_len.ndim != 1
+    ):
+        raise ValueError("k_buf/v_buf/s must be rank-5, decay_scales rank-2, and indices rank-1")
     num_layers, pool, T_k, H, K = k_buf.shape
     if T_k != T:
         raise ValueError(f"k_buf T={T_k} doesn't match T={T}")
@@ -266,8 +281,8 @@ def linear_attention_state_update_kvbuffer_fused_sm80(k_buf, v_buf, s, decay_sca
     if s_shape[:3] != (num_layers, pool, v_buf.shape[3]) or s_shape[3:] != (_HEAD_DIM, _HEAD_DIM):
         raise ValueError("s shape mismatch")
     HV = s_shape[2]
-    if H <= 0 or HV < H or HV % H:
-        raise ValueError(f"HV ({HV}) must be >= H ({H}) and divisible by H")
+    if num_layers <= 0 or pool <= 0 or T <= 0 or H <= 0 or HV <= 0 or HV < H or HV % H:
+        raise ValueError(f"num_layers/pool/T/H must be positive and HV ({HV}) must be >= H ({H}) and divisible by H")
     if v_buf.shape != (num_layers, pool, T, HV, _HEAD_DIM):
         raise ValueError("v_buf shape mismatch")
     if decay_scales.shape != (num_layers, H):
@@ -285,20 +300,20 @@ def linear_attention_state_update_kvbuffer_fused_sm80(k_buf, v_buf, s, decay_sca
         ("accepted_len", accepted_len),
     ):
         _check_disjoint(s, "s", src, name)
-    _check_common(
-        [
-            ("k_buf", k_buf, torch.float32),
-            ("v_buf", v_buf, torch.float32),
-            ("s", s, torch.float32),
-            ("decay_scales", decay_scales, torch.float32),
-            ("h0_indices", h0_indices, torch.int32),
-            ("accepted_len", accepted_len, torch.int32),
-        ],
-        s.device,
-    )
+    update_tensors = [
+        ("k_buf", k_buf, torch.float32),
+        ("v_buf", v_buf, torch.float32),
+        ("s", s, torch.float32),
+        ("decay_scales", decay_scales, torch.float32),
+        ("h0_indices", h0_indices, torch.int32),
+        ("accepted_len", accepted_len, torch.int32),
+    ]
+    _check_common(update_tensors, s.device)
+    _check_alignment((name, tensor) for name, tensor, _ in update_tensors)
     _require_sm80_environment(s.device)
-    compiled = _update_compiled(B, T, H, HV, pool, num_layers, True)
-    compiled(k_buf, v_buf, s, decay_scales, h0_indices, accepted_len)
+    with torch.cuda.device(s.device):
+        compiled = _update_compiled(B, T, H, HV, pool, num_layers, True)
+        compiled(k_buf, v_buf, s, decay_scales, h0_indices, accepted_len)
 
 
 __all__ = [

@@ -491,3 +491,17 @@ def test_sm80_verify_rejects_short_v_length_before_launch():
     with pytest.raises(ValueError, match="v must have shape"):
         linear_attention_verify_kvbuffer(q, k, v, s, out, decay, h0, D**-0.5, T)
     assert torch.equal(s, before_s) and torch.equal(out, before_out)
+
+
+def test_sm80_kvbuffer_rejects_malformed_ranks() -> None:
+    from cula.ops.lightning.kvbuffer_sm80 import (
+        linear_attention_state_update_kvbuffer_fused_sm80,
+        linear_attention_state_update_kvbuffer_sm80,
+    )
+
+    bad = torch.zeros(2, 3, 1, device="cuda")
+    idx = torch.zeros(1, dtype=torch.int32, device="cuda")
+    with pytest.raises(ValueError, match="rank-4"):
+        linear_attention_state_update_kvbuffer_sm80(bad, bad, bad, torch.zeros(1), idx, idx, 3)
+    with pytest.raises(ValueError, match="rank-5"):
+        linear_attention_state_update_kvbuffer_fused_sm80(bad, bad, bad, torch.zeros(1), idx, idx, 3)

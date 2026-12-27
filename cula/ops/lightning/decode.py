@@ -46,6 +46,7 @@ from cutlass.cute.nvgpu import cpasync
 from cutlass.cute.runtime import make_fake_tensor
 
 from cula._device import get_device_sm
+from cula.ops.lightning._alias import _check_alignment
 from cula.utils import USE_FAST_MATH
 
 # ============================================================================
@@ -799,15 +800,23 @@ def linear_attention_decode(
         raise ValueError(f"s and decay_scales must be torch.float32, got {s.dtype}/{decay_scales.dtype}")
     if s_offsets.dtype != torch.int32:
         raise ValueError(f"s_offsets must be torch.int32, got {s_offsets.dtype}")
+    if not q.is_cuda or not (
+        q.device == k.device == v.device == s.device == out.device == s_offsets.device == decay_scales.device
+    ):
+        raise ValueError("linear_attention_decode requires all tensors on the same CUDA device")
     if not (out.is_contiguous() and s.is_contiguous() and s_offsets.is_contiguous()):
         raise ValueError("linear_attention_decode requires contiguous out, s, and s_offsets")
     if s.ndim != 3 or tuple(s.shape[1:]) != (HEAD_DIM, HEAD_DIM):
         raise ValueError(f"s must have shape (pool_size * HV, {HEAD_DIM}, {HEAD_DIM}), got {tuple(s.shape)}")
     B = q.shape[0]
     H = q.shape[1]
+    if B <= 0 or H <= 0:
+        raise ValueError(f"q must have positive batch and head counts, got B={B}, H={H}")
     if v.ndim != 3 or v.shape[0] != B or v.shape[2] != HEAD_DIM:
         raise ValueError(f"v must have shape (B, HV, HEAD_DIM), got {tuple(v.shape)}")
     HV = v.shape[1]
+    if HV <= 0 or s.shape[0] <= 0:
+        raise ValueError(f"HV and state pool size must be positive, got HV={HV}, pool_rows={s.shape[0]}")
     if out.shape != (B, HV, HEAD_DIM):
         raise ValueError(f"out must have shape {(B, HV, HEAD_DIM)}, got {tuple(out.shape)}")
     if HV < H or HV % H != 0:
@@ -829,6 +838,17 @@ def linear_attention_decode(
 
     if s_offsets.shape != (B,):
         raise ValueError(f"s_offsets must have shape ({B},), got {tuple(s_offsets.shape)}")
+    _check_alignment(
+        (
+            ("q", q),
+            ("k", k),
+            ("v", v),
+            ("s", s),
+            ("out", out),
+            ("s_offsets", s_offsets),
+            ("decay_scales", decay_scales),
+        )
+    )
     _validate_no_unsafe_output_overlap(out, q, k, v, s, s_offsets, decay_scales)
     cache = _get_decode_cache(q, k, v, s, softmax_scale)
     if _use_sm80_decode(q, k, v):
@@ -863,93 +883,94 @@ def linear_attention_decode(
 
     # Validate state pool dimensions
     assert s.shape[0] % HV == 0, f"s.shape[0] must be divisible by HV={HV}, got {s.shape[0]}"
-    # First-time compilation
-    if "compiled" not in cache:
+    with torch.cuda.device(q.device):
+        # First-time compilation
+        if "compiled" not in cache:
+            stream = cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
+
+            if B <= 32:
+                run_func = run_la_decode_kernel_small_batch_pretranspose
+            else:
+                run_func = run_la_decode_kernel_big_batch_pretranspose
+
+            # Create views for compilation
+            q_view = q
+            k_view = k
+            v_view = v
+
+            # Use symbolic batch (B) and state-pool leading dimensions while keeping
+            # static head/feature dims and strides (preserving 128-bit cp.async alignment
+            # and packed QKV batch-stride specialization).
+            q_cute_dtype = cutlass.BFloat16 if q_view.dtype == torch.bfloat16 else cutlass.Float32
+            sym_b = cute.sym_int()
+            sym_pool = cute.sym_int()
+            h0_tensor = make_fake_tensor(
+                cutlass.Float32,
+                (sym_pool, HEAD_DIM, HEAD_DIM),
+                stride=(HEAD_DIM * HEAD_DIM, HEAD_DIM, 1),
+                assumed_align=16,
+            )
+            decay_tensor = make_fake_tensor(
+                cutlass.Float32,
+                (HV,),
+                stride=(1,),
+                assumed_align=16,
+            )
+            q_tensor = make_fake_tensor(
+                q_cute_dtype,
+                (sym_b, H, HEAD_DIM),
+                stride=q_view.stride(),
+                assumed_align=16,
+            )
+            k_tensor = make_fake_tensor(
+                q_cute_dtype,
+                (sym_b, H, HEAD_DIM),
+                stride=k_view.stride(),
+                assumed_align=16,
+            )
+            v_tensor = make_fake_tensor(
+                q_cute_dtype,
+                (sym_b, HV, HEAD_DIM),
+                stride=v_view.stride(),
+                assumed_align=16,
+            )
+            o_tensor = make_fake_tensor(
+                q_cute_dtype,
+                (sym_b, HV, HEAD_DIM),
+                stride=(HV * HEAD_DIM, HEAD_DIM, 1),
+                assumed_align=16,
+            )
+            h0_idx_tensor = make_fake_tensor(
+                cutlass.Int32,
+                (sym_b,),
+                stride=(1,),
+                assumed_align=16,
+            )
+
+            compiled = cute.compile(
+                run_func,
+                h0_tensor,
+                decay_tensor,
+                q_tensor,
+                k_tensor,
+                v_tensor,
+                o_tensor,
+                h0_idx_tensor,
+                softmax_scale=softmax_scale,
+                H=H,
+                HV=HV,
+                T=1,
+                K=HEAD_DIM,
+                V=HEAD_DIM,
+                stream=stream,
+                options="--enable-tvm-ffi",
+            )
+            cache["compiled"] = compiled
+
+        compiled = cache["compiled"]
         stream = cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
 
-        if B <= 32:
-            run_func = run_la_decode_kernel_small_batch_pretranspose
-        else:
-            run_func = run_la_decode_kernel_big_batch_pretranspose
-
-        # Create views for compilation
-        q_view = q
-        k_view = k
-        v_view = v
-
-        # Use symbolic batch (B) and state-pool leading dimensions while keeping
-        # static head/feature dims and strides (preserving 128-bit cp.async alignment
-        # and packed QKV batch-stride specialization).
-        q_cute_dtype = cutlass.BFloat16 if q_view.dtype == torch.bfloat16 else cutlass.Float32
-        sym_b = cute.sym_int()
-        sym_pool = cute.sym_int()
-        h0_tensor = make_fake_tensor(
-            cutlass.Float32,
-            (sym_pool, HEAD_DIM, HEAD_DIM),
-            stride=(HEAD_DIM * HEAD_DIM, HEAD_DIM, 1),
-            assumed_align=16,
-        )
-        decay_tensor = make_fake_tensor(
-            cutlass.Float32,
-            (HV,),
-            stride=(1,),
-            assumed_align=16,
-        )
-        q_tensor = make_fake_tensor(
-            q_cute_dtype,
-            (sym_b, H, HEAD_DIM),
-            stride=q_view.stride(),
-            assumed_align=16,
-        )
-        k_tensor = make_fake_tensor(
-            q_cute_dtype,
-            (sym_b, H, HEAD_DIM),
-            stride=k_view.stride(),
-            assumed_align=16,
-        )
-        v_tensor = make_fake_tensor(
-            q_cute_dtype,
-            (sym_b, HV, HEAD_DIM),
-            stride=v_view.stride(),
-            assumed_align=16,
-        )
-        o_tensor = make_fake_tensor(
-            q_cute_dtype,
-            (sym_b, HV, HEAD_DIM),
-            stride=(HV * HEAD_DIM, HEAD_DIM, 1),
-            assumed_align=16,
-        )
-        h0_idx_tensor = make_fake_tensor(
-            cutlass.Int32,
-            (sym_b,),
-            stride=(1,),
-            assumed_align=16,
-        )
-
-        compiled = cute.compile(
-            run_func,
-            h0_tensor,
-            decay_tensor,
-            q_tensor,
-            k_tensor,
-            v_tensor,
-            o_tensor,
-            h0_idx_tensor,
-            softmax_scale=softmax_scale,
-            H=H,
-            HV=HV,
-            T=1,
-            K=HEAD_DIM,
-            V=HEAD_DIM,
-            stream=stream,
-            options="--enable-tvm-ffi",
-        )
-        cache["compiled"] = compiled
-
-    compiled = cache["compiled"]
-    stream = cuda.CUstream(torch.cuda.current_stream(q.device).cuda_stream)
-
-    compiled(h0_source, decay_scales, q, k, v, o_view, h0_idx, stream)
+        compiled(h0_source, decay_scales, q, k, v, o_view, h0_idx, stream)
 
 
 def seg_la_d_kernel_cute(
