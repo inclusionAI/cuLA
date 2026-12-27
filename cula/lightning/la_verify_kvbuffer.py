@@ -562,6 +562,7 @@ def get_compiled_verify_kvbuffer_handle(
                     v_buf,
                     cutlass.Float32(float(softmax_scale)),
                 ),
+                device=q.device,
             )
 
         return run_compiled

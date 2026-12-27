@@ -8,7 +8,7 @@ from __future__ import annotations
 import torch
 
 
-def run_on_stream(stream, fn):
+def run_on_stream(stream, fn, device=None):
     """Run ``fn`` on an explicit CUstream, preserving torch's current stream."""
     if stream is None:
         return fn()
@@ -16,9 +16,13 @@ def run_on_stream(stream, fn):
         stream_ptr = int(stream)
     except (TypeError, ValueError):
         return fn()
-    current = torch.cuda.current_stream()
-    if stream_ptr == current.cuda_stream:
-        return fn()
-    target = torch.cuda.default_stream() if stream_ptr == 0 else torch.cuda.ExternalStream(stream_ptr)
-    with torch.cuda.stream(target):
-        return fn()
+    with torch.cuda.device(device):
+        current = torch.cuda.current_stream(device)
+        if stream_ptr == current.cuda_stream:
+            return fn()
+        if stream_ptr == 0:
+            target = torch.cuda.default_stream(device)
+        else:
+            target = torch.cuda.ExternalStream(stream_ptr, device=device)
+        with torch.cuda.stream(target):
+            return fn()

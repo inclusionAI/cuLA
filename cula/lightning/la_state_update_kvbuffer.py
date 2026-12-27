@@ -268,6 +268,7 @@ def get_compiled_state_update_kvbuffer_handle(
             return run_on_stream(
                 stream,
                 lambda: compiled(k_buf, v_buf, state, decay_scales, h0_indices, accepted_len),
+                device=k_buf.device,
             )
 
         return run_compiled

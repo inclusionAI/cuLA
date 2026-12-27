@@ -477,3 +477,51 @@ def test_sm80_decode_rejects_short_offsets_before_state_mutation(batch: int) -> 
     with pytest.raises(ValueError, match="s_offsets must have shape"):
         _call_decode_args(q, k, v, s, out, decay, offsets)
     assert torch.equal(s, before_s) and torch.equal(out, before_out)
+
+
+@pytest.mark.parametrize("order", [(1, 2), (2, 1)])
+def test_sm80_packed_bf16_batch_growth_cache_separation(order) -> None:
+    """Packed BF16 views changing B=1<->2 must not share SM80/fallback cache handles."""
+    from cula.ops.lightning.decode import _get_compiled_kernel
+
+    _get_compiled_kernel.cache_clear()
+    H, HV = 4, 4
+    scale = D**-0.5
+    decay = 0.5 * torch.arange(HV, device="cuda", dtype=torch.float32) / HV
+    g = torch.Generator(device="cuda").manual_seed(31)
+    x = (torch.randn(2, 3, H, D, device="cuda", dtype=torch.bfloat16, generator=g) * 0.5).contiguous()
+    state_all = torch.randn(2, HV, D, D, device="cuda", dtype=torch.float32, generator=g) * 0.01
+    offsets_all = torch.tensor([1, 0], device="cuda", dtype=torch.int32)
+    for B in order:
+        q, k, v = x[:B].unbind(1)
+        assert q.stride() == (3 * H * D, D, 1)
+        assert q.is_contiguous() == (B == 1)
+        state = state_all[:B]
+        offsets = offsets_all[:B]
+        pool = torch.zeros(2, HV, D, D, device="cuda", dtype=torch.float32)
+        for b in range(B):
+            pool[offsets[b]] = state[b].transpose(-1, -2)
+        out = torch.zeros(B, HV, D, device="cuda", dtype=torch.bfloat16)
+        linear_attention_decode(
+            q,
+            k,
+            v,
+            pool.reshape(2 * HV, D, D),
+            out,
+            softmax_scale=scale,
+            stride_q=0,
+            stride_k=0,
+            stride_v=0,
+            stride_s=0,
+            stride_o=0,
+            s_offsets=offsets,
+            decay_scales=decay,
+            HEAD_DIM=D,
+            K_SPLIT_DIM=D,
+            V_SPLIT_DIM=D,
+        )
+        torch.cuda.synchronize()
+        o_ref, s_ref = _torch_la_decode_ref(q, k, v, state, decay, scale)
+        torch.testing.assert_close(out.float(), o_ref.float(), atol=2e-2, rtol=2e-2)
+        state_out = torch.stack([pool[offsets[b]].transpose(-1, -2) for b in range(B)], dim=0)
+        torch.testing.assert_close(state_out, s_ref, atol=2e-3, rtol=2e-3)

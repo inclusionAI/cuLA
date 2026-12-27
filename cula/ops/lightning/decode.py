@@ -707,10 +707,12 @@ def _get_decode_cache(q, k, v, state, softmax_scale):
     is_small_batch = B <= 32
     # Packed QKV slices have a larger batch stride than separate tensors; strides
     # are independent of B, so one compiled kernel serves all B within the regime
-    # and any state pool size.
-    input_layout = (q.device, q.dtype, q.stride(), k.stride(), v.stride())
+    # and any state pool size.  The dedicated SM80 kernel and the shared fallback
+    # have different compilers/handles, so their cache entries must be distinct.
+    use_sm80 = _use_sm80_decode(q, k, v)
+    input_layout = (q.device, q.dtype, q.stride(), k.stride(), v.stride(), use_sm80)
     cache = _get_compiled_kernel(is_small_batch, 1, H, HV, K, V, softmax_scale, USE_FAST_MATH, input_layout)
-    if _use_sm80_decode(q, k, v) and "compiled" not in cache:
+    if use_sm80 and "compiled" not in cache:
         from cula.ops.lightning import decode_sm80
         from cula.ops.lightning.sm80_handle import run_on_stream
 
@@ -732,6 +734,7 @@ def _get_decode_cache(q, k, v, state, softmax_scale):
                     s_offsets,
                     cutlass.Float32(float(softmax_scale)),
                 ),
+                device=q.device,
             )
 
         cache["compiled"] = run_compiled

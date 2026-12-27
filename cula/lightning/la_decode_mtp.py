@@ -507,6 +507,7 @@ def get_compiled_la_mtp_handle(
                     s_offsets,
                     cutlass.Float32(float(softmax_scale)),
                 ),
+                device=q.device,
             )
 
         return run_compiled
