@@ -855,7 +855,9 @@ class LightningSm90PrefillKernel(LightningSm90PrefillSchedule):
                             cutlass.Int32(self.num_sequences)
                             if cutlass.const_expr(self.num_sequences is not None)
                             else (
-                                cu_seqlens.shape[0] - cutlass.Int32(1) if cutlass.const_expr(self.is_varlen) else cutlass.Int32(0)
+                                cu_seqlens.shape[0] - cutlass.Int32(1)
+                                if cutlass.const_expr(self.is_varlen)
+                                else cutlass.Int32(0)
                             )
                         ),
                         tensormap_workspace_slot,
