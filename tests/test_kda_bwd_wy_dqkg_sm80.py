@@ -345,3 +345,52 @@ def test_sm80_bwd_wy_dqkg_revalidates_mutated_chunk_map():
     inputs["chunk_indices"][0, 0] = 1
     with pytest.raises(ValueError, match="batch ids"):
         chunk_kda_bwd_wy_dqkg_fused(**inputs)
+    inputs["chunk_indices"][0, 0] = 0
+    chunk_kda_bwd_wy_dqkg_fused(**inputs)
+    # `.data` mutation does not bump _version; validation must not rely on a stale cache.
+    inputs["chunk_indices"].data[0, 0] = 1
+    with pytest.raises(ValueError, match="batch ids"):
+        chunk_kda_bwd_wy_dqkg_fused(**inputs)
+
+
+def test_sm80_bwd_wy_dqkg_mutated_public_cached_metadata_does_not_affect_generated_map():
+    from cula.ops.kda.index import prepare_chunk_indices
+    from cula.utils import prepare_uniform_cu_seqlens
+
+    inputs, _, _ = _inputs(1, 128, 2, 2, seed=16)
+    clean = chunk_kda_bwd_wy_dqkg_fused(**inputs)
+    dev = inputs["q"].device
+    cu = prepare_uniform_cu_seqlens(1, 128, dev, torch.int32)
+    ci = prepare_chunk_indices(cu, 64)
+    ci_clean = ci.clone()
+    try:
+        ci[1].copy_(ci[0])
+        got = chunk_kda_bwd_wy_dqkg_fused(**inputs)
+        for got_tensor, clean_tensor in zip(got, clean, strict=True):
+            torch.testing.assert_close(got_tensor, clean_tensor, atol=0.0, rtol=0.0)
+    finally:
+        ci.copy_(ci_clean)
+
+
+def test_sm80_bwd_wy_dqkg_accepts_inference_chunk_metadata():
+    inputs, _, _ = _inputs(1, 64, 2, 2, seed=17)
+    clean = chunk_kda_bwd_wy_dqkg_fused(**inputs)
+    with torch.inference_mode():
+        cu = torch.tensor([0, 64], dtype=torch.int32, device="cuda")
+        ci = torch.tensor([[0, 0]], dtype=torch.int32, device="cuda")
+    assert cu.is_inference() and ci.is_inference()
+    got = chunk_kda_bwd_wy_dqkg_fused(**inputs, cu_seqlens=cu, chunk_indices=ci)
+    for got_tensor, clean_tensor in zip(got, clean, strict=True):
+        torch.testing.assert_close(got_tensor, clean_tensor, atol=0.0, rtol=0.0)
+
+
+def test_sm80_bwd_wy_dqkg_validation_ignores_cuda_default_device():
+    inputs, _, _ = _inputs(1, 64, 2, 2, seed=18)
+    cu = torch.tensor([0, 64], dtype=torch.int32, device="cuda")
+    ci = torch.tensor([[0, 0]], dtype=torch.int32, device="cuda")
+    old = torch.get_default_device()
+    try:
+        torch.set_default_device("cuda")
+        chunk_kda_bwd_wy_dqkg_fused(**inputs, cu_seqlens=cu, chunk_indices=ci)
+    finally:
+        torch.set_default_device(old)

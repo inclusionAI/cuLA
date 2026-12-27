@@ -11,7 +11,6 @@ chunkwise backward GEMMs with warp-level ``mma.sync.m16n8k16``.  All tiles are
 from __future__ import annotations
 
 import math
-import weakref
 
 import cuda.bindings.driver as cuda_drv
 import cutlass
@@ -516,44 +515,39 @@ def _validate_chunk_map(
     num_seqs = len(seq_lens)
     if torch.any(batch < 0) or torch.any(batch >= num_seqs):
         raise ValueError(f"chunk_indices batch ids must be in [0, {num_seqs})")
-    limits = torch.tensor(tiles_per_seq, dtype=torch.int64)
+    limits = torch.tensor(tiles_per_seq, dtype=torch.int64, device="cpu")
     if torch.any(tile < 0) or torch.any(tile >= limits[batch]):
         raise ValueError("chunk_indices tile ids must be within each sequence's chunk range")
     if torch.unique(torch.stack((batch, tile), dim=1), dim=0).shape[0] != total_nt:
         raise ValueError("chunk_indices must not contain duplicate (batch, tile) entries")
 
 
-_CHUNK_MAP_VALIDATION_CACHE: dict[tuple, tuple[weakref.ReferenceType, weakref.ReferenceType, tuple]] = {}
+_UNIFORM_METADATA_CACHE: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
-def _validate_chunk_map_cached(
-    cu_seqlens: torch.Tensor,
-    chunk_indices: torch.Tensor,
-    total_t: int,
-    chunk_size: int,
-) -> None:
-    key = (id(cu_seqlens), id(chunk_indices), total_t, chunk_size)
-    attrs = (
-        cu_seqlens.data_ptr(),
-        chunk_indices.data_ptr(),
-        tuple(cu_seqlens.shape),
-        tuple(chunk_indices.shape),
-        int(cu_seqlens._version),
-        int(chunk_indices._version),
-        str(cu_seqlens.device),
-        str(chunk_indices.device),
-        cu_seqlens.dtype,
-        chunk_indices.dtype,
-    )
-    entry = _CHUNK_MAP_VALIDATION_CACHE.get(key)
-    if entry is not None:
-        cu_ref, ci_ref, cached_attrs = entry
-        if cu_ref() is cu_seqlens and ci_ref() is chunk_indices and cached_attrs == attrs:
-            return
-    _validate_chunk_map(cu_seqlens, chunk_indices, total_t, chunk_size)
-    if len(_CHUNK_MAP_VALIDATION_CACHE) >= 64:
-        _CHUNK_MAP_VALIDATION_CACHE.pop(next(iter(_CHUNK_MAP_VALIDATION_CACHE)))
-    _CHUNK_MAP_VALIDATION_CACHE[key] = (weakref.ref(cu_seqlens), weakref.ref(chunk_indices), attrs)
+def _build_uniform_metadata(B: int, T: int, chunk_size: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    """Build private fixed-length metadata; never aliases public metadata caches."""
+    cu = torch.arange(0, (B + 1) * T, step=T, dtype=torch.int32, device=device)
+    nt = (T + chunk_size - 1) // chunk_size
+    batch = torch.arange(B, dtype=torch.int32, device=device).repeat_interleave(nt)
+    tile = torch.arange(nt, dtype=torch.int32, device=device).repeat(B)
+    ci = torch.stack((batch, tile), dim=1).contiguous()
+    return cu, ci
+
+
+def _get_uniform_metadata(B: int, T: int, chunk_size: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    if torch.is_inference_mode_enabled():
+        return _build_uniform_metadata(B, T, chunk_size, device)
+    stream_ptr = int(torch.cuda.current_stream(device).cuda_stream)
+    key = (B, T, chunk_size, device, stream_ptr)
+    cached = _UNIFORM_METADATA_CACHE.get(key)
+    if cached is not None:
+        return cached
+    metadata = _build_uniform_metadata(B, T, chunk_size, device)
+    if len(_UNIFORM_METADATA_CACHE) >= 64:
+        _UNIFORM_METADATA_CACHE.pop(next(iter(_UNIFORM_METADATA_CACHE)))
+    _UNIFORM_METADATA_CACHE[key] = metadata
+    return metadata
 
 
 def _get_compiled_bwd_wy(H: int, HV: int, K: int, V: int, beta_dtype: torch.dtype, device: torch.device):
@@ -646,7 +640,6 @@ def chunk_kda_bwd_wy_dqkg_fused(
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """SM80 fused WY dq+kg KDA backward wrapper (FLA-compatible)."""
     from cula.ops.kda.index import prepare_chunk_indices
-    from cula.utils import prepare_uniform_cu_seqlens
 
     if chunk_size != 64:
         raise ValueError(f"SM80 bwd_wy_dqkg requires chunk_size=64, got {chunk_size}")
@@ -720,8 +713,9 @@ def chunk_kda_bwd_wy_dqkg_fused(
 
     cu_seqlens_generated = cu_seqlens is None
     chunk_indices_generated = chunk_indices is None
+    uniform_chunk_indices = None
     if cu_seqlens_generated:
-        cu_seqlens = prepare_uniform_cu_seqlens(B, T, device, torch.int32)
+        cu_seqlens, uniform_chunk_indices = _get_uniform_metadata(B, T, chunk_size, device)
     if not isinstance(cu_seqlens, torch.Tensor):
         raise TypeError("cu_seqlens must be a tensor")
     if cu_seqlens.ndim != 1 or cu_seqlens.shape[0] < 2 or cu_seqlens.dtype != torch.int32:
@@ -729,9 +723,11 @@ def chunk_kda_bwd_wy_dqkg_fused(
     if cu_seqlens.device != device or not cu_seqlens.is_contiguous() or cu_seqlens.data_ptr() % 4 != 0:
         raise ValueError("cu_seqlens must be contiguous on the input device")
     if chunk_indices_generated:
-        if not cu_seqlens_generated:
+        if cu_seqlens_generated:
+            chunk_indices = uniform_chunk_indices
+        else:
             _validated_cu_seqlens(cu_seqlens, T_total)
-        chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
+            chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
     if not isinstance(chunk_indices, torch.Tensor):
         raise TypeError("chunk_indices must be a tensor")
     if chunk_indices.ndim != 2 or chunk_indices.shape[1] != 2 or chunk_indices.dtype != torch.int32:
@@ -759,7 +755,7 @@ def chunk_kda_bwd_wy_dqkg_fused(
 
     with torch.cuda.device(device):
         if not (cu_seqlens_generated and chunk_indices_generated):
-            _validate_chunk_map_cached(cu_seqlens, chunk_indices, T_total, chunk_size)
+            _validate_chunk_map(cu_seqlens, chunk_indices, T_total, chunk_size)
         dq = torch.empty(1, T_total, HV, K, dtype=torch.float32, device=device)
         dk = torch.empty(1, T_total, HV, K, dtype=torch.float32, device=device)
         dv2 = torch.empty(1, T_total, HV, V, dtype=torch.bfloat16, device=device)
