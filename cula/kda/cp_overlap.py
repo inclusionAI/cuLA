@@ -261,7 +261,7 @@ def _nvshmem_requires_implicit_visibility_barrier() -> bool:
         return False
     if _cp_comm_backend() != "nvshmem":
         return False
-    return (not _cp_nvshmem_pre_barrier()) and (not _cp_nvshmem_post_barrier())
+    return not _cp_nvshmem_pre_barrier()
 
 
 def _nvshmem_should_do_visibility_barrier(*, use_signal_mode: bool) -> bool:
@@ -279,7 +279,7 @@ def _nvshmem_should_do_visibility_barrier(*, use_signal_mode: bool) -> bool:
         return False
     if _cp_comm_backend() != "nvshmem":
         return False
-    return (not _cp_nvshmem_pre_barrier()) and (not _cp_nvshmem_post_barrier())
+    return not _cp_nvshmem_pre_barrier()
 
 
 def _nvshmem_can_init(group) -> bool:
