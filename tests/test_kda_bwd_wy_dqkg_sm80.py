@@ -395,6 +395,14 @@ def test_sm80_bwd_wy_dqkg_cu_only_generated_map_ignores_public_chunk_cache():
         ci.copy_(ci_clean)
 
 
+def test_sm80_bwd_wy_dqkg_cu_only_ragged_partial_chunks():
+    cu = torch.tensor([0, 65, 66, 196], dtype=torch.int32, device="cuda")
+    inputs, _, _ = _inputs(1, 196, 2, 2, cu_seqlens=cu, seed=24)
+    out = chunk_kda_bwd_wy_dqkg_fused(**inputs, scale=D**-0.5, cu_seqlens=cu)
+    ref = _ref_bwd(**inputs, scale=D**-0.5, cu_seqlens=cu)
+    _check(out, ref)
+
+
 def test_sm80_bwd_wy_dqkg_accepts_inference_chunk_metadata():
     inputs, _, _ = _inputs(1, 64, 2, 2, seed=17)
     clean = chunk_kda_bwd_wy_dqkg_fused(**inputs)

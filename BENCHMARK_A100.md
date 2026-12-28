@@ -102,10 +102,10 @@ WGMMA/TMA on SM80).
 
 ### Validation
 
-- A100-40GB pytest: `tests/test_kda_bwd_wy_dqkg_sm80.py` `19 passed` (fixed, GVA, ragged
+- A100-40GB pytest: `tests/test_kda_bwd_wy_dqkg_sm80.py` `20 passed` (fixed, GVA, ragged
   varlen, partial chunks, zero-length packed sequences, beta BF16/FP32, malformed
   `cu_seqlens`/`chunk_indices` coverage/duplicate/OOB/canonical-order rejection,
-  mutated shared metadata caches, inference-tensor metadata, `.data` mutation
+  mutated shared metadata caches, cu-only ragged partial chunks, inference-tensor metadata, `.data` mutation
   revalidation, CUDA graph capture rejection, dispatch selector; pure-torch chunk reference).
 - A100-40GB compute-sanitizer: memcheck **0 errors**; racecheck **0 hazards** on fixed
   `H=2,HV=2,T=64` and ragged `cu=[0,48,112,128]` GVA cases.
