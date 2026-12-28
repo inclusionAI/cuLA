@@ -714,26 +714,27 @@ def _nvshmem_all_gather_into_tensor(
         if out is None or out.ndim != 4 or out.shape[0] != 1:
             raise RuntimeError("Fused remote merge requires an output shaped [1, H, K, V].")
         _merge_remote_states(out[0], [peers[peer] for peer in fetch_peers])
-        return
-    for fetch_idx, peer in enumerate(fetch_peers):
-        if out is None:
-            raise RuntimeError("out tensor must be provided when fetch_peers is non-empty.")
-        out_row = peer
-        if compact_out_layout:
-            out_row = fetch_idx
-        local_src = inp
-        peer_src = peers[peer]
-        if fetch_last_dim is not None:
-            local_src = local_src[..., :fetch_last_dim]
-            peer_src = peer_src[..., :fetch_last_dim]
-        if peer == rank:
-            out[out_row].copy_(local_src, non_blocking=True)
-        else:
-            out[out_row].copy_(peer_src, non_blocking=True)
+    else:
+        for fetch_idx, peer in enumerate(fetch_peers):
+            if out is None:
+                raise RuntimeError("out tensor must be provided when fetch_peers is non-empty.")
+            out_row = peer
+            if compact_out_layout:
+                out_row = fetch_idx
+            local_src = inp
+            peer_src = peers[peer]
+            if fetch_last_dim is not None:
+                local_src = local_src[..., :fetch_last_dim]
+                peer_src = peer_src[..., :fetch_last_dim]
+            if peer == rank:
+                out[out_row].copy_(local_src, non_blocking=True)
+            else:
+                out[out_row].copy_(peer_src, non_blocking=True)
     if _cp_nvshmem_quiet():
         _nvshmem_core.quiet(stream=ns)
-    if _cp_nvshmem_post_barrier():
-        _nvshmem_core.barrier_all(stream=ns)
+    # Every consumer must finish reading before any producer can reuse a slot.
+    # Publication signals alone cannot acknowledge remote read completion.
+    _nvshmem_core.barrier_all(stream=ns)
 
 
 def _nvshmem_publish_only(
@@ -782,8 +783,9 @@ def _nvshmem_publish_only(
         _nvshmem_core.barrier_all(stream=ns)
     if _cp_nvshmem_quiet():
         _nvshmem_core.quiet(stream=ns)
-    if _cp_nvshmem_post_barrier():
-        _nvshmem_core.barrier_all(stream=ns)
+    # Every consumer must finish reading before any producer can reuse a slot.
+    # Publication signals alone cannot acknowledge remote read completion.
+    _nvshmem_core.barrier_all(stream=ns)
 
 
 def _get_compiled_merge_fn(*, num_ranks: int, h_dim: int, k_dim: int, v_dim: int):
@@ -1039,17 +1041,14 @@ def chunk_gated_delta_rule_fwd_h_pre_process_overlap(
             if not _NVSHMEM_INIT_OK and not _maybe_init_nvshmem(context.group):
                 if backend == "nvshmem" and not _cp_allow_fallback():
                     raise RuntimeError("NVSHMEM backend requested but initialization failed (strict mode).")
-                if ag_hm is None:
-                    raise RuntimeError("ag_hm is required for fallback gather path.")
-                if ag_hm.shape[0] == world_size:
-                    work = dist.all_gather_into_tensor(ag_hm, hm, group=context.group, async_op=True)
-                    work.wait()
-                else:
-                    ag_hm_world = _get_or_create_ag_hm(hm=hm, num_rows=world_size, group=context.group)
-                    work = dist.all_gather_into_tensor(ag_hm_world, hm, group=context.group, async_op=True)
-                    work.wait()
+                ag_hm_world = _get_or_create_ag_hm(hm=hm, num_rows=world_size, group=context.group)
+                work = dist.all_gather_into_tensor(ag_hm_world, hm, group=context.group, async_op=True)
+                work.wait()
+                if not context.is_first_rank:
                     start = rank - pre_num_ranks
-                    if predecessor_only:
+                    if ag_hm.shape[0] == world_size:
+                        ag_hm.copy_(ag_hm_world, non_blocking=True)
+                    elif predecessor_only:
                         ag_hm.copy_(ag_hm_world[start:rank, :, :, :V], non_blocking=True)
                     else:
                         ag_hm.copy_(ag_hm_world[start:rank], non_blocking=True)
@@ -1104,7 +1103,7 @@ def chunk_gated_delta_rule_fwd_h_pre_process_overlap(
         if comm_end is not None:
             comm_end.record(comm_stream)
         _cp_debug_log(rank, "comm_end")
-    if comm_event is not None and (not context.is_first_rank):
+    if comm_event is not None:
         torch.cuda.current_stream().wait_event(comm_event)
 
     comm_ms = 0.0
