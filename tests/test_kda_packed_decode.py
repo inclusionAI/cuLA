@@ -35,6 +35,8 @@ from tests.test_kda_decode import _assert_close, make_inputs  # noqa: F401
 
 K = 128
 
+pytestmark = pytest.mark.cula_slow
+
 
 def _pack_mixed_qkv(q, k, v, N):
     """q,k: (N,H,K) bf16 ; v: (N,HV,V) bf16 -> mixed_qkv (N, qkv_dim) bf16."""
@@ -81,9 +83,10 @@ def _run_packed_dense(q, k, v, a, b, A_log, dt_bias, state, scale):
     return o.squeeze(1), state_p  # (N,HV,V), (N,HV,V,K)
 
 
-@pytest.mark.parametrize("N", [1, 2, 8, 16, 32, 64, 128])
-@pytest.mark.parametrize("H,HV", [(8, 16), (16, 32)])
-@pytest.mark.parametrize("V", [128, 256])
+@pytest.mark.parametrize(
+    "N,H,HV,V",
+    [(1, 8, 16, 128), (8, 16, 32, 128), (32, 8, 16, 256), (128, 16, 32, 256)],
+)
 def test_packed_dense(N, H, HV, V):
     scale = K**-0.5
     q, k, v, a, b, A_log, dt_bias, state = make_inputs(N, H, HV, K, V)
@@ -138,9 +141,10 @@ def _run_packed_varlen(q, k, v, a, b, A_log, dt_bias, state, scale):
     return o.squeeze(0), state_p  # (N,HV,V), (N,HV,V,K)
 
 
-@pytest.mark.parametrize("N", [2, 8, 16, 32, 64, 128])
-@pytest.mark.parametrize("H,HV", [(8, 16), (16, 32)])
-@pytest.mark.parametrize("V", [128, 256])
+@pytest.mark.parametrize(
+    "N,H,HV,V",
+    [(2, 8, 16, 128), (8, 16, 32, 128), (32, 8, 16, 256), (128, 16, 32, 256)],
+)
 def test_packed_varlen(N, H, HV, V):
     scale = K**-0.5
     q, k, v, a, b, A_log, dt_bias, state = make_inputs(N, H, HV, K, V)
@@ -155,8 +159,7 @@ def test_packed_varlen(N, H, HV, V):
 # ---------------------------------------------------------------------------
 # Equal-head coverage: H == HV (group ratio = 1)
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("N", [1, 8, 64])
-@pytest.mark.parametrize("H", [8, 16, 32, 64])
+@pytest.mark.parametrize("N,H", [(1, 8), (8, 32), (64, 64)])
 def test_packed_dense_equal_heads(N, H):
     HV, V = H, 128
     scale = K**-0.5
@@ -169,8 +172,7 @@ def test_packed_dense_equal_heads(N, H):
     _assert_close("state", state_ref, state_p)
 
 
-@pytest.mark.parametrize("N", [2, 8, 64])
-@pytest.mark.parametrize("H", [8, 16, 32, 64])
+@pytest.mark.parametrize("N,H", [(2, 8), (8, 32), (64, 64)])
 def test_packed_varlen_equal_heads(N, H):
     HV, V = H, 128
     scale = K**-0.5
@@ -328,6 +330,7 @@ def test_packed_kv_state_layout(is_varlen):
 # ---------------------------------------------------------------------------
 # No L2 norm path
 # ---------------------------------------------------------------------------
+@pytest.mark.cula_fast
 def test_packed_no_l2norm():
     N, H, HV, V = 8, 8, 16, 128
     scale = K**-0.5
@@ -805,3 +808,60 @@ def test_packed_padded_batch(is_varlen):
         )
     g.replay()
     assert out_g2 is not None
+
+
+@pytest.mark.parametrize("varlen", [False, True])
+def test_packed_v96_uneven_v_tiles(varlen):
+    N, H, HV, Kd, V = 3, 8, 16, 128, 96
+    scale = Kd**-0.5
+    q, k, v, a, b, A_log, dt_bias, state = make_inputs(N, H, HV, Kd, V, seed=52)
+    mixed = torch.cat([q.view(N, -1), k.view(N, -1), v.view(N, -1)], dim=-1)
+    pool_size = 2
+    state_pool = torch.zeros(pool_size, HV, V, Kd, dtype=torch.float32, device="cuda")
+    state_pool[0] = state[0]
+    state_pool[1] = state[2]
+    state_before = state_pool.clone()
+    state_indices = torch.tensor([0, 5, 1], dtype=torch.int32, device="cuda")
+    out_shape = (1, N, HV, V) if varlen else (N, 1, HV, V)
+    out = torch.full(out_shape, 123.0, dtype=torch.bfloat16, device="cuda")
+    if varlen:
+        aa, bb = a.contiguous(), b.contiguous()
+        kwargs = {"cu_seqlens": torch.arange(N + 1, dtype=torch.int32, device="cuda")}
+    else:
+        aa, bb = a.unsqueeze(1).contiguous(), b.unsqueeze(1).contiguous()
+        kwargs = {}
+    o = kda_packed_decode(
+        mixed,
+        aa,
+        bb,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        state=state_pool,
+        state_indices=state_indices,
+        scale=scale,
+        use_qk_l2norm_in_kernel=True,
+        out=out,
+        **kwargs,
+    )
+    torch.cuda.synchronize()
+    o_rows = o[0] if varlen else o[:, 0]
+    assert torch.all(o_rows[1] == 0), "PAD row must be zero across all V=96 rows"
+    assert not torch.all(o_rows[0] == 123.0)
+    assert not torch.all(o_rows[2] == 123.0)
+    from tests.test_kda_decode import torch_kda_decode_ref
+
+    o_ref, s_ref = torch_kda_decode_ref(
+        q[[0, 2]].float(),
+        k[[0, 2]].float(),
+        v[[0, 2]].float(),
+        a[[0, 2]],
+        b[[0, 2]].float(),
+        A_log,
+        dt_bias,
+        state_before[[0, 1]].clone(),
+        scale,
+    )
+    _assert_close("packed v96 output row0", o_ref[0:1], o_rows[0:1].float())
+    _assert_close("packed v96 output row2", o_ref[1:2], o_rows[2:3].float())
+    _assert_close("packed v96 state slot0", s_ref[0:1], state_pool[0:1])
+    _assert_close("packed v96 state slot1", s_ref[1:2], state_pool[1:2])

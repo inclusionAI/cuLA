@@ -4,60 +4,64 @@ Legend: `[exp]` experimental / unwired · `[non-KDA]` other operator.
 
 ```
 cuLA/
-├── cula/                         # Python package (pip install -e .)
+├── cula/                              # Python package (pip install -e .)
 │   ├── __init__.py
-│   ├── utils.py                  # arch asserts, get_pre_scan, cu_seqlens helpers, ...
-│   ├── cudac.py                  # re-export shim over the compiled C++ extension(s)
+│   ├── utils.py                       # Architecture, stream-buffer, and cu_seqlens helpers
 │   │
-│   ├── kda/                      # KDA PUBLIC API + autograd + dispatch (NO kernels)
-│   │   ├── __init__.py           # lazy PUBLIC API: chunk_kda, kda_prefill_hopper,
-│   │   │                         #                  kda_decode, fused_sigmoid_gating_delta_rule_update
-│   │   ├── chunk.py              # chunk_kda + autograd — SM100 modular path (train + Blackwell prefill)
-│   │   ├── chunk_fwd.py          # chunk_kda_fwd — fwd orchestration (lazy-imports kernels)
-│   │   ├── chunk_intra.py        # fwd intra (C++ ext) + bwd intra (Triton)
-│   │   ├── chunk_bwd.py          # chunk_kda_bwd — Triton + FLA + CuTeDSL + C++ mix
-│   │   └── hopper_fused_fwd.py   # cula_kda_prefill (=kda_prefill_hopper) — SM90 prefill via the C++ kernel (cula.cudac)
+│   ├── kernels/                       # Stable standalone lazy exports + static registry
+│   │   ├── kda.py                     # KDA operators and atomic primitives
+│   │   ├── lightning.py               # Lightning operators
+│   │   └── registry.py                # Architecture/level/status metadata
 │   │
-│   ├── lightning/                # [non-KDA] Lightning Attention operator (LinearAttentionChunkwiseDecay, lightning_attn_fwd, linear_attention_decode)
-│   │   └── __init__.py
+│   ├── kda/                           # KDA public wrappers
+│   │   ├── __init__.py                # Lazy exports for prefill and decode APIs
+│   │   ├── prefill.py                 # Public FlashKDA prefill validation and routing
+│   │   ├── flashkda.py                # SM90 CuTeDSL K1+K2 wrapper, autograd shell, and CP selection
+│   │   └── chunk_intra.py             # Pure-CuTeDSL SM100 intra/WU composition
+│   ├── distributed/                   # Optional cuDNN KDA Kimi CP runtime
+│   │   ├── plan.py                    # CPU-only packed-THD boundary planning
+│   │   └── kda.py                     # Collectives and distributed autograd
+│   ├── hybrid/                        # Layout-aware cuDNN hybrid-attention runtime
+│   │   ├── index_pool.py              # Differentiable CSA index pooling
+│   │   ├── dsa.py                     # Bounded packed-THD DSA block selection
+│   │   └── plan.py                    # CP block ownership and seam-halo plans
 │   │
-│   └── ops/                      # backend kernels (CuTe DSL / TVM-FFI) + shared helpers
-│       ├── __init__.py           # exports kda_decode, fused_sigmoid_..., linear_attention_decode
-│       ├── inv.py / ptx.py       # shared low-level helpers
-│       ├── sm100/                # SM100 shared helper only
-│       │   └── ptx.py            #   shared PTX helpers (used by KDA + lightning kernels)
-│       │
-│       ├── kda/                  # ★ KDA Python backends — by arch (sm100 today)
-│       │   ├── policy.py         # SM100 CP dispatch policy: use_intracard_cp:"auto"|bool
-│       │   ├── sm100/            # SM100 (Blackwell) modular-chunk kernels
-│       │   │   ├── delta_h.py    #   recurrence (chunk_gated_delta_rule_fwd_h)
-│       │   │   ├── fwd_o.py      #   output (chunk_gla_fwd_o)
-│       │   │   ├── bwd_wy_dqkg.py#   backward wy/dqkg fused (used by chunk_bwd)
-│       │   │   └── cp/           #   SM100 intracard-CP: chunk_delta_h, pre_scan, merge
-│       │   ├── decode/           #   single-token + MTP decode
-│       │   │   ├── cute.py       #     kda_decode / fused_sigmoid_gating_delta_rule_update (CuTe DSL)
-│       │   │   ├── mtp.py        #     kda_decode_mtp recurrent / recurrent_ws MTP verify (CuTe DSL)
-│       │   │   ├── mtp_kvbuffer.py #   KVBuffer chunkwise MTP verify (shuffle / tensor_core) + flush
-│       │   │   └── reference_fla.py
-│       │   └── experimental/sm100_fused/   # [exp] unwired fully-fused
-│       │       ├── kda_fully_fused_wip.py   #   KDAChunkwise (~6k lines)
-│       │       └── wrapper.py                #   flash_kda_prefill (dead path; raises on SM100 dispatch)
-│       │
-│       ├── lightning/            # [non-KDA] Lightning/linear attention kernels
-│       │   ├── prefill_sm100.py  #   Lightning Attn prefill (LinearAttentionChunkwiseDecay, lightning_attn_fwd[_varlen])
-│       │   └── decode.py         #   linear_attention_decode
-│       └── experimental/
-│           └── linear_attn_prototype.py     # [non-KDA] unwired normalized-linear-attn prototype
+│   ├── lightning/                     # [non-KDA] Lightning Attention public wrappers
+│   │
+│   └── ops/                           # CuTeDSL kernels and shared low-level helpers
+│       ├── inv.py / ptx.py            # Shared low-level helpers
+│       ├── sm100/ptx.py               # Shared SM100 PTX helpers
+│       ├── kda/
+│       │   ├── cp_mode.py              # Shared intracard-CP mode vocabulary
+│       │   ├── sm100/                  # Blackwell modular forward/backward kernels
+│       │   │   ├── delta_h.py  fwd_o.py  bwd_wy_dqkg.py
+│       │   │   ├── policy.py           # SM100 intracard-CP decision logic
+│       │   │   └── cp/                 # chunk_delta_h, pre_scan, merge
+│       │   ├── sm90/                   # Hopper FlashKDA K1+K2 kernels
+│       │   │   ├── fwd.py  k1.py  k2.py
+│       │   │   └── cp/                 # driver, planner, pre-scan, merge
+│       │   ├── decode/                 # Single-token, packed, and MTP decode kernels
+│       ├── lightning/                  # [non-KDA] Lightning prefill/decode kernels
+│       │   ├── prefill.py              # Public SM90/SM100 architecture dispatch
+│       │   ├── prefill_sm90.py         # SM90 validation, compile cache, and TVM-FFI launch
+│       │   ├── prefill_sm100.py        # SM100 prefill implementation
+│       │   ├── decode.py               # Linear Attention decode
+│       │   └── sm90/                   # SM90 CuTe DSL implementation
+│       │       ├── schedule.py         # Schedule constants and WGMMA fragment helpers
+│       │       └── prefill_kernel.py   # Fixed and packed recurrent prefill kernel
+│       └── experimental/               # [non-KDA] unwired prototypes
 │
-├── csrc/                         # CUDA C++ / CUTLASS
-│   ├── api/{kda_sm90.cu, kda_sm100.cu}        # PyBind11 (cula.cudac): SM90 prefill + SM100 chunk intra/recompute_w_u
-│   ├── kda/sm90/                 # SM90 (Hopper) KDA C++ kernels (CUTLASS 3.x, TMA/wgmma)
-│   ├── kda/sm100/                # Blackwell KDA C++ kernels (CUTLASS 3.x + UMMA)
-│   └── kerutils/include/         # shared C++ headers (generic device helpers sm80/sm90/sm100, host)
-│
-├── benchmarks/  tests/  docs/
+├── benchmarks/                         # Accuracy and performance runners
+│   └── large_cp_emulation/             # Logical CP-on-fewer-GPUs simulation layer
+│       ├── topology.py                 # Logical/physical rank separation
+│       ├── transport.py                # Native-CP protocol cost emulation
+│       ├── workload.py                 # Packed-THD workload descriptions
+│       ├── bench_components.py         # DSA and ring microbenchmarks
+│       ├── bench_kda.py                # KDA logical-CP E2E
+│       └── bench_hybrid.py             # KDA + DSA serial/overlap E2E
+├── tests/                              # CPU registry tests and architecture-marked GPU tests
+├── docs/                               # Pipeline and backend-dispatch design notes
 ├── scripts/build_wheel.sh
-├── third_party/flash-linear-attention/      # FLA submodule (baseline + reused gate/CP ops)
 ├── README.md  USAGE.md  REPO_LAYOUT.md  RECOMMENDED_CODING_STYLE.md
 └── setup.py  pyproject.toml  LICENSE
 ```
@@ -66,8 +70,10 @@ cuLA/
 
 | Directory | Language | Description |
 |-----------|----------|-------------|
-| `cula/kda/` | Python | KDA **public API only** — autograd + dispatch, no kernels. Two prefill entries: modular chunk `chunk_kda` (SM100) and `kda_prefill_hopper` (SM90, driving the C++ kernel). |
-| `cula/ops/kda/` | Python (CuTe DSL) | **KDA Python backends**, by arch: `sm100/` (+cp), `decode/`, `experimental/`, plus `policy.py` (CP dispatch). |
-| `cula/ops/lightning/` · `cula/ops/experimental/` | Python (CuTe DSL) | `[non-KDA]` Lightning/linear attention kernels. |
-| `cula/ops/{inv,ptx}.py`, `cula/ops/sm100/ptx.py` | Python | Shared low-level helpers (kept in place; not KDA-specific). |
-| `csrc/kda/{sm90,sm100}/` · `csrc/api/` | CUDA C++ | Hopper SM90 prefill + Blackwell SM100 (chunk intra + recompute_w_u), exposed as `cula.cudac`. |
+| `cula/kernels/` | Python | Framework-independent public surface and static kernel inventory. Imports are lazy and do not compile kernels. |
+| `cula/kda/` | Python / CuTeDSL | KDA prefill/decode wrappers and the pure-CuTeDSL SM100 modular composition. `kda_prefill` calls FlashKDA directly without a native fallback. See [`cula/kda/README.md`](cula/kda/README.md). |
+| `cula/hybrid/` | Python | Optional cuDNN-backed composition layer for packed index pooling, bounded DSA selection, and CP layout planning. See [`docs/HYBRID_CUDNN_RUNTIME.md`](docs/HYBRID_CUDNN_RUNTIME.md). |
+| `benchmarks/large_cp_emulation/` | Python | Benchmark-only logical-CP layer built on the native `cula.distributed` and `cula.hybrid` APIs; it never participates in production imports. |
+| `cula/ops/kda/` | Python (CuTeDSL) | CuTeDSL KDA kernels organized into SM100 modular kernels, SM90 FlashKDA K1+K2 and intracard CP, decode, and experimental code. |
+| `cula/ops/lightning/` · `cula/ops/experimental/` | Python (CuTeDSL) | `[non-KDA]` Lightning/linear-attention kernels and prototypes. Lightning prefill dispatches to the SM90 or SM100 backend from Q's device capability. |
+| `cula/ops/{inv,ptx}.py` · `cula/ops/sm100/ptx.py` | Python | Shared low-level helpers used across operators. |

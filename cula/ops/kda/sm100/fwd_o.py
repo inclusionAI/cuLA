@@ -1,4 +1,4 @@
-# Copyright (c) 2025 ANTGROUP. All rights reserved.
+# Copyright 2025-2026 Ant Group Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
 """
@@ -77,8 +77,9 @@ import torch
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 from cutlass.cute.typing import Float32, Int32, Int64
-from fla.ops.utils import prepare_chunk_indices
 
+from cula.ops.kda.index import prepare_chunk_indices
+from cula.ops.sm100.ptx import tcgen05_fence_after, tcgen05_fence_before
 from cula.utils import USE_FAST_MATH, assert_blackwell
 
 PRINT_DEBUG = False
@@ -709,6 +710,24 @@ class ChunkGlaFwdO:
             data_bidx = Int32(0)
             if cutlass.const_expr(not self.is_varlen):
                 NT = (T + BT - 1) // BT
+        elif cutlass.const_expr(self.is_varlen):
+            block_idx_x = cute.arch.block_idx()[0]
+            grid_dim_x = cute.arch.grid_dim()[0]
+            # Keep work_idx and temp_work local to the persistent loops below.
+            i_v = block_idx_x % num_v_tiles
+            chunk_head = block_idx_x // num_v_tiles
+            chunk_global_idx = chunk_head % total_nt
+            i_h = chunk_head // total_nt
+            i_qh = i_h // (HV // H)
+            i_b = chunk_indices[(chunk_global_idx, 0)]
+            i_t = chunk_indices[(chunk_global_idx, 1)]
+            tok_offset = cu_seqlens[i_b]
+            seq_len = cu_seqlens[i_b + 1] - tok_offset
+            remaining = seq_len - i_t * BT
+            remaining = cutlass.select_(remaining > BT, Int32(BT), remaining)
+            data_bidx = Int32(0)
+            i_tg = chunk_global_idx
+            num_iters = Int32(1)
         else:
             NT = (T + BT - 1) // BT
             i_v = cute.arch.block_idx()[0]
@@ -1086,7 +1105,10 @@ class ChunkGlaFwdO:
 
             for wu_iter in cutlass.range(0, num_iters, unroll=0):
                 # Phase 1: QH MMA — qg(TMEM) × h(SMEM) → acc_qh(TMEM)
+                # Both QH and AV use this one slot. Acquire it before the first write.
+                acc_h = acc_done_P.acquire_and_advance()
                 qg_h = qg_C.wait_and_advance()
+                tcgen05_fence_after()
 
                 for i_k in cutlass.range(self.num_k_tiles, unroll_full=True):
                     h_h = load_h_C.wait_and_advance()
@@ -1111,7 +1133,7 @@ class ChunkGlaFwdO:
                 # Phase 2: AV MMA — am(TMEM) × v(SMEM) → acc_av(TMEM)
                 # No barrier needed: QH writes to acc_qh, AV writes to acc_av (separate TMEM regions)
                 am_h = am_C.wait_and_advance()
-                acc_h = acc_done_P.acquire_and_advance()
+                tcgen05_fence_after()
                 v_h = load_v_C.wait_and_advance()
 
                 for kp in cutlass.range(cute.size(tCrV_B, mode=[2]), unroll_full=True):
@@ -1252,13 +1274,16 @@ class ChunkGlaFwdO:
                             g_val = sG_epi[(bt_coord, bk_coord, g_h.index)]
                             tTR_rQG_fp32[ei] = q_val * cute.exp2(g_val, fastmath=self.use_fast_math)
 
+                    cute.arch.sync_warp()
                     q_h.release()
                     g_h.release()
 
                     tRT_rQG_bf16.store(tTR_rQG_fp32.load().to(self.io_dtype))
                     qg_h = qg_P.acquire_and_advance()
+                    tcgen05_fence_after()
                     cute.copy(tiled_r2t_qg, tRT_rQG_bf16, tRT_tQG[(None, None, None, None, 0)])
                     cute.arch.fence_view_async_tmem_store()
+                    tcgen05_fence_before()
                     qg_h.commit()
 
                 # ============ Compute AM: tril(A) with varlen boundary mask ============
@@ -1285,11 +1310,14 @@ class ChunkGlaFwdO:
                         else:
                             tRT_rAM[ei] = Float32(0.0).to(self.io_dtype)
 
+                cute.arch.sync_warp()
                 a_h.release()
 
                 am_h = am_P.acquire_and_advance()
+                tcgen05_fence_after()
                 cute.copy(tiled_r2t_am, tRT_rAM, tRT_tAM[(None, None, None, None, 0)])
                 cute.arch.fence_view_async_tmem_store()
+                tcgen05_fence_before()
                 am_h.commit()
 
                 # ============ Dual-ACC Epilog: read both accumulators, combine ============
@@ -1297,6 +1325,7 @@ class ChunkGlaFwdO:
                 # Phase 1: read QH acc, fence, scale in-place (64 fp32 regs live)
                 # Phase 2: read AV acc, fence, add to scaled QH (128 fp32 regs briefly)
                 acc_h = acc_done_C.wait_and_advance()
+                tcgen05_fence_after()
 
                 # Read QH accumulator (qg@h) from TMEM → fp32 registers
                 cute.copy(tiled_t2r_acc, tTR_tAcc_qh[(None, None, None, 0)], tTR_rQG_fp32)
@@ -1307,6 +1336,7 @@ class ChunkGlaFwdO:
                 # Read AV accumulator (am@v) from TMEM → fp32 registers
                 cute.copy(tiled_t2r_acc, tTR_tAcc_av[(None, None, None, 0)], tTR_rAV_fp32)
                 cute.arch.fence_view_async_tmem_load()
+                tcgen05_fence_before()
                 acc_h.release()
 
                 # o = scaled_qh + av
@@ -2091,26 +2121,6 @@ def main():
             torch.cuda.synchronize()
             ms = start.elapsed_time(end) / N_iters
             print(f"  CuTe DSL T={bench_T}: {ms:.3f} ms")
-
-            try:
-                from fla.ops.gla.chunk import chunk_gla_fwd_o_gk
-
-                for _ in range(10):
-                    chunk_gla_fwd_o_gk(
-                        q=q_b, v=v_b, g=g_b, A=A_b, h=h_b.flatten(0, 1), scale=scale, chunk_size=BT, use_exp2=True
-                    )
-                torch.cuda.synchronize()
-                start.record()
-                for _ in range(N_iters):
-                    chunk_gla_fwd_o_gk(
-                        q=q_b, v=v_b, g=g_b, A=A_b, h=h_b.flatten(0, 1), scale=scale, chunk_size=BT, use_exp2=True
-                    )
-                end.record()
-                torch.cuda.synchronize()
-                ms_fla = start.elapsed_time(end) / N_iters
-                print(f"  Triton T={bench_T}: {ms_fla:.3f} ms  speedup={ms_fla / ms:.2f}x")
-            except Exception as e:
-                print(f"  Triton benchmark failed: {e}")
 
 
 if __name__ == "__main__":

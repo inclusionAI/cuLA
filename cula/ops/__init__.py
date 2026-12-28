@@ -13,21 +13,46 @@
 # limitations under the License.
 
 __all__ = [
+    "chunk_kda_bwd_wy_dqkg_fused",
     "kda_decode",
     "kda_decode_mtp",
     "kda_decode_mtp_recurrent",
     "kda_decode_mtp_recurrent_ws",
+    "kda_conv_decode_mtp_verify",
+    "kda_conv_decode_mtp_kvbuffer",
+    "kda_flush_kvbuffer",
+    "kda_flush_kvbuffer_all_layers",
     "fused_sigmoid_gating_delta_rule_update",
     "linear_attention_decode",
 ]
 
 _LAZY = {
+    "chunk_kda_bwd_wy_dqkg_fused": (
+        "cula.ops.kda.sm90.bwd_wy_dqkg",
+        "chunk_kda_bwd_wy_dqkg_fused",
+    ),
     "kda_decode": ("cula.ops.kda.decode.cute", "kda_decode"),
     "kda_decode_mtp": ("cula.ops.kda.decode.mtp", "kda_decode_mtp"),
     "kda_decode_mtp_recurrent": ("cula.ops.kda.decode.mtp", "kda_decode_mtp_recurrent"),
     "kda_decode_mtp_recurrent_ws": (
         "cula.ops.kda.decode.mtp",
         "kda_decode_mtp_recurrent_ws",
+    ),
+    "kda_conv_decode_mtp_verify": (
+        "cula.ops.kda.decode.mtp_conv",
+        "kda_conv_decode_mtp_verify",
+    ),
+    "kda_conv_decode_mtp_kvbuffer": (
+        "cula.ops.kda.decode.mtp_conv_kvbuffer",
+        "kda_conv_decode_mtp_kvbuffer",
+    ),
+    "kda_flush_kvbuffer": (
+        "cula.ops.kda.decode.mtp_kvbuffer",
+        "kda_flush_kvbuffer",
+    ),
+    "kda_flush_kvbuffer_all_layers": (
+        "cula.ops.kda.decode.mtp_kvbuffer",
+        "kda_flush_kvbuffer_all_layers",
     ),
     "fused_sigmoid_gating_delta_rule_update": (
         "cula.ops.kda.decode.cute",

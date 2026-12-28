@@ -20,7 +20,7 @@ import torch
 import torch.distributed as dist
 import triton
 import triton.language as tl
-from fla.ops.cp.chunk_delta_h import (
+from cula._vendor.fla.ops.cp.chunk_delta_h import (
     chunk_gated_delta_rule_fwd_h_pre_process as _fla_chunk_gated_delta_rule_fwd_h_pre_process,
 )
 
@@ -854,7 +854,7 @@ def chunk_gated_delta_rule_fwd_h_pre_process_overlap(
         )
 
     assert initial_state is None, "When enable CP, the provided initial_state must be None."
-    from fla.ops.cp import chunk_delta_h as cp_chunk_delta_h
+    from cula._vendor.fla.ops.cp import chunk_delta_h as cp_chunk_delta_h
 
     rank = dist.get_rank(group=context.group)
     world_size = dist.get_world_size(group=context.group)

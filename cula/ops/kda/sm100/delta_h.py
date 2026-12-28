@@ -1,4 +1,4 @@
-# Copyright (c) 2025 ANTGROUP. All rights reserved.
+# Copyright 2025-2026 Ant Group Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
 """
@@ -26,45 +26,26 @@ import cutlass.utils as utils
 import cutlass.utils.blackwell_helpers as sm100_utils
 import torch
 import torch.nn.functional as F
-import triton
-from cutlass._mlir.dialects import llvm as _llvm
 from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 from cutlass.cute.typing import Float32, Int32, Int64
-from cutlass.cutlass_dsl import T as _T
-from fla.ops.utils import prepare_chunk_indices, prepare_lens
-from fla.utils import tensor_cache
 
-from cula.ops.kda.policy import sm100_intracard_cp_decision
+from cula.ops.kda.index import prepare_chunk_indices, prepare_lens, single_entry_tensor_cache
+from cula.ops.kda.sm100.policy import sm100_intracard_cp_decision
+from cula.ops.sm100.ptx import tcgen05_fence_after, tcgen05_fence_before
 from cula.utils import USE_FAST_MATH, assert_blackwell, get_device_sm_count
 
 COMPILE_OPTIONS = "--enable-tvm-ffi --generate-line-info --ptxas-options '--verbose'"
 
 
 # in FLA, cumsum returns int64 tensor by default
-@tensor_cache
+@single_entry_tensor_cache
 def prepare_chunk_offsets_i32(
     cu_seqlens: torch.Tensor,
     chunk_size: int,
 ) -> torch.Tensor:
-    return F.pad(triton.cdiv(prepare_lens(cu_seqlens), chunk_size), (1, 0), value=0).cumsum(-1).int()
-
-
-@cutlass.dsl_user_op
-def _atomic_add_global_i32(ptr_i64, addend_i32, *, loc=None, ip=None):
-    """Atomic add on global memory int32. Returns old value."""
-    result = _llvm.inline_asm(
-        _T.i32(),
-        [ptr_i64, addend_i32],
-        "atom.global.add.s32 $0, [$1], $2;",
-        "=r,l,r",
-        has_side_effects=True,
-        is_align_stack=False,
-        asm_dialect=_llvm.AsmDialect.AD_ATT,
-        loc=loc,
-        ip=ip,
-    )
-    return Int32(result)
+    chunk_counts = torch.div(prepare_lens(cu_seqlens) + chunk_size - 1, chunk_size, rounding_mode="floor")
+    return F.pad(chunk_counts, (1, 0), value=0).cumsum(-1).int()
 
 
 PRINT_DEBUG = False
@@ -753,12 +734,15 @@ class ChunkDeltaRuleFwdH:
             sched_consumed_mbar_base = storage.sched_consumed_mbar.data_ptr()
             # Init 2 scheduling mbarriers with count=32: all 32 Load warp threads arrive.
             # Init 2 consumed mbarriers with count=32*7: all 32 threads × 7 consumer warps arrive.
-            # (MMA=1, CC=4, Store=1, Empty=1; all full-thread arrives, no elect_one)
+            # (MMA=1, CC=4, Store=1, Empty=1; all full-thread arrives)
             if warp_idx == 0:
-                cute.arch.mbarrier_init(sched_mbar_base, 32)
-                cute.arch.mbarrier_init(sched_mbar_base + 1, 32)
-                cute.arch.mbarrier_init(sched_consumed_mbar_base, 32 * 7)
-                cute.arch.mbarrier_init(sched_consumed_mbar_base + 1, 32 * 7)
+                # mbarrier.init must execute exactly once per barrier, not
+                # once per lane in the selected warp.
+                with cute.arch.elect_one():
+                    cute.arch.mbarrier_init(sched_mbar_base, 32)
+                    cute.arch.mbarrier_init(sched_mbar_base + 1, 32)
+                    cute.arch.mbarrier_init(sched_consumed_mbar_base, 32 * 7)
+                    cute.arch.mbarrier_init(sched_consumed_mbar_base + 1, 32 * 7)
             cute.arch.mbarrier_init_fence()
             cute.arch.barrier(barrier_id=0, number_of_threads=self.threads_per_cta)
 
@@ -870,7 +854,7 @@ class ChunkDeltaRuleFwdH:
             sWorkIdx = storage.sWorkIdx.get_tensor(cute.make_layout((2,)))
             if warp_idx == self.load_warp_id:
                 with cute.arch.elect_one():
-                    first_work_idx = _atomic_add_global_i32(workspace_iter.toint().ir_value(), Int32(1).ir_value())
+                    first_work_idx = cute.arch.atomic_add(workspace_iter, Int32(1), sem="relaxed", scope="gpu")
                     sWorkIdx[(0,)] = first_work_idx
                 cute.arch.fence_acq_rel_cta()
                 cute.arch.mbarrier_arrive(sched_mbar_base)
@@ -1056,7 +1040,7 @@ class ChunkDeltaRuleFwdH:
                             consumed_phase1 = Int32(1) - consumed_phase1
                     first_wu = Int32(0)
                     with cute.arch.elect_one():
-                        next_idx = _atomic_add_global_i32(workspace_iter.toint().ir_value(), Int32(1).ir_value())
+                        next_idx = cute.arch.atomic_add(workspace_iter, Int32(1), sem="relaxed", scope="gpu")
                         sWorkIdx[(sched_buf,)] = next_idx
                     cute.arch.fence_acq_rel_cta()
                     cute.arch.mbarrier_arrive(sched_mbar_base + sched_buf)
@@ -1108,7 +1092,9 @@ class ChunkDeltaRuleFwdH:
                     state_h = state_smem_C.wait_and_advance()
                     w_h = load_w_C.wait_and_advance()
 
+                    # Order both the incoming state and the recycled accumulator before MMA.
                     wh_h = wh_done_P.acquire_and_advance()
+                    tcgen05_fence_after()
                     for kp in cutlass.range(cute.size(tCrW, mode=[2]), unroll_full=True):
                         wh_tiled_mma.set(tcgen05.Field.ACCUMULATE, cutlass.Boolean(kp != 0))
                         cute.gemm(
@@ -1127,6 +1113,7 @@ class ChunkDeltaRuleFwdH:
                     kt_h = load_kt_C.wait_and_advance()
 
                     kv_h = kv_done_P.acquire_and_advance()
+                    tcgen05_fence_after()
                     for kp in cutlass.range(cute.size(tCrKt, mode=[2]), unroll_full=True):
                         # Always ACCUMULATE=False: we only compute the update term
                         kv_tiled_mma.set(tcgen05.Field.ACCUMULATE, cutlass.Boolean(kp != 0))
@@ -1302,6 +1289,7 @@ class ChunkDeltaRuleFwdH:
                     for ei in cutlass.range(cute.size(tTR_rKV), unroll_full=True):
                         v_coord, k_coord = tTR_cM_h[ei]
                         tTR_rKV[ei] = sH0[(k_coord, v_coord, 0)]
+                    cute.arch.sync_warp()
                     h0_h.release()
                 else:
                     for ei in cutlass.range(cute.size(tTR_rKV), unroll_full=True):
@@ -1331,8 +1319,10 @@ class ChunkDeltaRuleFwdH:
                     # R2T h state → TMEM (triggers WH MMA — zero-copy A operand)
                     tRT_rState.store(h_vec_bf16)
                     state_h = state_smem_P.acquire_and_advance()
+                    tcgen05_fence_after()
                     cute.copy(tiled_r2t_state, tRT_rState, tRT_tState[(None, None, None, None, 0)])
                     cute.arch.fence_view_async_tmem_store()
+                    tcgen05_fence_before()
                     state_h.commit()  # WH MMA can start now!
 
                     # R2S to sH_epi (overlaps with WH MMA)
@@ -1351,15 +1341,18 @@ class ChunkDeltaRuleFwdH:
                     for ei in cutlass.range_constexpr(cute.size(tTR_cM)):
                         v_coord, t_coord = tTR_cM[ei]
                         tTR_rU[ei] = sU_epi[(v_coord, t_coord, u_handle.index)].to(self.acc_dtype)
+                    cute.arch.sync_warp()
                     u_handle.release()
 
                     # ========================================
                     # Phase 2: v_new from WH result → triggers KV MMA
                     # ========================================
                     wh_h = wh_done_C.wait_and_advance()
+                    tcgen05_fence_after()
                     tTR_rWH = cute.make_rmem_tensor(tTR_sWH.shape, self.acc_dtype)
                     cute.copy(tiled_t2r_wh, tTR_tWH[(None, None, None, wh_h.index)], tTR_rWH)
                     cute.arch.fence_view_async_tmem_load()
+                    tcgen05_fence_before()
                     wh_h.release()
 
                     # v_new = u - WH (register-only, no SMEM reads on critical path)
@@ -1384,8 +1377,10 @@ class ChunkDeltaRuleFwdH:
                     tRT_rVnew = cute.make_rmem_tensor(r2t_vnew_shape, self.io_dtype)
                     tRT_rVnew.store(vnew_vec_bf16)
                     vnew_h = vnew_smem_P.acquire_and_advance()
+                    tcgen05_fence_after()
                     cute.copy(tiled_r2t_vnew, tRT_rVnew, tRT_tVnew[(None, None, None, None, 0)])
                     cute.arch.fence_view_async_tmem_store()
+                    tcgen05_fence_before()
                     vnew_h.commit()  # KV MMA starts now!
 
                     # Save v_new to SMEM for TMA store (overlaps with KV MMA)
@@ -1420,15 +1415,21 @@ class ChunkDeltaRuleFwdH:
                         for ei in cutlass.range(cute.size(tTR_rKV), unroll_full=True):
                             v_coord, k_coord = tTR_cM_h[ei]
                             tTR_rKV[ei] = tTR_rKV[ei] * sGK_smem[(k_coord, gk_h.index)]
+                        # Fence generic in-place stores to sGK_smem before TMA G2S reuses the slot,
+                        # and sync lanes before single-lane PipelineTmaAsync.consumer_release.
+                        cute.arch.fence_proxy("async.shared", space="cta")
+                        cute.arch.sync_warp()
                         gk_h.release()
 
                     # ========================================
                     # Phase 4: KV update → h
                     # ========================================
                     kv_h = kv_done_C.wait_and_advance()
+                    tcgen05_fence_after()
                     tTR_rUpdate = cute.make_rmem_tensor(tTR_sKV.shape, self.acc_dtype)
                     cute.copy(tiled_t2r_kv, tTR_tKV[(None, None, None, 0)], tTR_rUpdate)
                     cute.arch.fence_view_async_tmem_load()
+                    tcgen05_fence_before()
                     kv_h.release()
 
                     h_vec = tTR_rKV.load()
@@ -2016,7 +2017,6 @@ def chunk_gated_delta_rule_fwd_h(
     cu_seqlens: torch.Tensor | None = None,
     chunk_indices: torch.Tensor | None = None,
     persistent: bool = True,
-    _no_cp: bool = False,
     cu_seqlens_cpu: torch.Tensor | None = None,
     use_intracard_cp=None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
@@ -2050,7 +2050,7 @@ def chunk_gated_delta_rule_fwd_h(
         v_new:       [B, T, HV, V] bf16      (or None if save_new_value=False)
         final_state: [N, HV, K, V] fp32      (or None if output_final_state=False)
     """
-    # --- Intracard CP dispatch (policy: cula.ops.kda.policy) ---
+    # --- Intracard CP dispatch (policy: cula.ops.kda.sm100.policy) ---
     cp_decision = sm100_intracard_cp_decision(
         mode=use_intracard_cp,
         cu_seqlens=cu_seqlens,
@@ -2060,10 +2060,11 @@ def chunk_gated_delta_rule_fwd_h(
         chunk_size=chunk_size,
         is_inference=torch.is_inference_mode_enabled(),
         sm_count_provider=lambda: get_device_sm_count(k.device),
-        no_cp=_no_cp,
     )
+    if cp_decision.cu_seqlens_cpu is not None:
+        cu_seqlens_cpu = cp_decision.cu_seqlens_cpu
     if cp_decision.enabled:
-        from cula.ops.kda.policy import NotSplittableError
+        from cula.ops.kda.cp_mode import NotSplittableError
         from cula.ops.kda.sm100.cp.chunk_delta_h import intracard_fwd_h
 
         try:
@@ -2103,7 +2104,9 @@ def chunk_gated_delta_rule_fwd_h(
     assert K_dim == 128, "current kernel only supports 128."
     total_nt = B * NT
 
-    use_g_flag = 1 if g is not None else 0
+    if g is not None:
+        raise NotImplementedError("scalar gate g is not supported in SM100 ChunkDeltaRuleFwdH")
+    use_g_flag = 0
     use_gk_flag = 1 if gk is not None else 0
     use_h0_flag = 1 if initial_state is not None else 0
     store_ht_flag = 1 if output_final_state else 0
@@ -2506,45 +2509,6 @@ def main():
     torch.cuda.synchronize()
     elapsed_ms = start_event.elapsed_time(end_event) / n_iter
     print(f"  V2 kernel: {elapsed_ms:.3f} ms")
-
-    # FLA h-kernel reference (apples-to-apples: h-state recurrence only)
-    try:
-        from fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_h as fla_fwd_h
-
-        # Warmup
-        for _ in range(3):
-            fla_fwd_h(
-                k=kb,
-                w=wb,
-                u=ub,
-                g=None,
-                gk=None,
-                initial_state=None,
-                output_final_state=False,
-                chunk_size=BT,
-                save_new_value=True,
-            )
-        torch.cuda.synchronize()
-        start_event.record()
-        for _ in range(n_iter):
-            fla_fwd_h(
-                k=kb,
-                w=wb,
-                u=ub,
-                g=None,
-                gk=None,
-                initial_state=None,
-                output_final_state=False,
-                chunk_size=BT,
-                save_new_value=True,
-            )
-        end_event.record()
-        torch.cuda.synchronize()
-        fla_ms = start_event.elapsed_time(end_event) / n_iter
-        print(f"  FLA h-kernel: {fla_ms:.3f} ms")
-        print(f"  Speedup vs FLA h-kernel: {fla_ms / elapsed_ms:.2f}x")
-    except Exception as e:
-        print(f"  FLA not available: {e}")
 
 
 if __name__ == "__main__":

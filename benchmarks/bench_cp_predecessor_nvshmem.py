@@ -6,8 +6,8 @@ import statistics
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from fla.ops.cp import build_cp_context
-from fla.ops.kda import chunk_kda as fla_chunk_kda
+from cula._vendor.fla.ops.cp import build_cp_context
+from cula._vendor.fla.ops.kda import chunk_kda as fla_chunk_kda
 
 from cula.kda import chunk_kda as cula_chunk_kda
 

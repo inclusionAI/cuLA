@@ -1,0 +1,399 @@
+# Copyright 2025-2026 FlashInfer team.
+# Copyright 2026 Ant Group Co., Ltd.
+# SPDX-License-Identifier: Apache-2.0
+
+import cutlass
+import cutlass.cute as cute
+from cutlass.cute.nvgpu import warp
+
+
+@cute.jit
+def select_tensor_10(t: cute.Tensor) -> cute.Tensor:
+    """Swap the first two modes of a tensor without changing its storage."""
+
+    return cute.make_tensor(
+        t.iterator.align(t.iterator.max_alignment),
+        cute.make_layout(
+            (t.layout.shape[1], t.layout.shape[0]) + t.layout.shape[2:],
+            stride=(t.layout.stride[1], t.layout.stride[0]) + t.layout.stride[2:],
+        ),
+    )
+
+
+class SM80:
+    """Fragment-layout helpers for the HMMA inverse collective."""
+
+    @staticmethod
+    @cute.jit
+    def convert_c_layout_to_a_layout(c_layout, tiled_mma):
+        c_frag_atom_size = cute.size(c_layout, mode=[0])
+        a_frag_atom_size = cute.size(tiled_mma.tv_layout_A, mode=[1])
+        ratio = a_frag_atom_size // c_frag_atom_size
+        if cutlass.const_expr(ratio == 1):
+            return c_layout
+
+        divided = cute.logical_divide(c_layout, (None, None, ratio))
+        frag_layout = cute.flatten(
+            cute.make_layout(
+                (divided.shape[0], divided.shape[2][0]),
+                stride=(divided.stride[0], divided.stride[2][0]),
+            ),
+        )
+        return cute.make_layout(
+            (frag_layout.shape, divided.shape[1], divided.shape[2][1]),
+            stride=(
+                frag_layout.stride,
+                divided.stride[1],
+                divided.stride[2][1],
+            ),
+        )
+
+    @staticmethod
+    @cute.jit
+    def make_acc_into_op(acc: cute.Tensor, tiled_mma, dtype) -> cute.Tensor:
+        operand = cute.make_fragment_like(
+            SM80.convert_c_layout_to_a_layout(acc.layout, tiled_mma),
+            dtype,
+        )
+        operand_as_acc = cute.make_tensor(operand.iterator, acc.layout)
+        operand_as_acc.store(acc.load().to(dtype))
+        return operand
+
+
+# ─── CollectiveInverse ───────────────────────────────────────────────────────
+# Inverts a 64×64 lower-triangular smem matrix in-place (I + lower_tril(K)).
+# Warp group: 128 threads (4 warps). Layout of sT: (64,64) row-major.
+
+
+class CollectiveInverse:
+    def __init__(
+        self,
+        garbage_filled_diagonal: bool = True,
+        garbage_filled_upper_triangular: bool = False,
+    ):
+        self.garbage_filled_diagonal = garbage_filled_diagonal
+        self.garbage_filled_upper_triangular = garbage_filled_upper_triangular
+
+    # ── Level 1: NxN Gauss elimination on diagonal blocks ───────────────────────
+
+    @cute.jit
+    def compute_diagonal_block_inverse(
+        self,
+        diagonal: cute.Tensor,
+        mat: cute.Tensor,
+        tid_in_group: cutlass.Int32,
+        block_size: cutlass.Constexpr,
+    ):
+        """Read the FP32 seed and publish its inverse to the BF16 matrix.
+
+        One row is assigned to each participating thread.
+        """
+        shuffle_mask = (block_size - 1) | ((32 - block_size) << 8)
+
+        frag = cute.make_rmem_tensor(block_size, cutlass.Float32)
+        cute.autovec_copy(diagonal[tid_in_group, None], frag)
+        for j in cutlass.range_constexpr(block_size):
+            if cutlass.const_expr(self.garbage_filled_diagonal or self.garbage_filled_upper_triangular):
+                if tid_in_group == cutlass.Int32(j):
+                    frag[j] = cutlass.Float32(1.0)
+                elif tid_in_group < cutlass.Int32(j):
+                    frag[j] = cutlass.Float32(0.0)
+
+        # Gaussian elimination: row-reduce to produce inv(I + lower_tril(K))
+        for src_row in cutlass.range_constexpr(block_size - 1):
+            row_scale = -frag[src_row]
+            for i in cutlass.range_constexpr(src_row):
+                src_val = cute.arch.shuffle_sync(frag[i], cutlass.Int32(src_row), mask_and_clamp=shuffle_mask)
+                if tid_in_group > cutlass.Int32(src_row):
+                    frag[i] = frag[i] + row_scale * src_val
+            if tid_in_group > cutlass.Int32(src_row):
+                frag[src_row] = row_scale
+
+        row_out = cute.make_rmem_tensor(block_size, cutlass.BFloat16)
+        for j in cutlass.range_constexpr(block_size):
+            row_out[j] = cutlass.BFloat16(frag[j])
+        cute.autovec_copy(row_out, mat[tid_in_group, None])
+
+    # ── Level 2: 8×8 blocks → 16×16 blockwise inverse ───────────────────────────
+    # 8×8-to-16×16 blockwise merge (row-major path).
+    # Called by all 32 threads of one warp.
+    # mat: (16, 16) smem slice (one 16×16 diagonal block).
+
+    @cute.jit
+    def blockwise_8x8_to_16x16(self, mat: cute.Tensor):
+        lane_id = cute.arch.lane_idx()
+
+        tiled_mma = cute.make_tiled_mma(
+            warp.MmaF16BF16Op(cutlass.BFloat16, cutlass.Float32, (16, 8, 8)),
+            (1, 1, 1),
+            permutation_mnk=(16, 8, 8),
+        )
+
+        mat_2x2 = cute.flat_divide(mat, (8, 8))
+        sDinv = mat_2x2[None, None, 1, 1]
+        sC = select_tensor_10(mat_2x2[None, None, 1, 0])
+        sAinv = select_tensor_10(mat_2x2[None, None, 0, 0])
+        sO = mat_2x2[None, None, 1, 0]
+
+        # Broadcast sDinv (8,8) → (16,8) by stride-0 on the extra M dimension
+        sDinv_bcast = cute.make_tensor(
+            sDinv.iterator,
+            cute.make_layout(
+                ((cute.size(sDinv, mode=[0]), 2), cute.size(sDinv, mode=[1])),
+                stride=((sDinv.layout.stride[0], 0), sDinv.layout.stride[1]),
+            ),
+        )
+        sO_bcast = cute.make_tensor(
+            sO.iterator,
+            cute.make_layout(
+                ((cute.size(sO, mode=[0]), 2), cute.size(sO, mode=[1])),
+                stride=((sO.layout.stride[0], 0), sO.layout.stride[1]),
+            ),
+        )
+
+        thr_mma = tiled_mma.get_slice(lane_id)
+        tOrDinv = thr_mma.make_fragment_A(thr_mma.partition_A(sDinv_bcast))
+        tOrC = thr_mma.make_fragment_B(thr_mma.partition_B(sC))
+        tOrAinv = thr_mma.make_fragment_B(thr_mma.partition_B(sAinv))
+        tDCrDC = cute.make_rmem_tensor(thr_mma.partition_shape_C((16, 8)), cutlass.Float32)
+        tOrO = cute.make_rmem_tensor(thr_mma.partition_shape_C((16, 8)), cutlass.Float32)
+
+        # Row-major copy atoms: A→LdMatrix_N, B→LdMatrix_T, C→StMatrix_N
+        dinv_atom = cute.make_copy_atom(warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=1), cutlass.BFloat16)
+        b_atom = cute.make_copy_atom(warp.LdMatrix8x8x16bOp(transpose=True, num_matrices=1), cutlass.BFloat16)
+        o_atom = cute.make_copy_atom(warp.StMatrix8x8x16bOp(transpose=False, num_matrices=1), cutlass.BFloat16)
+
+        D_tiled_copy = cute.make_tiled_copy_A(dinv_atom, tiled_mma)
+        C_tiled_copy = cute.make_tiled_copy_B(b_atom, tiled_mma)
+        A_tiled_copy = cute.make_tiled_copy_B(b_atom, tiled_mma)
+        O_tiled_copy = cute.make_tiled_copy_C(o_atom, tiled_mma)
+
+        D_thr_copy = D_tiled_copy.get_slice(lane_id)
+        C_thr_copy = C_tiled_copy.get_slice(lane_id)
+        A_thr_copy = A_tiled_copy.get_slice(lane_id)
+        O_thr_copy = O_tiled_copy.get_slice(lane_id)
+
+        tOsDinv = D_thr_copy.partition_S(sDinv_bcast)
+        tOrDinv_cv = D_thr_copy.retile(tOrDinv)
+        tOsC = C_thr_copy.partition_S(sC)
+        tOrC_cv = C_thr_copy.retile(tOrC)
+        tOsAinv = A_thr_copy.partition_S(sAinv)
+        tOrAinv_cv = A_thr_copy.retile(tOrAinv)
+        tOsO = O_thr_copy.partition_D(sO_bcast)
+        tOrO_bf16 = cute.make_fragment_like(tOrO, cutlass.BFloat16)
+        tOrO_cv = O_thr_copy.retile(tOrO_bf16)
+
+        # ── Step 1: tDCrDC = -inv(D) @ C ─────────────────────────────────────────
+        # Load only the first MMA_M slice of D_inv (rows 0-7 of the 16-row broadcast)
+        cute.copy(D_tiled_copy, tOsDinv[None, None, 0], tOrDinv_cv[None, None, 0])
+        cute.copy(C_tiled_copy, tOsC, tOrC_cv)
+        tDCrDC.fill(0.0)
+        cute.gemm(tiled_mma, tDCrDC, tOrDinv, tOrC, tDCrDC)
+        for i in cutlass.range_constexpr(cute.size(tDCrDC)):
+            tDCrDC[i] = -tDCrDC[i]
+
+        # ── Step 2: tOrO = tDCrDC @ inv(A) ───────────────────────────────────────
+        tOrDC = SM80.make_acc_into_op(tDCrDC, tiled_mma, cutlass.BFloat16)
+
+        cute.copy(A_tiled_copy, tOsAinv, tOrAinv_cv)
+        tOrO.fill(0.0)
+        cute.gemm(tiled_mma, tOrO, tOrDC, tOrAinv, tOrO)
+
+        # ── Write output (first MMA_M slice → sO rows 0-7) ───────────────────────
+        tOrO_bf16.store(tOrO.load().to(cutlass.BFloat16))
+        cute.copy(O_tiled_copy, tOrO_cv[None, None, 0], tOsO[None, None, 0])
+
+    # ── Level 3: 16×16 blocks → 32×32 blockwise inverse ─────────────────────────
+    # Called by one warp (thread_idx 0-31 or 32-63, i.e. thread_idx<64 in the WG).
+    # mat: (32, 32) smem slice.
+
+    @cute.jit
+    def blockwise_16x16_to_32x32(self, mat: cute.Tensor):
+        lane_id = cute.arch.lane_idx()
+
+        tiled_mma = cute.make_tiled_mma(
+            warp.MmaF16BF16Op(cutlass.BFloat16, cutlass.Float32, (16, 8, 16)),
+            (1, 1, 1),
+            permutation_mnk=(16, 16, 16),
+        )
+
+        mat_2x2 = cute.flat_divide(mat, (16, 16))
+        sDinv = mat_2x2[None, None, 1, 1]
+        sC = select_tensor_10(mat_2x2[None, None, 1, 0])
+        sAinv = select_tensor_10(mat_2x2[None, None, 0, 0])
+        sO = mat_2x2[None, None, 1, 0]
+
+        thr_mma = tiled_mma.get_slice(lane_id)
+        tOrDinv = thr_mma.make_fragment_A(thr_mma.partition_A(sDinv))
+        tOrC = thr_mma.make_fragment_B(thr_mma.partition_B(sC))
+        tOrAinv = thr_mma.make_fragment_B(thr_mma.partition_B(sAinv))
+        tDCrDC = cute.make_rmem_tensor(thr_mma.partition_shape_C((16, 16)), cutlass.Float32)
+        tOrO = cute.make_rmem_tensor(thr_mma.partition_shape_C((16, 16)), cutlass.Float32)
+
+        dinv_atom = cute.make_copy_atom(warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=2), cutlass.BFloat16)
+        b_atom = cute.make_copy_atom(warp.LdMatrix8x8x16bOp(transpose=True, num_matrices=2), cutlass.BFloat16)
+        o_atom = cute.make_copy_atom(warp.StMatrix8x8x16bOp(transpose=False, num_matrices=2), cutlass.BFloat16)
+
+        D_tiled_copy = cute.make_tiled_copy_A(dinv_atom, tiled_mma)
+        C_tiled_copy = cute.make_tiled_copy_B(b_atom, tiled_mma)
+        A_tiled_copy = cute.make_tiled_copy_B(b_atom, tiled_mma)
+        O_tiled_copy = cute.make_tiled_copy_C(o_atom, tiled_mma)
+
+        D_thr_copy = D_tiled_copy.get_slice(lane_id)
+        C_thr_copy = C_tiled_copy.get_slice(lane_id)
+        A_thr_copy = A_tiled_copy.get_slice(lane_id)
+        O_thr_copy = O_tiled_copy.get_slice(lane_id)
+
+        tOsDinv = D_thr_copy.partition_S(sDinv)
+        tOrDinv_cv = D_thr_copy.retile(tOrDinv)
+        tOsC = C_thr_copy.partition_S(sC)
+        tOrC_cv = C_thr_copy.retile(tOrC)
+        tOsAinv = A_thr_copy.partition_S(sAinv)
+        tOrAinv_cv = A_thr_copy.retile(tOrAinv)
+        tOsO = O_thr_copy.partition_D(sO)
+        tOrO_bf16 = cute.make_fragment_like(tOrO, cutlass.BFloat16)
+        tOrO_cv = O_thr_copy.retile(tOrO_bf16)
+
+        # ── Step 1: tDCrDC = -inv(D) @ C ─────────────────────────────────────────
+        cute.copy(D_tiled_copy, tOsDinv, tOrDinv_cv)
+        cute.copy(C_tiled_copy, tOsC, tOrC_cv)
+        tDCrDC.fill(0.0)
+        cute.gemm(tiled_mma, tDCrDC, tOrDinv, tOrC, tDCrDC)
+        for i in cutlass.range_constexpr(cute.size(tDCrDC)):
+            tDCrDC[i] = -tDCrDC[i]
+
+        # ── Step 2: tOrO = tDCrDC @ inv(A) ───────────────────────────────────────
+        tOrDC = SM80.make_acc_into_op(tDCrDC, tiled_mma, cutlass.BFloat16)
+
+        cute.copy(A_tiled_copy, tOsAinv, tOrAinv_cv)
+        tOrO.fill(0.0)
+        cute.gemm(tiled_mma, tOrO, tOrDC, tOrAinv, tOrO)
+
+        tOrO_bf16.store(tOrO.load().to(cutlass.BFloat16))
+        cute.copy(O_tiled_copy, tOrO_cv, tOsO)
+
+    # ── Level 4: 32×32 blocks → 64×64 blockwise inverse ─────────────────────────
+    # Called by all 4 warps (128 threads).
+    # sT: (64, 64) smem tensor (the full matrix).
+
+    @cute.jit
+    def blockwise_32x32_to_64x64(self, sT: cute.Tensor, partial: cute.Tensor, barrier_id: cutlass.Int32):
+        lane_id = cute.arch.lane_idx()
+        warp_id = cute.arch.warp_idx() % 4  # WG-local warp ID 0..3
+        x = warp_id // 2  # 0 or 1
+        y = warp_id % 2  # 0 or 1
+
+        # TiledMMA1: 16×16×32  (for -inv(D)@C, 1 K-pass of K=32)
+        tiled_mma1 = cute.make_tiled_mma(
+            warp.MmaF16BF16Op(cutlass.BFloat16, cutlass.Float32, (16, 8, 16)),
+            (1, 1, 1),
+            permutation_mnk=(16, 16, 32),
+        )
+        # TiledMMA2: 16×32×16  (for (-inv(D)@C)@inv(A), N=32 output)
+        tiled_mma2 = cute.make_tiled_mma(
+            warp.MmaF16BF16Op(cutlass.BFloat16, cutlass.Float32, (16, 8, 16)),
+            (1, 1, 1),
+            permutation_mnk=(16, 32, 16),
+        )
+
+        mat_2x2 = cute.flat_divide(sT, (32, 32))
+        mat_16x2_2x2 = cute.logical_divide(mat_2x2, (16, 16))
+
+        # Per-warp tile slices (each warp handles one 16×32 or 32×16 sub-tile)
+        sDinv = mat_16x2_2x2[(None, y), None, 1, 1]
+        sC = select_tensor_10(mat_16x2_2x2[None, (None, x), 1, 0])
+        sAinv = select_tensor_10(mat_16x2_2x2[(None, x), None, 0, 0])
+        sO = mat_16x2_2x2[(None, y), None, 1, 0]
+
+        thr_mma1 = tiled_mma1.get_slice(lane_id)
+        thr_mma2 = tiled_mma2.get_slice(lane_id)
+
+        tOrDinv = thr_mma1.make_fragment_A(thr_mma1.partition_A(sDinv))
+        tOrC = thr_mma1.make_fragment_B(thr_mma1.partition_B(sC))
+        tOrAinv = thr_mma2.make_fragment_B(thr_mma2.partition_B(sAinv))
+
+        tDCrDC = cute.make_rmem_tensor(thr_mma1.partition_shape_C((16, 16)), cutlass.Float32)
+        tOrO = cute.make_rmem_tensor(thr_mma2.partition_shape_C((16, 32)), cutlass.Float32)
+
+        dinv_atom = cute.make_copy_atom(warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4), cutlass.BFloat16)
+        c_atom = cute.make_copy_atom(warp.LdMatrix8x8x16bOp(transpose=True, num_matrices=4), cutlass.BFloat16)
+        ainv_atom = cute.make_copy_atom(warp.LdMatrix8x8x16bOp(transpose=True, num_matrices=2), cutlass.BFloat16)
+        O_atom_r2s = cute.make_copy_atom(warp.StMatrix8x8x16bOp(transpose=False, num_matrices=4), cutlass.BFloat16)
+
+        D_tiled_copy = cute.make_tiled_copy_A(dinv_atom, tiled_mma1)
+        C_tiled_copy = cute.make_tiled_copy_B(c_atom, tiled_mma1)
+        A_tiled_copy = cute.make_tiled_copy_B(ainv_atom, tiled_mma2)
+        O_tiled_r2s = cute.make_tiled_copy_C(O_atom_r2s, tiled_mma2)
+
+        D_thr_copy = D_tiled_copy.get_slice(lane_id)
+        C_thr_copy = C_tiled_copy.get_slice(lane_id)
+        A_thr_copy = A_tiled_copy.get_slice(lane_id)
+        O_thr_r2s = O_tiled_r2s.get_slice(lane_id)
+
+        tOsDinv = D_thr_copy.partition_S(sDinv)
+        tOrDinv_cv = D_thr_copy.retile(tOrDinv)
+        tOsC = C_thr_copy.partition_S(sC)
+        tOrC_cv = C_thr_copy.retile(tOrC)
+        tOsAinv = A_thr_copy.partition_S(sAinv)
+        tOrAinv_cv = A_thr_copy.retile(tOrAinv)
+
+        # ── Step 1: tDCrDC = -inv(D) @ C ─────────────────────────────────────────
+        cute.copy(D_tiled_copy, tOsDinv, tOrDinv_cv)
+        cute.copy(C_tiled_copy, tOsC, tOrC_cv)
+        tDCrDC.fill(0.0)
+        cute.gemm(tiled_mma1, tDCrDC, tOrDinv, tOrC, tDCrDC)
+        for i in cutlass.range_constexpr(cute.size(tDCrDC)):
+            tDCrDC[i] = -tDCrDC[i]
+
+        # ── Step 2: tOrO = tDCrDC @ inv(A) ───────────────────────────────────────
+        tOrDC = SM80.make_acc_into_op(tDCrDC, tiled_mma2, cutlass.BFloat16)
+
+        cute.copy(A_tiled_copy, tOsAinv, tOrAinv_cv)
+        tOrO.fill(0.0)
+        cute.gemm(tiled_mma2, tOrO, tOrDC, tOrAinv, tOrO)
+
+        # Paired warps have identical C-fragment order. Store by lane so
+        # each FP32 instruction accesses 32 distinct shared-memory banks.
+        # The barrier also retires every read of C before sO overwrites it.
+        assert cute.size(tOrO) == 16
+        if x == 0:
+            for i in cutlass.range_constexpr(cute.size(tOrO)):
+                partial[lane_id, i, y] = tOrO[i]
+        cute.arch.barrier(barrier_id=barrier_id, number_of_threads=128)
+        if x == 1:
+            tOrO_bf16 = cute.make_fragment_like(tOrO, cutlass.BFloat16)
+            for i in cutlass.range_constexpr(cute.size(tOrO)):
+                tOrO_bf16[i] = cutlass.BFloat16(tOrO[i] + partial[lane_id, i, y])
+            cute.copy(O_tiled_r2s, O_thr_r2s.retile(tOrO_bf16), O_thr_r2s.partition_D(sO))
+
+    @cute.jit
+    def run(self, sT: cute.Tensor, diagonal: cute.Tensor, partial: cute.Tensor, barrier_id: cutlass.Int32):
+        """Invert a padded BF16 matrix using FP32 diagonal seeds and reduction scratch."""
+        tidx, _, _ = cute.arch.thread_idx()
+        thread_idx = tidx % 128
+
+        # ── Level 1: 8×8 Gauss on diagonal 8×8 blocks (threads 0-63) ────────────
+        t8x8 = cute.flat_divide(sT, (8, 8))
+        if thread_idx < 64:
+            blk = thread_idx // 8
+            self.compute_diagonal_block_inverse(diagonal[None, None, blk], t8x8[None, None, blk, blk], thread_idx % 8, 8)
+
+        cute.arch.barrier(barrier_id=barrier_id, number_of_threads=128)
+
+        # ── Level 2: 16×16 blockwise inverse (all 4 warps → 4 diagonal blocks) ──
+        t16x16 = cute.flat_divide(sT, (16, 16))
+        blk2 = thread_idx // 32
+        self.blockwise_8x8_to_16x16(t16x16[None, None, blk2, blk2])
+
+        cute.arch.barrier(barrier_id=barrier_id, number_of_threads=128)
+
+        # ── Level 3: 32×32 blockwise inverse (threads 0-63 → 2 diagonal blocks) ─
+        t32x32 = cute.flat_divide(sT, (32, 32))
+        if thread_idx < 64:
+            blk3 = thread_idx // 32
+            self.blockwise_16x16_to_32x32(t32x32[None, None, blk3, blk3])
+
+        cute.arch.barrier(barrier_id=barrier_id, number_of_threads=128)
+
+        # ── Level 4: 64×64 blockwise inverse (all 4 warps) ───────────────────────
+        self.blockwise_32x32_to_64x64(sT, partial, barrier_id)

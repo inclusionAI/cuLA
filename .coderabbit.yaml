@@ -1,0 +1,32 @@
+# CodeRabbit repository configuration:
+# https://docs.coderabbit.ai/reference/configuration
+language: "en-US"
+
+reviews:
+  profile: "chill"
+  request_changes_workflow: false
+
+  auto_review:
+    enabled: true
+    drafts: false
+    auto_incremental_review: true
+
+  pre_merge_checks:
+    docstrings:
+      mode: "off"
+
+  path_filters:
+    - "!third_party/**"
+
+  path_instructions:
+    - path: "cula/**"
+      instructions: |
+        Review CuTe DSL kernels and Python APIs for architecture dispatch,
+        dtype/layout/shape validation, numerical precision, error handling,
+        compile-cache behavior, and concrete performance regressions.
+
+    - path: "tests/**"
+      instructions: |
+        Check that tests cover changed behavior and boundary cases without adding
+        redundant CUDA compilation matrices or pushing the default suite beyond
+        its roughly five-minute target.

@@ -1,4 +1,4 @@
-# Copyright (c) 2025 ANTGROUP. All rights reserved.
+# Copyright 2025-2026 Ant Group Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
 """
@@ -56,7 +56,7 @@ from cula.ops.sm100.ptx import (
     tcgen05mma_ss_no_mask,
 )
 
-pytestmark = pytest.mark.sm100_only
+pytestmark = [pytest.mark.sm100_only, pytest.mark.cula_slow]
 
 M_DIM, N_DIM, K_DIM = 64, 64, 8
 TMEM_COLS = 64
@@ -175,11 +175,6 @@ class _Kernel:
                     tcgen05.commit(mbar_ptr, cta_group=tcgen05.CtaGroup.ONE)
             mbarrier_wait(mbar_ptr, 0)
             sync_threads()
-            # Re-arm mbar for second MMA
-            if tidx == cutlass.Int32(0):
-                mbarrier_init(mbar_ptr, 1)
-            mbarrier_init_fence()
-
             # Phase 2: Load A_real (rows M..2M of gA_all = real data), masked MMA
             for step in cutlass.range(M_DIM * K_DIM // 128, unroll_full=False):
                 smem_idx = tidx + step * 128
@@ -194,7 +189,7 @@ class _Kernel:
                     tcgen05mma_ss_mask1(desc_a, desc_b, tmem_col, IDESC_M64_N64, 0)
                 with elect_one():
                     tcgen05.commit(mbar_ptr, cta_group=tcgen05.CtaGroup.ONE)
-            mbarrier_wait(mbar_ptr, 0)
+            mbarrier_wait(mbar_ptr, 1)
             sync_threads()
         else:
             # Simple single-phase no_mask
@@ -276,6 +271,7 @@ def _run_masked(mask_mode, A_real, B):
     return _Kernel(mask_mode).run(A_combined, B)
 
 
+@pytest.mark.cula_fast
 def test_ss_mask0():
     print("\n=== Test 2: tcgen05mma_ss_mask0 ===")
     torch.manual_seed(0)

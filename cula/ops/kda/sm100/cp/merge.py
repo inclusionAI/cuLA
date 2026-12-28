@@ -1,4 +1,4 @@
-# Copyright (c) 2025 ANTGROUP. All rights reserved.
+# Copyright 2025-2026 Ant Group Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
 """
@@ -13,8 +13,6 @@ Implements the prefix-scan merge:
 Input:  hm [S_split, H, K, V+K] fp32 — packed (he, m) from pre_scan
 Output: h  [num_non_first, H, K, V] fp32
 """
-
-from __future__ import annotations
 
 import functools
 
@@ -248,7 +246,8 @@ class Merge:
             q = lane // 4
             rp = lane % 4
 
-            M_TILES: cutlass.Constexpr[int] = 2  # (warp rows = 32) / 16
+            warp_rows: cutlass.Constexpr[int] = self.K // 4
+            M_TILES: cutlass.Constexpr[int] = warp_rows // 16
             N_TILES: cutlass.Constexpr[int] = self.BV // 8
             K_TILES: cutlass.Constexpr[int] = self.K // 8
 
@@ -259,7 +258,7 @@ class Merge:
             )
             # Initialize acc from sHe using the MMA D-fragment ownership.
             for mi in cutlass.range_constexpr(M_TILES):
-                row_a = warp_id * 32 + mi * 16 + q
+                row_a = warp_id * warp_rows + mi * 16 + q
                 row_b = row_a + 8
                 for nj in cutlass.range_constexpr(N_TILES):
                     col_a = nj * 8 + rp * 2
@@ -284,7 +283,7 @@ class Merge:
                 #   a0: (q,    rp),     a1: (q+8, rp)
                 #   a2: (q,    rp+4),   a3: (q+8, rp+4)
                 for mi in cutlass.range_constexpr(M_TILES):
-                    row_a = warp_id * 32 + mi * 16 + q
+                    row_a = warp_id * warp_rows + mi * 16 + q
                     row_b = row_a + 8
                     a_frag[mi, 0] = cvt_f32_to_tf32(sM[row_a, k_base + rp])
                     a_frag[mi, 1] = cvt_f32_to_tf32(sM[row_b, k_base + rp])
@@ -320,7 +319,7 @@ class Merge:
             # --- Write acc → sH (for next iter) and h_out (when not last) ---
             cute.arch.barrier()
             for mi in cutlass.range_constexpr(M_TILES):
-                row_a = warp_id * 32 + mi * 16 + q
+                row_a = warp_id * warp_rows + mi * 16 + q
                 row_b = row_a + 8
                 for nj in cutlass.range_constexpr(N_TILES):
                     col_a = nj * 8 + rp * 2
@@ -364,19 +363,19 @@ def _compile_merge_variant(H: int, K: int, V: int, has_h0: int):
         cutlass.Float32,
         (sym_s, H, K, V + K),
         stride_order=(3, 2, 1, 0),
-        assumed_align=128,
+        assumed_align=16,
     )
     h_out_fake = make_fake_compact_tensor(
         cutlass.Float32,
         (sym_nnf, H, K, V),
         stride_order=(3, 2, 1, 0),
-        assumed_align=128,
+        assumed_align=16,
     )
     h0_fake = make_fake_compact_tensor(
         cutlass.Float32,
         (sym_n, H, K, V),
         stride_order=(3, 2, 1, 0),
-        assumed_align=128,
+        assumed_align=16,
     )
     starts_fake = make_fake_compact_tensor(cutlass.Int32, (sym_nss,), assumed_align=16)
     counts_fake = make_fake_compact_tensor(cutlass.Int32, (sym_nss,), assumed_align=16)
@@ -400,7 +399,8 @@ def _compile_merge_variant(H: int, K: int, V: int, has_h0: int):
 
 
 @functools.lru_cache(maxsize=32)
-def _get_compiled_merge(H: int, K: int, V: int, has_h0: int):
+def _get_compiled_merge(device_index: int, H: int, K: int, V: int, has_h0: int):
+    del device_index
     return _compile_merge_variant(H, K, V, has_h0)
 
 
@@ -418,6 +418,7 @@ def launch_merge(
 ) -> torch.Tensor:
     """Prefix-scan merge using a single CuTeDSL kernel launch."""
     assert hm.dtype == torch.float32, f"hm must be fp32, got {hm.dtype}"
+    hm = hm.contiguous()
     _, H, K, VK = hm.shape
     V = VK - K
     device = hm.device
@@ -431,25 +432,27 @@ def launch_merge(
     sid_gpu = torch.tensor(split_seq_ids, dtype=torch.int32, device=device)
 
     if h0 is not None:
-        h0_arg = h0
+        h0_arg = h0.to(torch.float32).contiguous()
         has_h0 = 1
     else:
         h0_arg = hm.new_zeros(1, H, K, V)
         has_h0 = 0
 
-    compiled_fn = _get_compiled_merge(H, K, V, has_h0)
-    stream_ptr = torch.cuda.current_stream(device).cuda_stream
+    device_index = device.index if device.index is not None else 0
+    with torch.cuda.device(device):
+        compiled_fn = _get_compiled_merge(device_index, H, K, V, has_h0)
+        stream_ptr = torch.cuda.current_stream(device).cuda_stream
 
-    compiled_fn(
-        from_dlpack(hm, assumed_align=128),
-        from_dlpack(h_out, assumed_align=128),
-        from_dlpack(h0_arg, assumed_align=128),
-        from_dlpack(starts_gpu, assumed_align=16),
-        from_dlpack(counts_gpu, assumed_align=16),
-        from_dlpack(init_off_gpu, assumed_align=16),
-        from_dlpack(sid_gpu, assumed_align=16),
-        cutlass.Int32(num_split_seqs),
-        cuda.CUstream(stream_ptr),
-    )
+        compiled_fn(
+            from_dlpack(hm, assumed_align=16),
+            from_dlpack(h_out, assumed_align=16),
+            from_dlpack(h0_arg, assumed_align=16),
+            from_dlpack(starts_gpu, assumed_align=16),
+            from_dlpack(counts_gpu, assumed_align=16),
+            from_dlpack(init_off_gpu, assumed_align=16),
+            from_dlpack(sid_gpu, assumed_align=16),
+            cutlass.Int32(num_split_seqs),
+            cuda.CUstream(stream_ptr),
+        )
 
     return h_out

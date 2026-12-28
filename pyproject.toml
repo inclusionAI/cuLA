@@ -1,22 +1,31 @@
 
 [build-system]
-requires = ["setuptools>=61", "wheel", "setuptools_scm>=6.0", "torch"]
+requires = ["setuptools>=61", "wheel", "setuptools_scm>=6.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "cuda-linear-attention"
 dynamic = ["version"]
-description = "cuLA CUDA extension"
+description = "High-performance CuTeDSL linear-attention kernels"
 readme = "README.md"
 authors = [ { name = "cula contributors" } ]
-requires-python = ">=3.10"
+requires-python = ">=3.12"
 dependencies = [
-    "nvidia-cutlass-dsl>=4.4.2",
-    "apache-tvm-ffi>=0.1.9",
+    "nvidia-cutlass-dsl>=4.6.2,<4.9",
+    "apache-tvm-ffi>=0.1.11",
+    "packaging>=23.2",
 ]
-license = { text = "Apache-2.0" }
+license = "Apache-2.0"
 
 [project.optional-dependencies]
+training = ["triton>=3.5"]
+cudnn-hybrid = [
+    "nvidia-cutlass-dsl[cu13]>=4.8.0,<4.9",
+    "nvidia-cudnn-frontend>=1.33.0",
+]
+cudnn-cp = [
+    "nvidia-cutlass-dsl[cu13]>=4.8.0,<4.9",
+]
 dev = [
     "pytest",
     "matplotlib",
@@ -24,18 +33,18 @@ dev = [
     "build",
     "twine",
 ]
+cu13 = ["nvidia-cutlass-dsl[cu13]>=4.6.2,<4.9"]
 
 [tool.setuptools.packages.find]
 where = ["."]
 include = ["cula", "cula.*"]
 
+[tool.setuptools.package-data]
+"cula._vendor.fla" = ["LICENSE", "README.md"]
+
 [tool.ruff]
 target-version = "py312"
 line-length = 127
-exclude = [
-    "csrc/",
-    "third_party/",
-]
 
 [tool.ruff.lint]
 select = [
@@ -79,10 +88,6 @@ force-sort-within-sections = false
 [tool.ruff.lint.per-file-ignores]
 "__init__.py" = ["F401"]
 "cula/_version.py" = ["UP007"]
-# TODO: fix undefined names (exp_g, chunk_kda_bwd_dqkwg) — WIP code
-"cula/ops/kda/experimental/sm100_fused/kda_fully_fused_wip.py" = ["F821"]
-"cula/ops/kda/experimental/sm100_fused/wrapper.py" = ["F821"]
-
 [tool.setuptools_scm]
 write_to = "cula/_version.py"
 local_scheme = "no-local-version"
