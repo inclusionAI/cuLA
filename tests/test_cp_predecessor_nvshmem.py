@@ -90,6 +90,12 @@ def test_nvshmem_predecessor_handoff_matches_fla_forward_and_backward(world_size
     [
         (2, "check_cp_nvshmem_protocol.py", "ready"),
         (4, "check_cp_nvshmem_protocol.py", "fused"),
+        (4, "check_cp_nvshmem_graph.py", "graph"),
+        *[
+            (2, "check_cp_nvshmem_signal_capability.py", f"{missing}-{policy}")
+            for missing in ("buffer", "rma", "direct")
+            for policy in ("fallback", "strict")
+        ],
         (2, "check_cp_nvshmem_fallback.py", "fallback"),
         (2, "check_cp_nvshmem_fallback.py", "prepare"),
         (2, "check_cp_nvshmem_fallback.py", "init"),

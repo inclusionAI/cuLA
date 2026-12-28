@@ -364,6 +364,19 @@ def _get_or_create_nvshmem_cache(*, shape: tuple[int, ...], dtype: torch.dtype, 
         return cached
     if _is_stream_capturing():
         raise RuntimeError("CUDA graph capture requires NVSHMEM symmetric buffers to be allocated during warmup.")
+    # Agree before the first symmetric allocation: optional ready buffers must
+    # have the same allocation order on every PE. Cache the vote for graph and
+    # steady-state calls, where a host collective would be unsafe.
+    signal_api_ready = _nvshmem_all_ranks_ready(
+        _nvshmem_rma is not None
+        and callable(getattr(_nvshmem_rma, "put_signal", None))
+        and callable(getattr(_nvshmem_rma, "signal_wait", None))
+        and _NVSHMEM_CMP_TYPE is not None
+        and _NVSHMEM_SIGNAL_OP is not None
+        and _nvshmem_tensor_get_buffer is not None,
+        group,
+    )
+    _nvshmem_signal_mode_enabled({"signal_api_ready": signal_api_ready}, allow_in_graph=True)
     world_size = dist.get_world_size(group=group)
     rank = dist.get_rank(group=group)
     _cp_debug_log(rank, f"symmetric_cache_alloc_enter shape={shape} dtype={dtype}")
@@ -373,7 +386,7 @@ def _get_or_create_nvshmem_cache(*, shape: tuple[int, ...], dtype: torch.dtype, 
     peers1 = [_nvshmem_core.get_peer_tensor(sym1, peer_pe=peer) for peer in range(world_size)]
     ready_tensors = None
     ready_buffers = None
-    if _nvshmem_tensor_get_buffer is not None and _nvshmem_core is not None:
+    if signal_api_ready:
         ready0 = [_nvshmem_core.tensor((1,), dtype=torch.int64) for _ in range(world_size)]
         ready1 = [_nvshmem_core.tensor((1,), dtype=torch.int64) for _ in range(world_size)]
         for t in ready0:
@@ -397,6 +410,7 @@ def _get_or_create_nvshmem_cache(*, shape: tuple[int, ...], dtype: torch.dtype, 
         "epoch": [0, 0],
         "sym": (sym0, sym1),
         "peers": (peers0, peers1),
+        "signal_api_ready": signal_api_ready,
         "ready_tensors": ready_tensors,
         "ready_buffers": ready_buffers,
         "dummy_i32": dummy_i32,
@@ -448,12 +462,7 @@ def _reserve_nvshmem_slot(*, shape: tuple[int, ...], dtype: torch.dtype, group):
 
 
 def _nvshmem_signal_api_ready(state: dict[str, object]) -> bool:
-    return (
-        _nvshmem_rma is not None
-        and _NVSHMEM_CMP_TYPE is not None
-        and _NVSHMEM_SIGNAL_OP is not None
-        and state.get("ready_buffers") is not None
-    )
+    return bool(state["signal_api_ready"])
 
 
 def _nvshmem_signal_mode_enabled(state: dict[str, object], *, allow_in_graph: bool) -> bool:
@@ -1019,15 +1028,14 @@ def chunk_gated_delta_rule_fwd_h_pre_process_overlap(
             # buffer and a second local merge/copy pass.
             initial_state = k.new_empty(N, HV, K, V, dtype=torch.float32)
             ag_hm = initial_state
-            if direct_predecessor_state:
-                # Keep capture-time cache guard satisfied by materializing the
-                # compact receive cache during warmup.
-                _get_or_create_ag_hm_from_spec(
-                    shape=ag_hm_shape,
-                    dtype=hm_dtype,
-                    num_rows=ag_hm_rows,
-                    group=context.group,
-                )
+            # Both eager direct paths need the compact receive cache when
+            # capture switches to the gathered merge path after warmup.
+            _get_or_create_ag_hm_from_spec(
+                shape=ag_hm_shape,
+                dtype=hm_dtype,
+                num_rows=ag_hm_rows,
+                group=context.group,
+            )
             _cp_debug_log(rank, "ag_hm_alloc_done direct_initial_state=1")
         else:
             ag_hm = _get_or_create_ag_hm_from_spec(
