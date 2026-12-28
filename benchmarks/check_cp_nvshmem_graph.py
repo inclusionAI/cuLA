@@ -17,9 +17,10 @@ dist.init_process_group("nccl", device_id=torch.device("cuda", rank))
 torch.manual_seed(100 + rank)
 k = torch.rand((1, 64, 1, 16), device="cuda") * 0.01
 w = torch.rand_like(k) * 0.01
+gk = -torch.rand_like(k) * 0.01
 u = torch.zeros_like(k)
 context = build_cp_context(torch.tensor([0, 64 * world], device="cuda", dtype=torch.int64), dist.group.WORLD)
-args = dict(k=k, w=w, u=u, context=context, cu_seqlens=context.cu_seqlens)
+args = dict(k=k, w=w, u=u, gk=gk, use_exp2=True, context=context, cu_seqlens=context.cu_seqlens)
 references = []
 for step in range(3):
     u.fill_(0.01 * (step + 1))
