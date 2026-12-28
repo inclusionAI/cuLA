@@ -25,7 +25,25 @@ reference = cp.chunk_gated_delta_rule_fwd_h_pre_process_overlap(**args)
 os.environ.update(CULA_CP_COMM_BACKEND="nvshmem", CULA_CP_ALLOW_FALLBACK="1")
 mode = os.environ.get("PROTOCOL_MODE", "unavailable")
 injected = False
-if mode == "prepare":
+if mode == "cached":
+    assert world == 4
+    assert cp._maybe_init_nvshmem(dist.group.WORLD)
+    candidate_group = dist.new_group(ranks=list(range(world)))
+    candidate_context = build_cp_context(cu, candidate_group)
+    args["context"] = candidate_context
+    args["cu_seqlens"] = candidate_context.cu_seqlens
+    original_compatibility = cp._nvshmem_can_init
+
+    def rank_local_compatibility(group):
+        global injected
+        if group is candidate_group:
+            injected = True
+            # Emulate the old rank-local result for the order [0, 2, 1, 3].
+            return rank in (0, 3)
+        return original_compatibility(group)
+
+    cp._nvshmem_can_init = rank_local_compatibility
+elif mode == "prepare":
     if rank == 0:
 
         def fail_uid():
@@ -62,7 +80,10 @@ if mode == "init":
 else:
     candidate = cp.chunk_gated_delta_rule_fwd_h_pre_process_overlap(**args)
     torch.testing.assert_close(candidate, reference)
-    assert not cp._NVSHMEM_INIT_ATTEMPTED
+    if mode == "cached":
+        assert injected and cp._NVSHMEM_INIT_OK
+    else:
+        assert not cp._NVSHMEM_INIT_ATTEMPTED
     if mode == "prepare" and rank == 0:
         assert injected
 dist.barrier()

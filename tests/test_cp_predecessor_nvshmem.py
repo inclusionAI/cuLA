@@ -93,6 +93,7 @@ def test_nvshmem_predecessor_handoff_matches_fla_forward_and_backward(world_size
         (2, "check_cp_nvshmem_fallback.py", "fallback"),
         (2, "check_cp_nvshmem_fallback.py", "prepare"),
         (2, "check_cp_nvshmem_fallback.py", "init"),
+        (4, "check_cp_nvshmem_fallback.py", "cached"),
     ],
 )
 def test_nvshmem_protocol_regressions(world_size, entry, mode):

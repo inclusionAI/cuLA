@@ -58,6 +58,7 @@ except ImportError:
 
 _NVSHMEM_INIT_ATTEMPTED = False
 _NVSHMEM_INIT_OK = False
+_NVSHMEM_INIT_GROUP = None
 _COMM_STREAMS: dict[int, torch.cuda.Stream] = {}
 _COMM_EVENTS: dict[int, torch.cuda.Event] = {}
 _NVSHMEM_STREAMS: dict[int, object] = {}
@@ -283,7 +284,8 @@ def _nvshmem_can_init(group) -> bool:
     if _nvshmem_core is None:
         return False
     try:
-        return dist.get_world_size(group=group) == dist.get_world_size() and dist.get_rank(group=group) == dist.get_rank()
+        ranks = dist.get_process_group_ranks(dist.group.WORLD if group is None else group)
+        return ranks == list(range(dist.get_world_size()))
     except Exception:
         return False
 
@@ -295,9 +297,11 @@ def _nvshmem_all_ranks_ready(ready: bool, group) -> bool:
 
 
 def _maybe_init_nvshmem(group) -> bool:
-    global _NVSHMEM_INIT_ATTEMPTED, _NVSHMEM_INIT_OK
+    global _NVSHMEM_INIT_ATTEMPTED, _NVSHMEM_INIT_OK, _NVSHMEM_INIT_GROUP
     if _NVSHMEM_INIT_OK:
-        return _nvshmem_can_init(group)
+        if group is _NVSHMEM_INIT_GROUP:
+            return True
+        return _nvshmem_all_ranks_ready(_nvshmem_can_init(group), group)
     if _NVSHMEM_INIT_ATTEMPTED:
         raise RuntimeError("Previous NVSHMEM initialization was incomplete; restart all CP ranks before retrying.")
     # Vote before the UID broadcast so unavailable ranks choose the same transport.
@@ -340,6 +344,7 @@ def _maybe_init_nvshmem(group) -> bool:
     _nvshmem_core.barrier_all(stream=ns)
     current_stream.synchronize()
     _NVSHMEM_INIT_OK = True
+    _NVSHMEM_INIT_GROUP = group
     return True
 
 
