@@ -863,9 +863,47 @@ def test_sm90_packed_state_indices_skip_negative_oob_and_duplicate(persistent: b
     )
     assert out.shape == (1, 256, 4, 128)
     torch.testing.assert_close(out[:, :64].float(), ref_out.float(), atol=2e-2, rtol=2e-2)
+    assert torch.all(out[:, 64:] == 0)
     torch.testing.assert_close(updated[0], ref_state[0], atol=2e-2, rtol=2e-2)
     assert torch.equal(updated[1], initial_pool[1])
     assert torch.equal(updated[2], initial_pool[2])
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+    reason="SM90 CUDA device required",
+)
+def test_sm90_persistent_skipped_work_resumes_valid_work_single_cta():
+    from cula.ops.lightning import prefill_sm90 as p90
+
+    public, q, k, v, decay, cu, pool, indices = _sm90_varlen_case(64, 3, 2, [0, 0, 1], seed=20)
+    initial_pool = pool.clone()
+    orig = p90.get_device_sm_count
+    p90.get_device_sm_count = lambda _device: 1
+    try:
+        out, updated = public.lightning_attn_fwd_varlen(
+            q, k, v, decay, cu, state_pool=pool, initial_state_indices=indices, persistent=True
+        )
+    finally:
+        p90.get_device_sm_count = orig
+    assert out.shape == (1, 192, 4, 128)
+    assert torch.all(out[:, 64:128] == 0)
+    ref0, ref_s0 = tokenwise_lightning_reference(
+        q[:, :64], k[:, :64], v[:, :64], decay, scale=1.0, initial_state=initial_pool[:1], output_final_state=True
+    )
+    ref2, ref_s2 = tokenwise_lightning_reference(
+        q[:, 128:192],
+        k[:, 128:192],
+        v[:, 128:192],
+        decay,
+        scale=1.0,
+        initial_state=initial_pool[1:2],
+        output_final_state=True,
+    )
+    torch.testing.assert_close(out[:, :64].float(), ref0.float(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(out[:, 128:192].float(), ref2.float(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(updated[0], ref_s0[0], atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(updated[1], ref_s2[0], atol=2e-2, rtol=2e-2)
 
 
 @pytest.mark.skipif(
@@ -898,7 +936,12 @@ def test_sm90_explicit_state_slots_capture_replay_matches_eager():
     pool_cap.copy_(initial_pool)
     graph.replay()
     torch.cuda.synchronize()
+    ref_pool = initial_pool.clone()
+    ref_out, _ = public.lightning_attn_fwd_varlen(q, k, v, decay, cu, state_pool=ref_pool, initial_state_indices=indices_cap)
     assert torch.equal(pool_cap[1], initial_pool[1])
+    assert torch.all(out_cap[:, 64:] == 0)
+    torch.testing.assert_close(out_cap.float(), ref_out.float(), atol=0.0, rtol=0.0)
+    torch.testing.assert_close(pool_cap, ref_pool, atol=0.0, rtol=0.0)
 
 
 @pytest.mark.skipif(

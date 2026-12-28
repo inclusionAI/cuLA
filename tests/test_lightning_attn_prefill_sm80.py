@@ -183,6 +183,7 @@ def test_sm80_packed_duplicate_slot_processes_first_sequence_only() -> None:
         initial_state_indices=[0],
     )
     assert torch.allclose(out[:, :8].float(), ref_out.float(), atol=2e-2, rtol=2e-2)
+    assert torch.all(out[:, 8:total] == 0)
     assert (updated[0] - ref_pool[0]).abs().max().item() < 0.02 * ref_pool[0].abs().max().item() + 1e-6
     assert torch.equal(updated[1], initial_pool[1])
 

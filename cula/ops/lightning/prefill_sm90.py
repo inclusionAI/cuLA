@@ -422,7 +422,11 @@ def lightning_attn_fwd_varlen(
     chunk_size: int = CHUNK_SIZE,
     persistent: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Run packed-varlen Lightning Attention on SM90a."""
+    """Run packed-varlen Lightning Attention on SM90a.
+
+    Sequences skipped by the device-side value/state guards contribute zero
+    output rows and leave their state slots untouched.
+    """
 
     _require_chunk_size(chunk_size)
     if not isinstance(persistent, bool):
@@ -448,7 +452,7 @@ def lightning_attn_fwd_varlen(
         initial_state_indices = torch.arange(N, dtype=torch.int32, device=Q.device)
     else:
         initial_state_indices = sanitize_state_indices(initial_state_indices, pool_size, Q.device)
-    output = torch.empty_like(V)
+    output = torch.zeros_like(V)
     sm_count = get_device_sm_count(Q.device)
     work_units = N * HV
     if persistent:
