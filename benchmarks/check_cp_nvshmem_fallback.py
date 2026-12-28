@@ -1,4 +1,4 @@
-"""Force NVSHMEM init failure and compare the real NCCL fallback result."""
+"""Check rank-local initialization failures using real NCCL coordination."""
 
 import json
 import os
@@ -23,10 +23,49 @@ args = dict(k=k, w=w, u=u, cu_seqlens=ctx.cu_seqlens, context=ctx)
 os.environ.update(CULA_CP_OVERLAP="1", CULA_CP_COMM_BACKEND="nccl", CULA_CP_COMM_USE_CURRENT_STREAM="1")
 reference = cp.chunk_gated_delta_rule_fwd_h_pre_process_overlap(**args)
 os.environ.update(CULA_CP_COMM_BACKEND="nvshmem", CULA_CP_ALLOW_FALLBACK="1")
-cp._maybe_init_nvshmem = lambda group: False
-candidate = cp.chunk_gated_delta_rule_fwd_h_pre_process_overlap(**args)
-torch.testing.assert_close(candidate, reference)
+mode = os.environ.get("PROTOCOL_MODE", "unavailable")
+injected = False
+if mode == "prepare":
+    if rank == 0:
+
+        def fail_uid():
+            global injected
+            injected = True
+            raise RuntimeError("injected UID preparation failure")
+
+        cp._nvshmem_core.get_unique_id = fail_uid
+elif mode == "init":
+    # Simulate a returned provider failure; keep the real NCCL outcome vote.
+    def init_result(**kwargs):
+        global injected
+        injected = True
+        if rank == 1:
+            raise RuntimeError("injected initialization failure")
+
+    def unexpected_barrier(**kwargs):
+        raise AssertionError("NVSHMEM barrier entered after partial initialization")
+
+    cp._nvshmem_core.init = init_result
+    cp._nvshmem_core.barrier_all = unexpected_barrier
+else:
+    if rank == 1:
+        cp._nvshmem_core = None
+
+if mode == "init":
+    try:
+        cp.chunk_gated_delta_rule_fwd_h_pre_process_overlap(**args)
+    except RuntimeError as exc:
+        assert "initialization failed on at least one rank" in str(exc)
+    else:
+        raise AssertionError("partial initialization must stop every rank")
+    assert injected
+else:
+    candidate = cp.chunk_gated_delta_rule_fwd_h_pre_process_overlap(**args)
+    torch.testing.assert_close(candidate, reference)
+    assert not cp._NVSHMEM_INIT_ATTEMPTED
+    if mode == "prepare" and rank == 0:
+        assert injected
 dist.barrier()
 if rank == 0:
-    print(json.dumps(dict(test="forced_init_fallback", world=world, passed=True)))
+    print(json.dumps(dict(test="rank_local_init_failure", mode=mode, world=world, passed=True)))
 dist.destroy_process_group()

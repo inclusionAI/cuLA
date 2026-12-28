@@ -1,5 +1,6 @@
 import argparse
 import json
+import math
 import os
 
 import torch
@@ -41,6 +42,8 @@ def _make_inputs(*, rank: int, world_size: int, device: torch.device, sequence_l
 
 def _run_backend(*, backend: str, inputs, cp_context, heads: int):
     os.environ["CULA_CP_COMM_BACKEND"] = backend
+    if backend == "nvshmem":
+        os.environ["CULA_CP_ALLOW_FALLBACK"] = "0"
     os.environ["CULA_CP_OVERLAP"] = "1" if backend == "nvshmem" else "0"
     os.environ.setdefault("CULA_CP_NVSHMEM_READY_WAIT", "1")
     q, k, v, g, beta = [tensor.detach().clone().requires_grad_(True) for tensor in inputs]
@@ -82,6 +85,7 @@ def _run_backend(*, backend: str, inputs, cp_context, heads: int):
 
 def _global_max(value: torch.Tensor) -> float:
     value = value.detach().float()
+    value = torch.where(torch.isfinite(value), value, torch.full_like(value, float("inf")))
     dist.all_reduce(value, op=dist.ReduceOp.MAX)
     return float(value.item())
 
@@ -108,7 +112,8 @@ def run(args: argparse.Namespace) -> dict:
 
     differences = {name: _global_max((candidate[name].float() - reference[name].float()).abs().max()) for name in reference}
     passed = (
-        differences["output"] <= args.output_atol
+        all(math.isfinite(difference) for difference in differences.values())
+        and differences["output"] <= args.output_atol
         and max(difference for name, difference in differences.items() if name != "output") <= args.gradient_atol
     )
     result = {

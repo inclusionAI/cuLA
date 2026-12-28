@@ -9,6 +9,16 @@ import torch.distributed as dist
 
 from cula.kda import cp_overlap as cp
 
+
+def peer_state(peer, step, *, device):
+    # Integer-exact, noncommuting transforms expose recurrence order errors.
+    h = torch.arange(256, device=device, dtype=torch.float32).reshape(1, 16, 16) % 16
+    h = h + 10 * step + peer
+    m = torch.eye(16, device=device) * (peer + 1)
+    m[peer % 16, (peer + 1) % 16] = 1
+    return h, m[None]
+
+
 rank = int(os.environ["RANK"])
 world = int(os.environ["WORLD_SIZE"])
 torch.cuda.set_device(rank)
@@ -29,9 +39,10 @@ for step in range(4):
     if mode == "ready":
         state = cp._get_or_create_nvshmem_cache(shape=shape, dtype=torch.float32, group=dist.group.WORLD)
         assert cp._nvshmem_signal_mode_enabled(state, allow_in_graph=True), "signal mode must execute"
-    # [h | M] with M=identity yields a sum of distinct predecessor states.
-    inp[..., :16].fill_(10 * step + rank)
-    inp[..., 16:].copy_(torch.eye(16, device="cuda")[None])
+
+    local_h, local_m = peer_state(rank, step, device="cuda")
+    inp[..., :16].copy_(local_h)
+    inp[..., 16:].copy_(local_m)
     out = torch.empty((1, 1, 16, 16) if use_fused else (world, *shape), device="cuda")
     if rank == 0:
         cp._nvshmem_publish_only(
@@ -59,10 +70,18 @@ for step in range(4):
     torch.cuda.synchronize()
     if rank:
         if use_fused:
-            torch.testing.assert_close(out, torch.full_like(out, sum(10 * step + p for p in range(rank))))
+            # Keep reference matmul on CPU to avoid lazy cuBLAS initialization
+            # while other ranks enter the next NVSHMEM barrier.
+            expected = torch.zeros((1, 16, 16), dtype=torch.float32)
+            for peer in range(rank):
+                peer_h, peer_m = peer_state(peer, step, device="cpu")
+                expected = peer_m @ expected + peer_h
+            torch.testing.assert_close(out.cpu(), expected[None], rtol=0, atol=0)
         else:
             for peer in range(rank):
-                torch.testing.assert_close(out[peer, ..., :16], torch.full_like(out[peer, ..., :16], 10 * step + peer))
+                peer_h, peer_m = peer_state(peer, step, device="cpu")
+                torch.testing.assert_close(out[peer, ..., :16].cpu(), peer_h, rtol=0, atol=0)
+                torch.testing.assert_close(out[peer, ..., 16:].cpu(), peer_m, rtol=0, atol=0)
 dist.barrier()
 if rank == 0:
     print(

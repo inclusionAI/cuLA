@@ -258,8 +258,6 @@ def _nvshmem_requires_implicit_visibility_barrier() -> bool:
         return False
     if not _cp_nvshmem_enforce_visibility():
         return False
-    if _cp_allow_fallback():
-        return False
     if _cp_comm_backend() != "nvshmem":
         return False
     return not _cp_nvshmem_pre_barrier()
@@ -276,8 +274,6 @@ def _nvshmem_should_do_visibility_barrier(*, use_signal_mode: bool) -> bool:
         return False
     if not _cp_nvshmem_enforce_visibility():
         return False
-    if _cp_allow_fallback():
-        return False
     if _cp_comm_backend() != "nvshmem":
         return False
     return not _cp_nvshmem_pre_barrier()
@@ -292,26 +288,30 @@ def _nvshmem_can_init(group) -> bool:
         return False
 
 
+def _nvshmem_all_ranks_ready(ready: bool, group) -> bool:
+    status = torch.tensor(int(ready), device=torch.device("cuda", torch.cuda.current_device()), dtype=torch.int32)
+    dist.all_reduce(status, op=dist.ReduceOp.MIN, group=group)
+    return bool(status.item())
+
+
 def _maybe_init_nvshmem(group) -> bool:
     global _NVSHMEM_INIT_ATTEMPTED, _NVSHMEM_INIT_OK
     if _NVSHMEM_INIT_OK:
-        return True
+        return _nvshmem_can_init(group)
     if _NVSHMEM_INIT_ATTEMPTED:
-        return False
-    _NVSHMEM_INIT_ATTEMPTED = True
-    if not _nvshmem_can_init(group):
+        raise RuntimeError("Previous NVSHMEM initialization was incomplete; restart all CP ranks before retrying.")
+    # Vote before the UID broadcast so unavailable ranks choose the same transport.
+    if not _nvshmem_all_ranks_ready(_nvshmem_can_init(group), group):
         return False
 
+    prepared = True
     try:
         current_stream = torch.cuda.current_stream()
         ns = _get_nvshmem_stream(current_stream)
         rank = dist.get_rank(group=group)
         world_size = dist.get_world_size(group=group)
         uid = _nvshmem_core.get_unique_id() if rank == 0 else None
-        uid_holder = [uid]
-        dist.broadcast_object_list(uid_holder, src=0, group=group)
         init_kwargs = {
-            "uid": uid_holder[0],
             "rank": rank,
             "nranks": world_size,
             "initializer_method": "uid",
@@ -320,19 +320,27 @@ def _maybe_init_nvshmem(group) -> bool:
             dev = _CudaDevice(torch.cuda.current_device())
             dev.set_current()
             init_kwargs["device"] = dev
-        _cp_debug_log(rank, "nvshmem_init_enter")
+    except Exception:
+        prepared = False
+    if not _nvshmem_all_ranks_ready(prepared, group):
+        return False
+
+    uid_holder = [uid]
+    dist.broadcast_object_list(uid_holder, src=0, group=group)
+    init_kwargs["uid"] = uid_holder[0]
+    _NVSHMEM_INIT_ATTEMPTED = True
+    init_error = None
+    try:
         _nvshmem_core.init(**init_kwargs)
-        _nvshmem_core.barrier_all(stream=ns)
-        current_stream.synchronize()
-        _cp_debug_log(rank, "nvshmem_init_done")
-        _NVSHMEM_INIT_OK = True
     except Exception as exc:
-        if _cp_allow_fallback():
-            warnings.warn(f"NVSHMEM init failed, fallback to NCCL all_gather path. reason: {exc}", stacklevel=2)
-        else:
-            raise RuntimeError(f"NVSHMEM init failed in strict mode: {exc}") from exc
-        _NVSHMEM_INIT_OK = False
-    return _NVSHMEM_INIT_OK
+        init_error = exc
+    # A partial initialization cannot safely fall back or enter an NVSHMEM barrier.
+    if not _nvshmem_all_ranks_ready(init_error is None, group):
+        raise RuntimeError("NVSHMEM initialization failed on at least one rank; restart all CP ranks.") from init_error
+    _nvshmem_core.barrier_all(stream=ns)
+    current_stream.synchronize()
+    _NVSHMEM_INIT_OK = True
+    return True
 
 
 def _get_nvshmem_stream(stream: torch.cuda.Stream):
@@ -876,7 +884,15 @@ def chunk_gated_delta_rule_fwd_h_pre_process_overlap(
     predecessor_only = bool((not context.is_first_rank) and pre_num_ranks == 1)
     in_capture = _is_stream_capturing()
     backend = _cp_comm_backend()
-    use_nvshmem = backend == "nvshmem" or (backend == "auto" and _nvshmem_core is not None)
+    use_nvshmem = backend == "nvshmem"
+    if use_nvshmem:
+        if in_capture:
+            if not _NVSHMEM_INIT_OK or not _nvshmem_can_init(context.group):
+                raise RuntimeError("CUDA graph capture requires NVSHMEM warmup with the global CP group.")
+        else:
+            use_nvshmem = _maybe_init_nvshmem(context.group)
+            if not use_nvshmem and not _cp_allow_fallback():
+                raise RuntimeError("NVSHMEM backend requested but initialization preflight failed (strict mode).")
     if use_nvshmem and (not in_capture) and _cp_nvshmem_nongraph_require_conn1() and _cp_device_max_connections() != 1:
         raise RuntimeError(
             "Non-graph NVSHMEM CP path requires CUDA_DEVICE_MAX_CONNECTIONS=1 for stability in this build. "
@@ -890,14 +906,9 @@ def chunk_gated_delta_rule_fwd_h_pre_process_overlap(
     if _cp_nvshmem_direct_store_conn1_only() and (not in_capture) and _cp_device_max_connections() != 1:
         direct_store_allowed = False
     if use_nvshmem and _cp_nvshmem_direct_store() and direct_store_allowed:
-        init_ok = _NVSHMEM_INIT_OK or (not in_capture and _maybe_init_nvshmem(context.group))
-        if init_ok:
-            reserved_slot, hm, reserved_epoch = _reserve_nvshmem_slot(shape=hm_shape, dtype=hm_dtype, group=context.group)
-            direct_store = True
-            _cp_debug_log(rank, f"reserve_slot_ok slot={reserved_slot} epoch={reserved_epoch} direct_store=1")
-        else:
-            hm = k.new_zeros(*hm_shape, dtype=hm_dtype)
-            _cp_debug_log(rank, "reserve_slot_init_not_ok direct_store=0")
+        reserved_slot, hm, reserved_epoch = _reserve_nvshmem_slot(shape=hm_shape, dtype=hm_dtype, group=context.group)
+        direct_store = True
+        _cp_debug_log(rank, f"reserve_slot_ok slot={reserved_slot} epoch={reserved_epoch} direct_store=1")
     else:
         hm = k.new_zeros(*hm_shape, dtype=hm_dtype)
         if use_nvshmem and _cp_nvshmem_direct_store() and (not direct_store_allowed) and (not _DIRECT_STORE_CONN_GUARD_WARNED):
@@ -1039,54 +1050,39 @@ def chunk_gated_delta_rule_fwd_h_pre_process_overlap(
             ),
         )
         if use_nvshmem:
-            if not _NVSHMEM_INIT_OK and not _maybe_init_nvshmem(context.group):
-                if backend == "nvshmem" and not _cp_allow_fallback():
-                    raise RuntimeError("NVSHMEM backend requested but initialization failed (strict mode).")
-                ag_hm_world = _get_or_create_ag_hm(hm=hm, num_rows=world_size, group=context.group)
-                work = dist.all_gather_into_tensor(ag_hm_world, hm, group=context.group, async_op=True)
-                work.wait()
-                if not context.is_first_rank:
-                    start = rank - pre_num_ranks
-                    if ag_hm.shape[0] == world_size:
-                        ag_hm.copy_(ag_hm_world, non_blocking=True)
-                    elif predecessor_only:
-                        ag_hm.copy_(ag_hm_world[start:rank, :, :, :V], non_blocking=True)
-                    else:
-                        ag_hm.copy_(ag_hm_world[start:rank], non_blocking=True)
+            if context.is_first_rank:
+                _cp_debug_log(rank, "comm_publish_only_enter")
+                _nvshmem_publish_only(
+                    hm,
+                    group=context.group,
+                    stream=comm_stream,
+                    signal_target_peers=signal_target_peers,
+                    reserved_slot=reserved_slot,
+                    reserved_epoch=reserved_epoch,
+                    input_in_symmetric=direct_store,
+                    allow_signal_mode=allow_signal_mode,
+                )
+                _cp_debug_log(rank, "comm_publish_only_done")
             else:
-                if context.is_first_rank:
-                    _cp_debug_log(rank, "comm_publish_only_enter")
-                    _nvshmem_publish_only(
-                        hm,
-                        group=context.group,
-                        stream=comm_stream,
-                        signal_target_peers=signal_target_peers,
-                        reserved_slot=reserved_slot,
-                        reserved_epoch=reserved_epoch,
-                        input_in_symmetric=direct_store,
-                        allow_signal_mode=allow_signal_mode,
-                    )
-                    _cp_debug_log(rank, "comm_publish_only_done")
-                else:
-                    fetch_peers = list(range(rank - pre_num_ranks, rank))
-                    _cp_debug_log(rank, f"comm_fetch_enter fetch_peers={fetch_peers}")
-                    _nvshmem_all_gather_into_tensor(
-                        hm,
-                        ag_hm,
-                        group=context.group,
-                        stream=comm_stream,
-                        fetch_peers=fetch_peers,
-                        signal_target_peers=signal_target_peers,
-                        reserved_slot=reserved_slot,
-                        reserved_epoch=reserved_epoch,
-                        input_in_symmetric=direct_store,
-                        allow_signal_mode=allow_signal_mode,
-                        compact_out_layout=True,
-                        fetch_last_dim=(V if predecessor_only else None),
-                        merge_remote_output=direct_remote_merge,
-                    )
-                    _cp_debug_log(rank, "comm_fetch_done")
-        elif backend in {"auto", "nccl"}:
+                fetch_peers = list(range(rank - pre_num_ranks, rank))
+                _cp_debug_log(rank, f"comm_fetch_enter fetch_peers={fetch_peers}")
+                _nvshmem_all_gather_into_tensor(
+                    hm,
+                    ag_hm,
+                    group=context.group,
+                    stream=comm_stream,
+                    fetch_peers=fetch_peers,
+                    signal_target_peers=signal_target_peers,
+                    reserved_slot=reserved_slot,
+                    reserved_epoch=reserved_epoch,
+                    input_in_symmetric=direct_store,
+                    allow_signal_mode=allow_signal_mode,
+                    compact_out_layout=True,
+                    fetch_last_dim=(V if predecessor_only else None),
+                    merge_remote_output=direct_remote_merge,
+                )
+                _cp_debug_log(rank, "comm_fetch_done")
+        elif backend in {"auto", "nccl", "nvshmem"}:
             # all_gather is collective: every rank must participate.
             gather_dst = ag_hm
             if gather_dst is None:
@@ -1168,6 +1164,7 @@ def chunk_gated_delta_rule_fwd_h_pre_process_overlap(
                     K=K,
                     V=V,
                     BK=BK,
+                    BV=32,
                     FORWARD=True,
                     INTRACARD_MODE=False,
                     NUM_SEQ_ENTRIES=0,
