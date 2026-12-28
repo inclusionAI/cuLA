@@ -97,8 +97,9 @@ def linear_attention_decode(
 
     ``stride_*`` arguments are accepted for interface parity with the Triton
     seg_la_d_kernel wrapper and ignored (contiguous tensors are required).
-    ``s_offsets`` must hold ``0 <= slot < s.shape[0] // HV``; invalid slots
-    are skipped without touching state and their ``out`` rows are unchanged.
+    ``s_offsets`` must hold ``0 <= slot < s.shape[0] // HV``; first occurrence
+    of a duplicated slot owns the state update, later duplicates are skipped
+    like invalid slots: state is untouched and their ``out`` rows are unchanged.
     """
     del stride_q, stride_k, stride_v, stride_s, stride_o
     if HEAD_DIM != _DECODE_HEAD_DIM:

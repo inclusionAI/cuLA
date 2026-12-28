@@ -91,42 +91,49 @@ class LightningSm80MtpDecodeKernel:
         row_base = v_tile_idx * cutlass.Int32(TILE_V) + warp * cutlass.Int32(ROWS_PER_GROUP)
 
         cache_idx = s_offsets[batch_idx]
+        duplicate = cutlass.Int32(0)
+        if cutlass.const_expr(not self.disable_state_update):
+            if cache_idx >= cutlass.Int32(0) and cache_idx < cutlass.Int32(self.pool_size):
+                for prev_b in cutlass.range(batch_idx, unroll=1):
+                    if s_offsets[prev_b] == cache_idx:
+                        duplicate = cutlass.Int32(1)
         if cache_idx >= cutlass.Int32(0) and cache_idx < cutlass.Int32(self.pool_size):
-            decay = cute.exp(-cutlass.Float32(decay_scales[qk_head_idx]), fastmath=False)
+            if duplicate == cutlass.Int32(0):
+                decay = cute.exp(-cutlass.Float32(decay_scales[qk_head_idx]), fastmath=False)
 
-            r_q = cute.make_rmem_tensor(cute.make_layout((VEC,), stride=(1,)), cutlass.Float32)
-            r_k = cute.make_rmem_tensor(cute.make_layout((VEC,), stride=(1,)), cutlass.Float32)
-            r_h = cute.make_rmem_tensor(cute.make_layout((ROWS_PER_GROUP, VEC), stride=(VEC, 1)), cutlass.Float32)
-            for slot in cutlass.range_constexpr(ROWS_PER_GROUP):
-                s_tile = cute.local_tile(s, (1, 1, 1, VEC), (cache_idx, value_head_idx, row_base + slot, lane))
-                cute.autovec_copy(s_tile, cute.slice_(r_h, (slot, None)))
-
-            for t in cutlass.range(self.num_tokens, unroll=1):
-                for j in cutlass.range_constexpr(VEC):
-                    r_q[j] = cutlass.Float32(q[batch_idx, t, qk_head_idx, d_base + j]) * softmax_scale
-                    r_k[j] = cutlass.Float32(k[batch_idx, t, qk_head_idx, d_base + j])
-
-                for slot in cutlass.range_constexpr(ROWS_PER_GROUP):
-                    v_val = v[batch_idx, t, value_head_idx, row_base + slot]
-                    dot = cutlass.Float32(0.0)
-                    for j in cutlass.range_constexpr(VEC):
-                        h_new = r_h[slot, j] * decay + r_k[j] * v_val
-                        r_h[slot, j] = h_new
-                        dot = dot + h_new * r_q[j]
-                    if cutlass.const_expr(self.cache_intermediate_states):
-                        flat_idx = (
-                            batch_idx * cutlass.Int32(self.num_tokens * self.value_heads)
-                            + t * cutlass.Int32(self.value_heads)
-                            + value_head_idx
-                        )
-                        inter_tile = cute.local_tile(intermediate_states, (1, 1, VEC), (flat_idx, row_base + slot, lane))
-                        cute.autovec_copy(cute.slice_(r_h, (slot, None)), inter_tile)
-                    for offset in [16, 8, 4, 2, 1]:
-                        dot = dot + cute.arch.shuffle_sync_bfly(dot, offset=offset, mask=-1, mask_and_clamp=31)
-                    if lane == cutlass.Int32(0):
-                        out[batch_idx, t, value_head_idx, row_base + slot] = dot
-
-            if cutlass.const_expr(not self.disable_state_update):
+                r_q = cute.make_rmem_tensor(cute.make_layout((VEC,), stride=(1,)), cutlass.Float32)
+                r_k = cute.make_rmem_tensor(cute.make_layout((VEC,), stride=(1,)), cutlass.Float32)
+                r_h = cute.make_rmem_tensor(cute.make_layout((ROWS_PER_GROUP, VEC), stride=(VEC, 1)), cutlass.Float32)
                 for slot in cutlass.range_constexpr(ROWS_PER_GROUP):
                     s_tile = cute.local_tile(s, (1, 1, 1, VEC), (cache_idx, value_head_idx, row_base + slot, lane))
-                    cute.autovec_copy(cute.slice_(r_h, (slot, None)), s_tile)
+                    cute.autovec_copy(s_tile, cute.slice_(r_h, (slot, None)))
+
+                for t in cutlass.range(self.num_tokens, unroll=1):
+                    for j in cutlass.range_constexpr(VEC):
+                        r_q[j] = cutlass.Float32(q[batch_idx, t, qk_head_idx, d_base + j]) * softmax_scale
+                        r_k[j] = cutlass.Float32(k[batch_idx, t, qk_head_idx, d_base + j])
+
+                    for slot in cutlass.range_constexpr(ROWS_PER_GROUP):
+                        v_val = v[batch_idx, t, value_head_idx, row_base + slot]
+                        dot = cutlass.Float32(0.0)
+                        for j in cutlass.range_constexpr(VEC):
+                            h_new = r_h[slot, j] * decay + r_k[j] * v_val
+                            r_h[slot, j] = h_new
+                            dot = dot + h_new * r_q[j]
+                        if cutlass.const_expr(self.cache_intermediate_states):
+                            flat_idx = (
+                                batch_idx * cutlass.Int32(self.num_tokens * self.value_heads)
+                                + t * cutlass.Int32(self.value_heads)
+                                + value_head_idx
+                            )
+                            inter_tile = cute.local_tile(intermediate_states, (1, 1, VEC), (flat_idx, row_base + slot, lane))
+                            cute.autovec_copy(cute.slice_(r_h, (slot, None)), inter_tile)
+                        for offset in [16, 8, 4, 2, 1]:
+                            dot = dot + cute.arch.shuffle_sync_bfly(dot, offset=offset, mask=-1, mask_and_clamp=31)
+                        if lane == cutlass.Int32(0):
+                            out[batch_idx, t, value_head_idx, row_base + slot] = dot
+
+                if cutlass.const_expr(not self.disable_state_update):
+                    for slot in cutlass.range_constexpr(ROWS_PER_GROUP):
+                        s_tile = cute.local_tile(s, (1, 1, 1, VEC), (cache_idx, value_head_idx, row_base + slot, lane))
+                        cute.autovec_copy(cute.slice_(r_h, (slot, None)), s_tile)

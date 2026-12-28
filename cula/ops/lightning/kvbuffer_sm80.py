@@ -87,7 +87,13 @@ def _verify_compiled(batch: int, num_tokens: int, qk_heads: int, value_heads: in
 def linear_attention_verify_kvbuffer_sm80(
     q, k, v, s, out, decay_scales, h0_indices, softmax_scale, T, k_buf=None, v_buf=None
 ) -> None:
-    """SM80 verify. Invalid ``h0_indices`` slots are skipped (out/cache untouched)."""
+    """SM80 verify. Invalid ``h0_indices`` slots are skipped (out/cache untouched).
+
+    ``s`` is read-only, so duplicate slots are allowed when KV writes are
+    disabled. With KV writes enabled, the first batch referencing a slot owns
+    the ``k_buf``/``v_buf`` write; later duplicates skip cache writes but still
+    compute their output.
+    """
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4:
         raise ValueError("q, k, and v must be rank-4 tensors")
     B, T_q, H, K = q.shape
@@ -216,7 +222,9 @@ def _update_compiled(batch: int, num_tokens: int, qk_heads: int, value_heads: in
 
 
 def linear_attention_state_update_kvbuffer_sm80(k_buf, v_buf, s, decay_scales, h0_indices, accepted_len, T) -> None:
-    """SM80 state update. Invalid slots or accepted lengths outside ``[0, T]`` are skipped."""
+    """SM80 state update. Invalid slots, accepted lengths outside ``[0, T]``,
+    and later duplicate writers of a slot are skipped; the first occurrence owns
+    the update."""
     if k_buf.ndim != 4 or v_buf.ndim != 4 or s.ndim != 4 or h0_indices.ndim != 1 or accepted_len.ndim != 1:
         raise ValueError("k_buf/v_buf/s must be rank-4 and h0_indices/accepted_len rank-1")
     pool, T_k, H, K = k_buf.shape

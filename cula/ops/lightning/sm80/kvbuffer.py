@@ -81,15 +81,24 @@ class LightningSm80VerifyKvbufferKernel:
                 cute.autovec_copy(s_tile, cute.slice_(r_h, (slot, None)))
 
             if cutlass.const_expr(self.write_kv):
-                # Copy original k/v before the loop writes out (out may alias v).
-                if v_tile_idx == cutlass.Int32(0):
-                    if value_head_idx % cutlass.Int32(self.group_size) == cutlass.Int32(0):
+                # Later duplicate writers skip cache writes; out is still
+                # computed from the read-only state shared by all batches.
+                duplicate = cutlass.Int32(0)
+                for prev_b in cutlass.range(batch_idx, unroll=1):
+                    if h0_indices[prev_b] == h0:
+                        duplicate = cutlass.Int32(1)
+                if duplicate == cutlass.Int32(0):
+                    # Copy original k/v before the loop writes out (out may alias v).
+                    if v_tile_idx == cutlass.Int32(0):
+                        if value_head_idx % cutlass.Int32(self.group_size) == cutlass.Int32(0):
+                            for t in cutlass.range(self.num_tokens, unroll=1):
+                                k_buf[h0, t, qk_head_idx, tidx] = k[batch_idx, t, qk_head_idx, tidx]
+                    if lane == cutlass.Int32(0):
                         for t in cutlass.range(self.num_tokens, unroll=1):
-                            k_buf[h0, t, qk_head_idx, tidx] = k[batch_idx, t, qk_head_idx, tidx]
-                if lane == cutlass.Int32(0):
-                    for t in cutlass.range(self.num_tokens, unroll=1):
-                        for slot in cutlass.range_constexpr(ROWS_PER_WARP):
-                            v_buf[h0, t, value_head_idx, row_base + slot] = v[batch_idx, t, value_head_idx, row_base + slot]
+                            for slot in cutlass.range_constexpr(ROWS_PER_WARP):
+                                v_buf[h0, t, value_head_idx, row_base + slot] = v[
+                                    batch_idx, t, value_head_idx, row_base + slot
+                                ]
 
             for t in cutlass.range(self.num_tokens, unroll=1):
                 for j in cutlass.range_constexpr(VEC):
@@ -175,39 +184,45 @@ class LightningSm80StateUpdateKvbufferKernel:
 
         h0 = h0_indices[batch_idx]
         accepted = accepted_len[batch_idx]
+        duplicate = cutlass.Int32(0)
         if h0 >= cutlass.Int32(0) and h0 < cutlass.Int32(self.pool_size):
-            if accepted > cutlass.Int32(0) and accepted <= cutlass.Int32(self.num_tokens):
-                if cutlass.const_expr(self.fused):
-                    decay = cute.exp(-cutlass.Float32(decay_scales[layer_idx, qk_head_idx]), fastmath=False)
-                else:
-                    decay = cute.exp(-cutlass.Float32(decay_scales[qk_head_idx]), fastmath=False)
-                r_k = cute.make_rmem_tensor(cute.make_layout((VEC,), stride=(1,)), cutlass.Float32)
-                r_h = cute.make_rmem_tensor(cute.make_layout((ROWS_PER_WARP, VEC), stride=(VEC, 1)), cutlass.Float32)
-                if cutlass.const_expr(self.fused):
-                    for slot in cutlass.range_constexpr(ROWS_PER_WARP):
-                        for j in cutlass.range_constexpr(VEC):
-                            r_h[slot, j] = s[layer_idx, h0, value_head_idx, row_base + slot, d_base + j]
-                    for i_t in cutlass.range(accepted, unroll=1):
-                        for j in cutlass.range_constexpr(VEC):
-                            r_k[j] = cutlass.Float32(k_buf[layer_idx, h0, i_t, qk_head_idx, d_base + j])
+            for prev_b in cutlass.range(batch_idx, unroll=1):
+                if h0_indices[prev_b] == h0:
+                    duplicate = cutlass.Int32(1)
+        if h0 >= cutlass.Int32(0) and h0 < cutlass.Int32(self.pool_size):
+            if duplicate == cutlass.Int32(0):
+                if accepted > cutlass.Int32(0) and accepted <= cutlass.Int32(self.num_tokens):
+                    if cutlass.const_expr(self.fused):
+                        decay = cute.exp(-cutlass.Float32(decay_scales[layer_idx, qk_head_idx]), fastmath=False)
+                    else:
+                        decay = cute.exp(-cutlass.Float32(decay_scales[qk_head_idx]), fastmath=False)
+                    r_k = cute.make_rmem_tensor(cute.make_layout((VEC,), stride=(1,)), cutlass.Float32)
+                    r_h = cute.make_rmem_tensor(cute.make_layout((ROWS_PER_WARP, VEC), stride=(VEC, 1)), cutlass.Float32)
+                    if cutlass.const_expr(self.fused):
                         for slot in cutlass.range_constexpr(ROWS_PER_WARP):
-                            v_val = v_buf[layer_idx, h0, i_t, value_head_idx, row_base + slot]
                             for j in cutlass.range_constexpr(VEC):
-                                r_h[slot, j] = r_h[slot, j] * decay + r_k[j] * v_val
-                    for slot in cutlass.range_constexpr(ROWS_PER_WARP):
-                        for j in cutlass.range_constexpr(VEC):
-                            s[layer_idx, h0, value_head_idx, row_base + slot, d_base + j] = r_h[slot, j]
-                else:
-                    for slot in cutlass.range_constexpr(ROWS_PER_WARP):
-                        for j in cutlass.range_constexpr(VEC):
-                            r_h[slot, j] = s[h0, value_head_idx, row_base + slot, d_base + j]
-                    for i_t in cutlass.range(accepted, unroll=1):
-                        for j in cutlass.range_constexpr(VEC):
-                            r_k[j] = cutlass.Float32(k_buf[h0, i_t, qk_head_idx, d_base + j])
+                                r_h[slot, j] = s[layer_idx, h0, value_head_idx, row_base + slot, d_base + j]
+                        for i_t in cutlass.range(accepted, unroll=1):
+                            for j in cutlass.range_constexpr(VEC):
+                                r_k[j] = cutlass.Float32(k_buf[layer_idx, h0, i_t, qk_head_idx, d_base + j])
+                            for slot in cutlass.range_constexpr(ROWS_PER_WARP):
+                                v_val = v_buf[layer_idx, h0, i_t, value_head_idx, row_base + slot]
+                                for j in cutlass.range_constexpr(VEC):
+                                    r_h[slot, j] = r_h[slot, j] * decay + r_k[j] * v_val
                         for slot in cutlass.range_constexpr(ROWS_PER_WARP):
-                            v_val = v_buf[h0, i_t, value_head_idx, row_base + slot]
                             for j in cutlass.range_constexpr(VEC):
-                                r_h[slot, j] = r_h[slot, j] * decay + r_k[j] * v_val
-                    for slot in cutlass.range_constexpr(ROWS_PER_WARP):
-                        for j in cutlass.range_constexpr(VEC):
-                            s[h0, value_head_idx, row_base + slot, d_base + j] = r_h[slot, j]
+                                s[layer_idx, h0, value_head_idx, row_base + slot, d_base + j] = r_h[slot, j]
+                    else:
+                        for slot in cutlass.range_constexpr(ROWS_PER_WARP):
+                            for j in cutlass.range_constexpr(VEC):
+                                r_h[slot, j] = s[h0, value_head_idx, row_base + slot, d_base + j]
+                        for i_t in cutlass.range(accepted, unroll=1):
+                            for j in cutlass.range_constexpr(VEC):
+                                r_k[j] = cutlass.Float32(k_buf[h0, i_t, qk_head_idx, d_base + j])
+                            for slot in cutlass.range_constexpr(ROWS_PER_WARP):
+                                v_val = v_buf[h0, i_t, value_head_idx, row_base + slot]
+                                for j in cutlass.range_constexpr(VEC):
+                                    r_h[slot, j] = r_h[slot, j] * decay + r_k[j] * v_val
+                        for slot in cutlass.range_constexpr(ROWS_PER_WARP):
+                            for j in cutlass.range_constexpr(VEC):
+                                s[h0, value_head_idx, row_base + slot, d_base + j] = r_h[slot, j]

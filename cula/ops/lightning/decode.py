@@ -46,7 +46,7 @@ from cutlass.cute.nvgpu import cpasync
 from cutlass.cute.runtime import make_fake_tensor
 
 from cula._device import get_device_sm
-from cula.ops.lightning._alias import _check_alignment
+from cula.ops.lightning._alias import _check_alignment, _is_exact_inplace_view
 from cula.utils import USE_FAST_MATH
 
 # ============================================================================
@@ -110,7 +110,12 @@ def la_decode_kernel_small_batch_pretranspose(
     i_h = i_hv // (HV // H)
 
     pool_slot = h0_indices[i_n]
+    duplicate = cutlass.Int32(0)
     if pool_slot >= cutlass.Int32(0) and pool_slot < pool_size:
+        for prev_b in cutlass.range(i_n, unroll=1):
+            if h0_indices[prev_b] == pool_slot:
+                duplicate = cutlass.Int32(1)
+    if duplicate == cutlass.Int32(0) and pool_slot >= cutlass.Int32(0) and pool_slot < pool_size:
         smem = cutlass.utils.SmemAllocator()
 
         # ===================================================================
@@ -277,7 +282,12 @@ def la_decode_kernel_big_batch_pretranspose(
     i_h = i_hv // (HV // H)
 
     pool_slot = h0_indices[i_n]
+    duplicate = cutlass.Int32(0)
     if pool_slot >= cutlass.Int32(0) and pool_slot < pool_size:
+        for prev_b in cutlass.range(i_n, unroll=1):
+            if h0_indices[prev_b] == pool_slot:
+                duplicate = cutlass.Int32(1)
+    if duplicate == cutlass.Int32(0) and pool_slot >= cutlass.Int32(0) and pool_slot < pool_size:
         smem = cutlass.utils.SmemAllocator()
 
         # ===================================================================
@@ -636,13 +646,6 @@ def _strided_tensor_overlaps_range(t: torch.Tensor, out_lo: int, out_hi: int) ->
         return False
     # Conservative fallback for arbitrary non-contiguous layouts whose bounding box overlaps out.
     return True
-
-
-def _is_exact_inplace_view(out: torch.Tensor, other: torch.Tensor) -> bool:
-    """True iff `out` and `other` map every logical index to the exact same element."""
-    if out.data_ptr() != other.data_ptr() or out.dtype != other.dtype or out.shape != other.shape:
-        return False
-    return all(out.stride(d) == other.stride(d) for d in range(out.ndim) if out.shape[d] > 1)
 
 
 def _validate_no_unsafe_output_overlap(

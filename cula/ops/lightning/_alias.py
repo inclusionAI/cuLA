@@ -46,10 +46,15 @@ def _check_alignment(tensors) -> None:
             raise ValueError(f"{name} data pointer must be 16-byte aligned")
 
 
+def _is_exact_inplace_view(out: torch.Tensor, other: torch.Tensor) -> bool:
+    """True iff ``out`` and ``other`` map every logical index to the same element."""
+    if out.data_ptr() != other.data_ptr() or out.dtype != other.dtype or out.shape != other.shape:
+        return False
+    return all(out.stride(d) == other.stride(d) for d in range(out.ndim) if out.shape[d] > 1)
+
+
 def _check_out_v_alias(out: torch.Tensor, v: torch.Tensor) -> None:
-    if _overlaps(out, v) and not (
-        out.data_ptr() == v.data_ptr() and out.shape == v.shape and out.stride() == v.stride() and out.dtype == v.dtype
-    ):
+    if _overlaps(out, v) and not _is_exact_inplace_view(out, v):
         raise ValueError("out must not overlap v unless it aliases v exactly (in-place update)")
 
 

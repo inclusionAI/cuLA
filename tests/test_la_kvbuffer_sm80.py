@@ -505,3 +505,72 @@ def test_sm80_kvbuffer_rejects_malformed_ranks() -> None:
         linear_attention_state_update_kvbuffer_sm80(bad, bad, bad, torch.zeros(1), idx, idx, 3)
     with pytest.raises(ValueError, match="rank-5"):
         linear_attention_state_update_kvbuffer_fused_sm80(bad, bad, bad, torch.zeros(1), idx, idx, 3)
+
+
+def test_sm80_verify_duplicate_offsets_first_writer_wins_and_readonly_sharing() -> None:
+    B, T, H, HV, pool = 2, 2, 1, 1, 2
+    scale = D**-0.5
+    decay = torch.full((H,), 0.2, device="cuda", dtype=torch.float32)
+    q, k, v, state = _inputs(B, T, H, HV, seed=60)
+    s_cute = state.permute(0, 1, 3, 2).contiguous().clone()
+    h0 = torch.tensor([0, 0], device="cuda", dtype=torch.int32)
+    sentinel = 123.0
+    out = torch.full((B, T, HV, D), sentinel, device="cuda", dtype=torch.float32)
+    k_buf = torch.full((pool, T, H, D), sentinel, device="cuda", dtype=torch.float32)
+    v_buf = torch.full((pool, T, HV, D), sentinel, device="cuda", dtype=torch.float32)
+    linear_attention_verify_kvbuffer(q, k, v, s_cute, out, decay, h0, scale, T, k_buf=k_buf, v_buf=v_buf)
+    assert torch.equal(k_buf[0], k[0]) and torch.equal(v_buf[0], v[0])
+    assert torch.all(k_buf[1] == sentinel) and torch.all(v_buf[1] == sentinel)
+    ref0 = _ref_mtp(q[:1], k[:1], v[:1], state[:1], decay, scale, T)
+    ref1 = _ref_mtp(q[1:], k[1:], v[1:], state[:1], decay, scale, T)
+    assert _rel(out[:1], ref0) < 0.01 and _rel(out[1:], ref1) < 0.01
+
+    out_ro = torch.zeros(B, T, HV, D, device="cuda", dtype=torch.float32)
+    linear_attention_verify_kvbuffer(q, k, v, s_cute, out_ro, decay, h0, scale, T)
+    assert _rel(out_ro[:1], ref0) < 0.01 and _rel(out_ro[1:], ref1) < 0.01
+
+
+def test_sm80_state_update_duplicate_offsets_first_writer_wins() -> None:
+    B, T, H, HV = 2, 2, 1, 2
+    decay = torch.full((H,), 0.2, device="cuda", dtype=torch.float32)
+    _, k, v, state = _inputs(B, T, H, HV, seed=61)
+    h0 = torch.tensor([0, 0], device="cuda", dtype=torch.int32)
+    accepted = torch.tensor([1, 2], device="cuda", dtype=torch.int32)
+    s = state.permute(0, 1, 3, 2).contiguous().clone()
+    neighbor = s[1].clone()
+    decay_hv = torch.exp(-decay).repeat_interleave(HV // H).view(HV, 1, 1)
+    k0 = k[0, 0].repeat_interleave(HV // H, dim=0).unsqueeze(-1)
+    v0 = v[0, 0].unsqueeze(-2)
+    expected0 = (state[0] * decay_hv + k0 * v0).transpose(-1, -2)
+    linear_attention_state_update_kvbuffer(k, v, s, decay, h0, accepted, T)
+    torch.testing.assert_close(s[0], expected0, atol=1e-6, rtol=1e-5)
+    assert torch.equal(s[1], neighbor)
+
+
+def test_sm80_kvbuffer_graph_replay_changes_unique_offsets_to_duplicates() -> None:
+    B, T, H, HV, pool = 2, 2, 1, 1, 2
+    scale = D**-0.5
+    decay = torch.full((H,), 0.2, device="cuda", dtype=torch.float32)
+    q, k, v, state = _inputs(B, T, H, HV, seed=62)
+    initial = state.permute(0, 1, 3, 2).contiguous()
+    s = initial.clone()
+    out = torch.zeros(B, T, HV, D, device="cuda", dtype=torch.float32)
+    h0 = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
+    sentinel = 123.0
+    k_buf = torch.full((pool, T, H, D), sentinel, device="cuda", dtype=torch.float32)
+    v_buf = torch.full((pool, T, HV, D), sentinel, device="cuda", dtype=torch.float32)
+    linear_attention_verify_kvbuffer(q, k, v, s, out, decay, h0, scale, T, k_buf=k_buf, v_buf=v_buf)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        linear_attention_verify_kvbuffer(q, k, v, s, out, decay, h0, scale, T, k_buf=k_buf, v_buf=v_buf)
+    s.copy_(initial)
+    out.zero_()
+    k_buf.fill_(sentinel)
+    v_buf.fill_(sentinel)
+    h0.copy_(torch.tensor([0, 0], device="cuda", dtype=torch.int32))
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(k_buf[0], k[0]) and torch.equal(v_buf[0], v[0])
+    assert torch.all(k_buf[1] == sentinel) and torch.all(v_buf[1] == sentinel)
+    assert torch.any(out != 0)

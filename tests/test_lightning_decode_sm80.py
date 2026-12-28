@@ -260,6 +260,50 @@ def test_sm80_decode_skips_invalid_pool_offsets(layout: str, batch: int) -> None
     assert not torch.equal(state_pool[0], pool_before[0])
 
 
+@pytest.mark.parametrize("layout", ["contiguous_bf16", "packed_bf16", "fp32"])
+def test_sm80_decode_duplicate_offsets_all_layouts(layout: str) -> None:
+    B, H = 2, 4
+    scale = D**-0.5
+    decay = 0.5 * torch.arange(H, device="cuda", dtype=torch.float32) / H
+    q, k, v, state = _make_inputs(B, H, seed=22)
+    if layout == "packed_bf16":
+        q, k, v = torch.stack((q, k, v), dim=1).unbind(1)
+    elif layout == "fp32":
+        q, k, v = q.float(), k.float(), v.float()
+    dtype = q.dtype
+    slots = 2
+    sentinel = 7.0
+    state_pool = torch.full((slots, H, D, D), sentinel, device="cuda", dtype=torch.float32)
+    state_pool[0] = state[0].transpose(-1, -2)
+    neighbor = state_pool[1].clone()
+    out = torch.full((B, H, D), 3.0, device="cuda", dtype=dtype)
+    offsets = torch.tensor([0, 0], device="cuda", dtype=torch.int32)
+    linear_attention_decode(
+        q,
+        k,
+        v,
+        state_pool.reshape(slots * H, D, D),
+        out,
+        softmax_scale=scale,
+        stride_q=0,
+        stride_k=0,
+        stride_v=0,
+        stride_s=0,
+        stride_o=0,
+        s_offsets=offsets,
+        decay_scales=decay,
+        HEAD_DIM=D,
+        K_SPLIT_DIM=D,
+        V_SPLIT_DIM=D,
+    )
+    torch.cuda.synchronize()
+    ref_o, ref_s = _torch_la_decode_ref(q[:1], k[:1], v[:1], state[:1], decay, scale)
+    assert torch.all(out[1] == 3.0)
+    torch.testing.assert_close(out[:1].float(), ref_o.float(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(state_pool[0].transpose(-1, -2)[None], ref_s, atol=2e-3, rtol=2e-2)
+    assert torch.equal(state_pool[1], neighbor)
+
+
 @pytest.mark.parametrize("alias", ["shifted", "exact"])
 def test_sm80_decode_out_v_overlap_guard(alias: str) -> None:
     B, H = 2, 8
@@ -615,3 +659,85 @@ def test_sm80_decode_rejects_unaligned_tensor_bases() -> None:
             D,
             D,
         )
+
+
+def test_sm80_decode_duplicate_offsets_first_writer_wins() -> None:
+    B, H = 2, 4
+    scale = D**-0.5
+    decay = 0.5 * torch.arange(H, device="cuda", dtype=torch.float32) / H
+    q, k, v, state = _make_inputs(B, H, seed=51)
+    pool = torch.zeros(2, H, D, D, device="cuda", dtype=torch.float32)
+    pool[0] = state[0].transpose(-1, -2)
+    neighbor = state[1].transpose(-1, -2).clone()
+    pool[1].copy_(neighbor)
+    offsets = torch.tensor([0, 0], device="cuda", dtype=torch.int32)
+    out = torch.full((B, H, D), 123.0, device="cuda", dtype=torch.bfloat16)
+    linear_attention_decode(q, k, v, pool.reshape(2 * H, D, D), out, scale, 0, 0, 0, 0, 0, offsets, decay, D, D, D)
+    ref_o, ref_s = _torch_la_decode_ref(q[:1], k[:1], v[:1], state[:1], decay, scale)
+    assert torch.all(out[1] == 123.0)
+    torch.testing.assert_close(out[:1].float(), ref_o.float(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(pool[0].transpose(-1, -2)[None], ref_s, atol=2e-3, rtol=2e-2)
+    assert torch.equal(pool[1], neighbor)
+
+
+def test_sm80_decode_graph_replay_changes_unique_offsets_to_duplicates() -> None:
+    B, H = 2, 4
+    scale = D**-0.5
+    decay = 0.5 * torch.arange(H, device="cuda", dtype=torch.float32) / H
+    q, k, v, state = _make_inputs(B, H, seed=52)
+    initial = state.transpose(-1, -2).contiguous()
+    pool = initial.clone()
+    out_buf = torch.full((B, H, D), 123.0, device="cuda", dtype=torch.bfloat16)
+    offsets = torch.tensor([0, 1], device="cuda", dtype=torch.int32)
+    linear_attention_decode(q, k, v, pool.reshape(B * H, D, D), out_buf, scale, 0, 0, 0, 0, 0, offsets, decay, D, D, D)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        linear_attention_decode(q, k, v, pool.reshape(B * H, D, D), out_buf, scale, 0, 0, 0, 0, 0, offsets, decay, D, D, D)
+    pool.copy_(initial)
+    out_buf.fill_(123.0)
+    offsets.copy_(torch.tensor([0, 0], device="cuda", dtype=torch.int32))
+    graph.replay()
+    torch.cuda.synchronize()
+    ref_o, ref_s = _torch_la_decode_ref(q[:1], k[:1], v[:1], state[:1], decay, scale)
+    assert torch.all(out_buf[1] == 123.0)
+    torch.testing.assert_close(out_buf[:1].float(), ref_o.float(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(pool[0].transpose(-1, -2)[None], ref_s, atol=2e-3, rtol=2e-2)
+    assert torch.equal(pool[1], initial[1])
+
+
+def test_sm80_decode_accepts_exact_inplace_view_with_singleton_stride_diff() -> None:
+    B, H = 1, 1
+    scale = D**-0.5
+    decay = torch.tensor([0.2], device="cuda", dtype=torch.float32)
+    g = torch.Generator(device="cuda").manual_seed(53)
+    q = torch.randn(B, H, D, device="cuda", dtype=torch.bfloat16, generator=g)
+    k = torch.randn(B, H, D, device="cuda", dtype=torch.bfloat16, generator=g)
+    base = torch.randn(2, H, D, device="cuda", dtype=torch.bfloat16, generator=g)
+    v = base[::2]
+    v_orig = v.clone()
+    out = v.as_strided(v.shape, (H * D, D, 1))
+    assert v.stride() != out.stride()
+    state_in = torch.randn(B, H, D, D, device="cuda", dtype=torch.float32, generator=g) * 0.01
+    pool = state_in.transpose(-1, -2).contiguous()
+    linear_attention_decode(
+        q,
+        k,
+        v,
+        pool.reshape(H, D, D),
+        out,
+        scale,
+        0,
+        0,
+        0,
+        0,
+        0,
+        torch.zeros(1, dtype=torch.int32, device="cuda"),
+        decay,
+        D,
+        D,
+        D,
+    )
+    ref_o, ref_s = _torch_la_decode_ref(q, k, v_orig, state_in, decay, scale)
+    torch.testing.assert_close(out.float(), ref_o.float(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(pool.transpose(-1, -2), ref_s, atol=2e-3, rtol=2e-2)

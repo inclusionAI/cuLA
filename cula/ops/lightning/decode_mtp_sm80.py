@@ -112,6 +112,10 @@ def linear_attention_decode_mtp(
 
     Slots outside ``[0, s.shape[0])`` are skipped: state and intermediate
     entries are not written, and the corresponding output rows stay unchanged.
+    With state updates enabled, the first batch referencing a duplicated slot
+    owns its update; later duplicates are skipped. With
+    ``disable_state_update=True`` the state is read-only, so slot sharing is
+    allowed for all batches.
     """
     del is_varlen  # reserved for API parity with the SM90+ wrapper
     if q.ndim != 4 or k.ndim != 4 or v.ndim != 4 or out.ndim != 4:
