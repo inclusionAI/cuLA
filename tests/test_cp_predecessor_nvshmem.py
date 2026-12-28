@@ -79,3 +79,46 @@ def test_nvshmem_predecessor_handoff_matches_fla_forward_and_backward(world_size
     )
     assert completed.returncode == 0, completed.stderr[-4000:]
     assert _json_payload(completed.stdout)["passed"]
+
+
+@pytest.mark.skipif(
+    os.getenv("CULA_RUN_NVSHMEM_TESTS") != "1",
+    reason="Set CULA_RUN_NVSHMEM_TESTS=1 to run the NVSHMEM protocol regressions",
+)
+@pytest.mark.parametrize(
+    ("world_size", "entry", "mode"),
+    [
+        (2, "check_cp_nvshmem_protocol.py", "ready"),
+        (4, "check_cp_nvshmem_protocol.py", "fused"),
+        (2, "check_cp_nvshmem_fallback.py", "fallback"),
+    ],
+)
+def test_nvshmem_protocol_regressions(world_size, entry, mode):
+    pytest.importorskip("nvshmem.core")
+    if torch.cuda.device_count() < world_size:
+        pytest.skip(f"{world_size} GPUs are required")
+    env = os.environ.copy()
+    env.update(
+        CUDA_DEVICE_MAX_CONNECTIONS="1",
+        NVSHMEM_DISABLE_CUDA_VMM="1",
+        NVSHMEM_SYMMETRIC_SIZE="256M",
+        NVSHMEM_IB_ENABLE="0",
+        PROTOCOL_MODE=mode,
+    )
+    completed = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "torch.distributed.run",
+            "--standalone",
+            f"--nproc-per-node={world_size}",
+            f"benchmarks/{entry}",
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert completed.returncode == 0, completed.stderr[-4000:]
+    assert _json_payload(completed.stdout)["passed"]
