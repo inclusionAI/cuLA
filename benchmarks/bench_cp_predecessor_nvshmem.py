@@ -6,8 +6,7 @@ import statistics
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
-from cula._vendor.fla.ops.cp import build_cp_context
-from cula._vendor.fla.ops.kda import chunk_kda as fla_chunk_kda
+from cula._vendor.fla.ops.cp.context import build_cp_context
 
 from cula.kda import chunk_kda as cula_chunk_kda
 
@@ -50,7 +49,10 @@ def run(args: argparse.Namespace) -> dict:
     os.environ["CULA_CP_COMM_BACKEND"] = args.backend
     os.environ["CULA_CP_OVERLAP"] = "1" if args.backend == "nvshmem" else "0"
     os.environ.setdefault("CULA_CP_NVSHMEM_READY_WAIT", "1")
-    implementation = fla_chunk_kda if args.backend == "fla_full" else cula_chunk_kda
+    if args.backend == "fla_full":
+        from fla.ops.kda import chunk_kda as implementation
+    else:
+        implementation = cula_chunk_kda
     safe_gate = args.backend != "fla_full"
 
     def step() -> None:
