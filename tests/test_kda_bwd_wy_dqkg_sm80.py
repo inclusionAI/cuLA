@@ -300,6 +300,10 @@ def test_sm80_bwd_wy_dqkg_rejects_bad_chunk_maps():
     with pytest.raises(ValueError, match="duplicate"):
         chunk_kda_bwd_wy_dqkg_fused(**bad)
     bad = dict(inputs128)
+    bad["chunk_indices"] = torch.tensor([[0, 1], [0, 0]], dtype=torch.int32, device="cuda")
+    with pytest.raises(ValueError, match="canonical"):
+        chunk_kda_bwd_wy_dqkg_fused(**bad)
+    bad = dict(inputs128)
     bad["chunk_indices"] = torch.tensor([[0, 0]], dtype=torch.int32, device="cuda")
     bad["h"] = inputs128["h"][:, :1]
     bad["dh"] = inputs128["dh"][:, :1]
@@ -362,10 +366,29 @@ def test_sm80_bwd_wy_dqkg_mutated_public_cached_metadata_does_not_affect_generat
     dev = inputs["q"].device
     cu = prepare_uniform_cu_seqlens(1, 128, dev, torch.int32)
     ci = prepare_chunk_indices(cu, 64)
-    ci_clean = ci.clone()
+    cu_clean, ci_clean = cu.clone(), ci.clone()
     try:
+        cu[1] = 999
         ci[1].copy_(ci[0])
         got = chunk_kda_bwd_wy_dqkg_fused(**inputs)
+        for got_tensor, clean_tensor in zip(got, clean, strict=True):
+            torch.testing.assert_close(got_tensor, clean_tensor, atol=0.0, rtol=0.0)
+    finally:
+        ci.copy_(ci_clean)
+        cu.copy_(cu_clean)
+
+
+def test_sm80_bwd_wy_dqkg_cu_only_generated_map_ignores_public_chunk_cache():
+    from cula.ops.kda.index import prepare_chunk_indices
+
+    cu = torch.tensor([0, 64, 128], dtype=torch.int32, device="cuda")
+    inputs, _, _ = _inputs(1, 128, 1, 1, cu_seqlens=cu, seed=23)
+    clean = chunk_kda_bwd_wy_dqkg_fused(**inputs, scale=1.0, cu_seqlens=cu)
+    ci = prepare_chunk_indices(cu, 64)
+    ci_clean = ci.clone()
+    try:
+        ci.copy_(ci.flip(0))
+        got = chunk_kda_bwd_wy_dqkg_fused(**inputs, scale=1.0, cu_seqlens=cu)
         for got_tensor, clean_tensor in zip(got, clean, strict=True):
             torch.testing.assert_close(got_tensor, clean_tensor, atol=0.0, rtol=0.0)
     finally:

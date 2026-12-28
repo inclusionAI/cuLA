@@ -495,6 +495,18 @@ def _validated_cu_seqlens(cu_seqlens: torch.Tensor, total_t: int) -> list[int]:
     return cu_values
 
 
+def _build_packed_chunk_indices(cu_values: list[int], chunk_size: int, device: torch.device) -> torch.Tensor:
+    """Build a private canonical chunk map; never reads the shared metadata cache."""
+    rows = [
+        (batch, tile)
+        for batch, (start, end) in enumerate(zip(cu_values, cu_values[1:]))
+        for tile in range((end - start + chunk_size - 1) // chunk_size)
+    ]
+    if not rows:
+        raise ValueError("chunk_indices must contain at least one chunk")
+    return torch.tensor(rows, dtype=torch.int32, device=device).contiguous()
+
+
 def _validate_chunk_map(
     cu_seqlens: torch.Tensor,
     chunk_indices: torch.Tensor,
@@ -520,6 +532,13 @@ def _validate_chunk_map(
         raise ValueError("chunk_indices tile ids must be within each sequence's chunk range")
     if torch.unique(torch.stack((batch, tile), dim=1), dim=0).shape[0] != total_nt:
         raise ValueError("chunk_indices must not contain duplicate (batch, tile) entries")
+    expected_rows = [
+        (b, t)
+        for b, (start, end) in enumerate(zip(cu_values, cu_values[1:]))
+        for t in range((end - start + chunk_size - 1) // chunk_size)
+    ]
+    if list(zip(batch.tolist(), tile.tolist())) != expected_rows:
+        raise ValueError("chunk_indices must be in canonical (batch, tile) order")
 
 
 _UNIFORM_METADATA_CACHE: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
@@ -639,8 +658,6 @@ def chunk_kda_bwd_wy_dqkg_fused(
     chunk_indices: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """SM80 fused WY dq+kg KDA backward wrapper (FLA-compatible)."""
-    from cula.ops.kda.index import prepare_chunk_indices
-
     if chunk_size != 64:
         raise ValueError(f"SM80 bwd_wy_dqkg requires chunk_size=64, got {chunk_size}")
     if not isinstance(q, torch.Tensor) or q.ndim != 4:
@@ -726,8 +743,8 @@ def chunk_kda_bwd_wy_dqkg_fused(
         if cu_seqlens_generated:
             chunk_indices = uniform_chunk_indices
         else:
-            _validated_cu_seqlens(cu_seqlens, T_total)
-            chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
+            cu_values = _validated_cu_seqlens(cu_seqlens, T_total)
+            chunk_indices = _build_packed_chunk_indices(cu_values, chunk_size, device)
     if not isinstance(chunk_indices, torch.Tensor):
         raise TypeError("chunk_indices must be a tensor")
     if chunk_indices.ndim != 2 or chunk_indices.shape[1] != 2 or chunk_indices.dtype != torch.int32:

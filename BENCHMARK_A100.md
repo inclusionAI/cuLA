@@ -102,11 +102,11 @@ WGMMA/TMA on SM80).
 
 ### Validation
 
-- A100-40GB pytest: `tests/test_kda_bwd_wy_dqkg_sm80.py` `15 passed` (fixed, GVA, ragged
+- A100-40GB pytest: `tests/test_kda_bwd_wy_dqkg_sm80.py` `19 passed` (fixed, GVA, ragged
   varlen, partial chunks, zero-length packed sequences, beta BF16/FP32, malformed
-  `cu_seqlens`/`chunk_indices` coverage/duplicate/OOB rejection, stale-cache invalidation
-  after in-place metadata mutation, CUDA graph capture rejection, dispatch selector;
-  pure-torch chunk reference).
+  `cu_seqlens`/`chunk_indices` coverage/duplicate/OOB/canonical-order rejection,
+  mutated shared metadata caches, inference-tensor metadata, `.data` mutation
+  revalidation, CUDA graph capture rejection, dispatch selector; pure-torch chunk reference).
 - A100-40GB compute-sanitizer: memcheck **0 errors**; racecheck **0 hazards** on fixed
   `H=2,HV=2,T=64` and ragged `cu=[0,48,112,128]` GVA cases.
 - `ruff check .` / `ruff format --check .` clean; registry surface tests pass.
@@ -119,9 +119,11 @@ WGMMA/TMA on SM80).
 - `chunk_indices` coverage is validated against the packed sequence chunk counts: missing,
   duplicate, extra, negative, or out-of-range `(batch, tile)` entries are rejected. Outputs
   are therefore fully written for every valid map (including zero-length sequences).
-- Validation is cached per `(data_ptr, shape, _version, device, dtype)` with weak references;
-  in-place metadata mutations invalidate the cache. Generated default fixed metadata skips
-  the host validation path. CUDA graph capture is explicitly rejected because validation
-  performs a metadata readback.
+- Validation runs on every call (no version/weak-reference cache), so `.data`
+  mutations, inference tensors, and shared public metadata-cache mutations cannot
+  bypass or stale-hit it. Generated fixed metadata and packed maps built from
+  `cu_seqlens` are private tensors, never aliases of the shared metadata caches.
+  CUDA graph capture is explicitly rejected because validation performs a
+  metadata readback.
 - Launch compilation, stream lookup, and invocation run under `torch.cuda.device(input_device)`
   to support non-current CUDA devices safely.
