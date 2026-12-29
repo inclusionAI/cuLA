@@ -43,9 +43,29 @@ for the repeat values and environment.
 
 Commit `f989099d182fd74f3cfd839dc0f9583a6954e7b9` repaired slot-reuse completion ordering and publication visibility. The timing tables and GB200 measurements above describe the earlier implementation. Their timing applicability ends at that implementation; fresh matched measurements establish performance for the repaired path.
 
-The repaired tree passed CP=2/4 complete forward/backward checks at sequence lengths 256/512 with one head and zero maximum output and Q/K/V/g/beta gradient differences. A small matched CP=4 probe (sequence length 1,024, four heads, 10 iterations × two repeats) measured full cuLA forward rank-max medians of 0.9850 ms with FLA CP preprocessing and 0.9710 ms with NVSHMEM. The repeat ranges overlapped. Larger-shape and graph performance, plus optional ready/wait-in-graph mode, remain unverified.
+The repaired tree passed CP=2/4 complete forward/backward checks at sequence lengths 256/512 with one head and zero maximum output and Q/K/V/g/beta gradient differences. A small matched CP=4 probe (sequence length 1,024, four heads, 10 iterations × two repeats) measured full cuLA forward rank-max medians of 0.9850 ms with FLA CP preprocessing and 0.9710 ms with NVSHMEM. The repeat ranges overlapped. Larger-shape and graph performance remain unverified.
 
 The CUDA-event timer in `benchmarks/bench_cp_predecessor_nvshmem.py` wraps the complete `chunk_kda` forward call in inference mode. Backend `fla` measures full cuLA forward with vendored FLA CP preprocessing; backend `nvshmem` measures full cuLA forward with NVSHMEM.
+
+## Current stream and graph ordering
+
+Each symmetric slot carries a CUDA completion event recorded after the consumer-completion barrier. A caller on another stream waits for that event before overwriting the slot. Ordinary copy publication uses the same dependency.
+
+CUDA graph capture uses barrier publication, including when `CULA_CP_NVSHMEM_READY_WAIT_IN_GRAPH=1` is requested. The captured Python signal epoch stays fixed across replay, so readiness signals are confined to eager execution. External CUDA event nodes preserve slot completion tracking across capture, replay, and later eager submissions.
+
+The slot event orders reuse across submitting streams:
+
+```mermaid
+sequenceDiagram
+    participant S as Caller stream S
+    participant R as Remote consumer
+    participant T as Caller stream T
+    S->>R: Publish slot 0 state A
+    R-->>S: Finish reads and completion barrier
+    Note over S,T: Record slot 0 completion event
+    T->>T: Wait for slot 0 completion
+    T->>R: Publish slot 0 state C
+```
 
 ## Reproduce
 

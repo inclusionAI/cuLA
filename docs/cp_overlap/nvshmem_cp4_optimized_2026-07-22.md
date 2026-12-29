@@ -72,7 +72,7 @@ These historical runs showed lower full-forward latency after the optimization; 
 
 Commit `f989099d182fd74f3cfd839dc0f9583a6954e7b9` added completion ordering for slot reuse and preserved publication visibility before peer reads. The historical correctness and latency tables above describe the earlier implementation. Their timing applicability ends at that implementation; the repaired path requires fresh matched measurements.
 
-On the repaired tree, CP=2/4 complete forward/backward checks at sequence lengths 256/512 with one head had zero maximum output and Q/K/V/g/beta gradient differences. A small matched CP=4 probe (sequence length 1,024, four heads, 10 iterations × two repeats) measured full cuLA forward rank-max medians of 0.9850 ms with FLA CP preprocessing and 0.9710 ms with NVSHMEM. The repeat ranges overlapped. Larger-shape and graph performance, plus optional ready/wait-in-graph mode, remain unverified.
+On the repaired tree, CP=2/4 complete forward/backward checks at sequence lengths 256/512 with one head had zero maximum output and Q/K/V/g/beta gradient differences. A small matched CP=4 probe (sequence length 1,024, four heads, 10 iterations × two repeats) measured full cuLA forward rank-max medians of 0.9850 ms with FLA CP preprocessing and 0.9710 ms with NVSHMEM. The repeat ranges overlapped. Larger-shape and graph performance remain unverified.
 
 ## Rejected experiments
 

@@ -406,6 +406,10 @@ def _get_or_create_nvshmem_cache(*, shape: tuple[int, ...], dtype: torch.dtype, 
     bootstrap_stream.synchronize()
     _cp_debug_log(rank, "symmetric_cache_alloc_done")
     state = {
+        # External event nodes preserve completion tracking across graph replay
+        # and eager submissions on different CUDA streams.
+        "slot_done": [torch.cuda.Event(external=True), torch.cuda.Event(external=True)],
+        "slot_recorded": [False, False],
         "step": 0,
         "epoch": [0, 0],
         "sym": (sym0, sym1),
@@ -458,6 +462,8 @@ def _reserve_nvshmem_slot(*, shape: tuple[int, ...], dtype: torch.dtype, group):
     slot = int(state["step"]) & 1
     state["step"] = int(state["step"]) + 1
     state["epoch"][slot] = int(state["epoch"][slot]) + 1
+    if state["slot_recorded"][slot]:
+        torch.cuda.current_stream().wait_event(state["slot_done"][slot])
     return slot, state["sym"][slot], int(state["epoch"][slot])
 
 
@@ -467,6 +473,9 @@ def _nvshmem_signal_api_ready(state: dict[str, object]) -> bool:
 
 def _nvshmem_signal_mode_enabled(state: dict[str, object], *, allow_in_graph: bool) -> bool:
     global _READY_WAIT_CONN_GUARD_WARNED
+    # Python epochs are fixed during capture; replay uses collective publication.
+    if _is_stream_capturing():
+        return False
     if not _cp_nvshmem_ready_wait():
         return False
     if not allow_in_graph:
@@ -703,6 +712,8 @@ def _nvshmem_all_gather_into_tensor(
     use_signal_mode = _nvshmem_signal_mode_enabled(state, allow_in_graph=allow_signal_mode)
     ns = _get_nvshmem_stream(stream)
     if not input_in_symmetric:
+        if state["slot_recorded"][slot]:
+            stream.wait_event(state["slot_done"][slot])
         sym.copy_(inp)
     if use_signal_mode:
         _cp_debug_log(rank, f"publish_ready slot={slot} epoch={epoch} targets={signal_target_peers}")
@@ -758,6 +769,8 @@ def _nvshmem_all_gather_into_tensor(
     # Every consumer must finish reading before any producer can reuse a slot.
     # Publication signals alone cannot acknowledge remote read completion.
     _nvshmem_core.barrier_all(stream=ns)
+    state["slot_done"][slot].record(stream)
+    state["slot_recorded"][slot] = True
 
 
 def _nvshmem_publish_only(
@@ -785,6 +798,8 @@ def _nvshmem_publish_only(
     use_signal_mode = _nvshmem_signal_mode_enabled(state, allow_in_graph=allow_signal_mode)
     ns = _get_nvshmem_stream(stream)
     if not input_in_symmetric:
+        if state["slot_recorded"][slot]:
+            stream.wait_event(state["slot_done"][slot])
         sym.copy_(inp)
     if use_signal_mode:
         _cp_debug_log(rank, f"publish_only_ready slot={slot} epoch={epoch} targets={signal_target_peers}")
@@ -809,6 +824,8 @@ def _nvshmem_publish_only(
     # Every consumer must finish reading before any producer can reuse a slot.
     # Publication signals alone cannot acknowledge remote read completion.
     _nvshmem_core.barrier_all(stream=ns)
+    state["slot_done"][slot].record(stream)
+    state["slot_recorded"][slot] = True
 
 
 def _get_compiled_merge_fn(*, num_ranks: int, h_dim: int, k_dim: int, v_dim: int):

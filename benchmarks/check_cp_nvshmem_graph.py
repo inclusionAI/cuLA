@@ -1,7 +1,8 @@
-"""Capture CP4 preprocessing after fused eager warmup, then replay changing states."""
+"""Capture CP preprocessing after eager warmup, then replay changing states."""
 
 import json
 import os
+import time
 
 import torch
 import torch.distributed as dist
@@ -11,7 +12,8 @@ from cula.kda import cp_overlap as cp
 
 rank = int(os.environ["RANK"])
 world = int(os.environ["WORLD_SIZE"])
-assert world == 4
+signal_graph = os.environ.get("PROTOCOL_MODE") == "graph-signal"
+assert world == (2 if signal_graph else 4)
 torch.cuda.set_device(rank)
 dist.init_process_group("nccl", device_id=torch.device("cuda", rank))
 torch.manual_seed(100 + rank)
@@ -33,22 +35,40 @@ os.environ.update(
     CULA_CP_ALLOW_FALLBACK="0",
     CULA_CP_NVSHMEM_FUSED_REMOTE_MERGE="1",
     CULA_CP_COMM_USE_CURRENT_STREAM="1",
-    CULA_CP_NVSHMEM_READY_WAIT="0",
+    CULA_CP_NVSHMEM_READY_WAIT="1" if signal_graph else "0",
+    CULA_CP_NVSHMEM_READY_WAIT_IN_GRAPH="1" if signal_graph else "0",
     CULA_CP_NVSHMEM_PRE_BARRIER="0",
     CULA_CP_NVSHMEM_POST_BARRIER="0",
 )
+signal_decisions = []
+original_signal_mode = cp._nvshmem_signal_mode_enabled
+
+
+def observe_signal_mode(state, *, allow_in_graph):
+    enabled = original_signal_mode(state, allow_in_graph=allow_in_graph)
+    signal_decisions.append((torch.cuda.is_current_stream_capturing(), enabled))
+    return enabled
+
+
+cp._nvshmem_signal_mode_enabled = observe_signal_mode
 for _ in range(2):
     cp.chunk_gated_delta_rule_fwd_h_pre_process_overlap(**args)
 torch.cuda.synchronize()
 graph = torch.cuda.CUDAGraph()
 with torch.cuda.graph(graph):
     output = cp.chunk_gated_delta_rule_fwd_h_pre_process_overlap(**args)
+if signal_graph:
+    assert any(not capturing and enabled for capturing, enabled in signal_decisions)
+    assert any(capturing for capturing, _ in signal_decisions)
+    assert all(not enabled for capturing, enabled in signal_decisions if capturing)
 for step in range(3):
     u.fill_(0.01 * (step + 1))
+    if signal_graph and rank == 0 and step == 1:
+        time.sleep(0.5)
     graph.replay()
     torch.cuda.synchronize()
     torch.testing.assert_close(output, references[step])
 dist.barrier()
 if rank == 0:
-    print(json.dumps(dict(test="cp4_fused_warmup_graph", replays=3, passed=True)))
+    print(json.dumps(dict(test="cp_graph", world=world, requested_signal=signal_graph, replays=3, passed=True)))
 dist.destroy_process_group()
