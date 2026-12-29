@@ -378,11 +378,24 @@ if __name__ == "__main__":
 
 
 @pytest.mark.cula_fast
-def test_decode_reuses_compiled_kernel_across_batch_and_pool_sizes():
+def test_decode_reuses_compiled_kernel_across_batch_and_pool_sizes(monkeypatch):
     """Dynamic B and pool dimensions must reuse one compiled kernel per small/big regime."""
+    from cula.ops.lightning import decode_sm80
     from cula.ops.lightning.decode import _get_compiled_kernel, _get_decode_cache
 
     _get_compiled_kernel.cache_clear()
+    # The dedicated SM80 path resolves static (B, H, HV, pool_rows) variants in
+    # a shared Python handle. Count actual compilations so a shared handle cannot
+    # hide per-batch/pool recompilation on SM80.
+    compile_calls = []
+    orig_compile_variant = decode_sm80._compile_variant
+
+    def counted_compile_variant(*key):
+        compile_calls.append(key)
+        return orig_compile_variant(*key)
+
+    monkeypatch.setattr(decode_sm80, "_compile_variant", counted_compile_variant)
+    monkeypatch.setattr(decode_sm80, "_compiled_variants", {})
     H, HV, D = 4, 8, 128
     scale = D**-0.5
     decay = torch.linspace(0.01, 0.2, HV, device="cuda", dtype=torch.float32)
@@ -425,6 +438,12 @@ def test_decode_reuses_compiled_kernel_across_batch_and_pool_sizes():
     assert all(c is big_caches[0] for c in big_caches)
     assert small_caches[0] is not big_caches[0]
     assert _get_compiled_kernel.cache_info().misses == 2
+    if torch.cuda.get_device_capability()[0] == 8:
+        # Four small-regime and three big-regime (B, pool_rows) variants.
+        assert len(compile_calls) == 7
+        assert len(set(compile_calls)) == 7
+    else:
+        assert compile_calls == []
 
     # Regression: a B=1 sliced output/offsets view with non-standard batch stride
     # passes is_contiguous(); compiling/running it first must not break a subsequent
