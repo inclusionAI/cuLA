@@ -228,7 +228,7 @@ def lightning_attn_fwd_varlen(
     ``initial_state_indices`` must be unique across sequences because the
     state pool is updated in place; to keep that update race-free, a sequence
     whose slot was already referenced by an earlier sequence index is skipped.
-    Sequences rejected by these guards do not write output and do not modify
+    Sequences rejected by these guards have zero output rows and do not modify
     the state pool.
     """
 
@@ -268,7 +268,7 @@ def lightning_attn_fwd_varlen(
         state_pool = torch.zeros((N, HV, VALUE_DIM, HEAD_DIM), dtype=torch.float32, device=Q.device)
     if initial_state_indices is None:
         initial_state_indices = torch.arange(N, dtype=torch.int32, device=Q.device)
-    output = torch.empty_like(V)
+    output = torch.zeros_like(V)
     compiled = _get_compiled_variant(1, T, H, HV, decay_heads, True, True, True, N, state_pool.shape[0])
     compiled(
         Q,

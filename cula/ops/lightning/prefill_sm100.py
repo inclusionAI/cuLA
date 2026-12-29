@@ -62,6 +62,7 @@ from cutlass.cute.nvgpu import cpasync, tcgen05
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 from cutlass.cute.typing import Float32, Int32, Int64
 
+from cula.ops.lightning._state_indices import sanitize_state_indices
 from cula.ops.sm100.ptx import tcgen05_fence_after, tcgen05_fence_before
 from cula.utils import USE_FAST_MATH, assert_blackwell
 
@@ -1717,6 +1718,11 @@ class LinearAttentionChunkwiseDecay:
                     seq_len = eos - bos
                     state_idx = initial_state_indices[bidx]
 
+                state_idx_read = state_idx
+                if cutlass.const_expr(self.is_varlen):
+                    if state_idx < Int32(0):
+                        state_idx_read = Int32(0)
+
                 # Load per-head decay parameter to register (s_h > 0)
                 # For persistent: hidx was decoded above; for non-persistent: hidx from block_idx
                 decay_tensor_cuda = cute.make_tensor(decay, cute.make_layout(HV))
@@ -1729,7 +1735,7 @@ class LinearAttentionChunkwiseDecay:
                 # each thread reads its V-row from SMEM.  2 strips of 64 V-rows.
                 if cutlass.const_expr(self.has_initial_state):
                     if seq_len > 0:
-                        gState_h0 = initial_state[None, None, (hidx, state_idx)]
+                        gState_h0 = initial_state[None, None, (hidx, state_idx_read)]
                         _STRIP = 64
                         _PAD = 4
                         _VEC = 4
@@ -1740,31 +1746,36 @@ class LinearAttentionChunkwiseDecay:
                         _NUM_ITERS = _STRIP // _ROWS_PER_ITER  # 16
                         row_in_iter = local_tidx // _COLS_PER_THREAD
                         col_base = (local_tidx % _COLS_PER_THREAD) * _VEC
+                        # Skipped slots start from a neutral (zero) state instead of
+                        # reading another sequence's slot 0.
+                        init_flat.fill(cutlass.Float32(0.0))
                         for strip_idx in cutlass.range(_D // _STRIP):
                             strip_base = strip_idx * (_STRIP * _D)
                             # Cooperative coalesced GMEM → padded SMEM (row-by-row)
-                            for ci in cutlass.range(_NUM_ITERS, unroll_full=True):
-                                row = ci * _ROWS_PER_ITER + row_in_iter
-                                g_vec = cute.make_tensor(
-                                    gState_h0.iterator + strip_base + row * _D + col_base,
-                                    cute.make_layout(_VEC),
-                                )
-                                s_vec = cute.make_tensor(
-                                    state_buf_ptr + row * _SMEM_STRIDE + col_base,
-                                    cute.make_layout(_VEC),
-                                )
-                                cute.autovec_copy(g_vec, s_vec)
+                            if state_idx >= Int32(0):
+                                for ci in cutlass.range(_NUM_ITERS, unroll_full=True):
+                                    row = ci * _ROWS_PER_ITER + row_in_iter
+                                    g_vec = cute.make_tensor(
+                                        gState_h0.iterator + strip_base + row * _D + col_base,
+                                        cute.make_layout(_VEC),
+                                    )
+                                    s_vec = cute.make_tensor(
+                                        state_buf_ptr + row * _SMEM_STRIDE + col_base,
+                                        cute.make_layout(_VEC),
+                                    )
+                                    cute.autovec_copy(g_vec, s_vec)
                             cute.arch.barrier(barrier_id=5, number_of_threads=_CE_THREADS)
                             # Each thread reads its V-row from padded SMEM
                             strip_start = strip_idx * _STRIP
-                            if local_tidx >= strip_start:
-                                if local_tidx < strip_start + _STRIP:
-                                    local_v = local_tidx - strip_start
-                                    s_row = cute.make_tensor(
-                                        state_buf_ptr + local_v * _SMEM_STRIDE,
-                                        cute.make_layout(_D),
-                                    )
-                                    cute.autovec_copy(s_row, init_flat)
+                            if state_idx >= Int32(0):
+                                if local_tidx >= strip_start:
+                                    if local_tidx < strip_start + _STRIP:
+                                        local_v = local_tidx - strip_start
+                                        s_row = cute.make_tensor(
+                                            state_buf_ptr + local_v * _SMEM_STRIDE,
+                                            cute.make_layout(_D),
+                                        )
+                                        cute.autovec_copy(s_row, init_flat)
                             cute.arch.barrier(barrier_id=5, number_of_threads=_CE_THREADS)
 
                         # Store raw h0 as BF16 to kv16 TMEM for SQ MMA at idx=0
@@ -1959,49 +1970,50 @@ class LinearAttentionChunkwiseDecay:
                         tcgen05_fence_before()
                         kv_handle.release()
 
-                        if cutlass.const_expr(self.is_varlen):
-                            gState_ht = initial_state[None, None, (hidx, state_idx)]
-                        else:
-                            gState_ht = final_state[None, None, (hidx, state_idx)]
+                        if state_idx >= Int32(0):
+                            if cutlass.const_expr(self.is_varlen):
+                                gState_ht = initial_state[None, None, (hidx, state_idx)]
+                            else:
+                                gState_ht = final_state[None, None, (hidx, state_idx)]
 
-                        # Store via SMEM transpose for coalesced GMEM writes
-                        out_flat = cute.make_tensor(tTR_rKV.iterator, layout=cute.make_layout(_D))
-                        _STRIP = 64
-                        _PAD = 4
-                        _VEC = 4
-                        _SMEM_STRIDE = _D + _PAD
-                        _CE_THREADS = self.threads_per_warp * len(self.cuda_warp_ids)
-                        _COLS_PER_THREAD = _D // _VEC
-                        _ROWS_PER_ITER = _CE_THREADS // _COLS_PER_THREAD
-                        _NUM_ITERS = _STRIP // _ROWS_PER_ITER
-                        row_in_iter = local_tidx // _COLS_PER_THREAD
-                        col_base = (local_tidx % _COLS_PER_THREAD) * _VEC
-                        for strip_idx in cutlass.range(_D // _STRIP):
-                            strip_base = strip_idx * (_STRIP * _D)
-                            strip_start = strip_idx * _STRIP
-                            # Each thread writes its V-row to padded SMEM
-                            if local_tidx >= strip_start:
-                                if local_tidx < strip_start + _STRIP:
-                                    local_v = local_tidx - strip_start
-                                    s_row = cute.make_tensor(
-                                        state_buf_ptr + local_v * _SMEM_STRIDE,
-                                        cute.make_layout(_D),
+                            # Store via SMEM transpose for coalesced GMEM writes
+                            out_flat = cute.make_tensor(tTR_rKV.iterator, layout=cute.make_layout(_D))
+                            _STRIP = 64
+                            _PAD = 4
+                            _VEC = 4
+                            _SMEM_STRIDE = _D + _PAD
+                            _CE_THREADS = self.threads_per_warp * len(self.cuda_warp_ids)
+                            _COLS_PER_THREAD = _D // _VEC
+                            _ROWS_PER_ITER = _CE_THREADS // _COLS_PER_THREAD
+                            _NUM_ITERS = _STRIP // _ROWS_PER_ITER
+                            row_in_iter = local_tidx // _COLS_PER_THREAD
+                            col_base = (local_tidx % _COLS_PER_THREAD) * _VEC
+                            for strip_idx in cutlass.range(_D // _STRIP):
+                                strip_base = strip_idx * (_STRIP * _D)
+                                strip_start = strip_idx * _STRIP
+                                # Each thread writes its V-row to padded SMEM
+                                if local_tidx >= strip_start:
+                                    if local_tidx < strip_start + _STRIP:
+                                        local_v = local_tidx - strip_start
+                                        s_row = cute.make_tensor(
+                                            state_buf_ptr + local_v * _SMEM_STRIDE,
+                                            cute.make_layout(_D),
+                                        )
+                                        cute.autovec_copy(out_flat, s_row)
+                                cute.arch.barrier(barrier_id=5, number_of_threads=_CE_THREADS)
+                                # Cooperative coalesced padded SMEM → GMEM (row-by-row)
+                                for ci in cutlass.range(_NUM_ITERS, unroll_full=True):
+                                    row = ci * _ROWS_PER_ITER + row_in_iter
+                                    s_vec = cute.make_tensor(
+                                        state_buf_ptr + row * _SMEM_STRIDE + col_base,
+                                        cute.make_layout(_VEC),
                                     )
-                                    cute.autovec_copy(out_flat, s_row)
-                            cute.arch.barrier(barrier_id=5, number_of_threads=_CE_THREADS)
-                            # Cooperative coalesced padded SMEM → GMEM (row-by-row)
-                            for ci in cutlass.range(_NUM_ITERS, unroll_full=True):
-                                row = ci * _ROWS_PER_ITER + row_in_iter
-                                s_vec = cute.make_tensor(
-                                    state_buf_ptr + row * _SMEM_STRIDE + col_base,
-                                    cute.make_layout(_VEC),
-                                )
-                                g_vec = cute.make_tensor(
-                                    gState_ht.iterator + strip_base + row * _D + col_base,
-                                    cute.make_layout(_VEC),
-                                )
-                                cute.autovec_copy(s_vec, g_vec)
-                            cute.arch.barrier(barrier_id=5, number_of_threads=_CE_THREADS)
+                                    g_vec = cute.make_tensor(
+                                        gState_ht.iterator + strip_base + row * _D + col_base,
+                                        cute.make_layout(_VEC),
+                                    )
+                                    cute.autovec_copy(s_vec, g_vec)
+                                cute.arch.barrier(barrier_id=5, number_of_threads=_CE_THREADS)
 
                 # --- End-of-WU: wait for Load warp's scheduling signal ---
                 if cutlass.const_expr(self.is_varlen and self.persistent):
@@ -2847,7 +2859,7 @@ def _normalize_gva_decay(decay: torch.Tensor, H: int, HV: int) -> torch.Tensor:
     raise ValueError(f"decay must have shape ({HV},) or ({H},), got {tuple(decay.shape)}")
 
 
-def _compile_single_variant(has_initial_state, output_final_state, H, HV, D, scale, chunk_size):
+def _compile_single_variant(has_initial_state, output_final_state, H, HV, D, scale, chunk_size, use_fast_math=USE_FAST_MATH):
     """Compile one kernel variant. Returns the compiled TVM-FFI callable.
 
     Uses make_fake_compact_tensor and make_fake_stream for compilation with
@@ -2866,7 +2878,7 @@ def _compile_single_variant(has_initial_state, output_final_state, H, HV, D, sca
         K=D,
         V=D,
         scale=scale,
-        use_fast_math=USE_FAST_MATH,
+        use_fast_math=use_fast_math,
     )
 
     sym_b = cute.sym_int()
@@ -2970,7 +2982,16 @@ def _compile_single_variant(has_initial_state, output_final_state, H, HV, D, sca
     return compiled_fn
 
 
-def _get_compiled_kernel(has_initial_state, output_final_state, H, HV, D, scale, chunk_size):
+def _get_compiled_kernel(
+    has_initial_state,
+    output_final_state,
+    H,
+    HV,
+    D,
+    scale,
+    chunk_size,
+    use_fast_math=USE_FAST_MATH,
+):
     """Get a compiled kernel with on-demand (lazy) compilation.
 
     Each variant is compiled exactly once and cached.  Compilation is deferred
@@ -2981,7 +3002,7 @@ def _get_compiled_kernel(has_initial_state, output_final_state, H, HV, D, scale,
 
     Cache key: (has_initial_state, output_final_state, H, HV, D, scale, chunk_size, USE_FAST_MATH)
     """
-    key = (has_initial_state, output_final_state, H, HV, D, scale, chunk_size, USE_FAST_MATH)
+    key = (has_initial_state, output_final_state, H, HV, D, scale, chunk_size, use_fast_math)
     if key not in _kernel_cache:
         _kernel_cache[key] = _compile_single_variant(
             has_initial_state,
@@ -2991,6 +3012,7 @@ def _get_compiled_kernel(has_initial_state, output_final_state, H, HV, D, scale,
             D,
             scale,
             chunk_size,
+            use_fast_math,
         )
     return _kernel_cache[key]
 
@@ -3004,6 +3026,7 @@ def lightning_attn_fwd(
     initial_state: torch.Tensor = None,
     output_final_state: bool = False,
     chunk_size: int = 64,
+    use_fast_math: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Lightning Attention forward pass with compile cache and TVM-FFI.
@@ -3028,6 +3051,9 @@ def lightning_attn_fwd(
     Returns:
         (O, ht): output tensor (B,S,HV,D) bf16, final state (B,HV,D,D) f32 in BHVK layout or None
     """
+    if use_fast_math is not None and not isinstance(use_fast_math, bool):
+        raise TypeError("use_fast_math must be boolean or None")
+    fast_math = USE_FAST_MATH if use_fast_math is None else use_fast_math
     B, S, H, D = Q.shape
     if K.shape != Q.shape:
         raise ValueError(f"K must have the same shape as Q, got K={tuple(K.shape)}, Q={tuple(Q.shape)}")
@@ -3059,6 +3085,7 @@ def lightning_attn_fwd(
         D,
         scale,
         chunk_size,
+        fast_math,
     )
 
     if output_final_state:
@@ -3097,7 +3124,7 @@ def lightning_attn_fwd(
 _varlen_kernel_cache: dict = {}
 
 
-def _compile_single_variant_varlen(H, HV, D, scale, chunk_size, persistent=True):
+def _compile_single_variant_varlen(H, HV, D, scale, chunk_size, persistent=True, use_fast_math=USE_FAST_MATH):
     """Compile one varlen kernel variant. Returns the compiled TVM-FFI callable.
 
     Varlen kernel always has initial state and output_final_state (INPLACE_UPDATE).
@@ -3115,7 +3142,7 @@ def _compile_single_variant_varlen(H, HV, D, scale, chunk_size, persistent=True)
         scale=scale,
         is_varlen=True,
         persistent=persistent,
-        use_fast_math=USE_FAST_MATH,
+        use_fast_math=use_fast_math,
     )
 
     sym_n = cute.sym_int()  # N: number of sequences
@@ -3211,12 +3238,12 @@ def _compile_single_variant_varlen(H, HV, D, scale, chunk_size, persistent=True)
     return compiled_fn
 
 
-def _get_compiled_kernel_varlen(H, HV, D, scale, chunk_size, persistent=True):
+def _get_compiled_kernel_varlen(H, HV, D, scale, chunk_size, persistent=True, use_fast_math=USE_FAST_MATH):
     """Get a compiled varlen kernel with on-demand compilation.
 
     Cache key: (H, HV, D, scale, chunk_size, persistent, USE_FAST_MATH)
     """
-    key = (H, HV, D, scale, chunk_size, persistent, USE_FAST_MATH)
+    key = (H, HV, D, scale, chunk_size, persistent, use_fast_math)
     if key not in _varlen_kernel_cache:
         _varlen_kernel_cache[key] = _compile_single_variant_varlen(
             H,
@@ -3225,6 +3252,7 @@ def _get_compiled_kernel_varlen(H, HV, D, scale, chunk_size, persistent=True):
             scale,
             chunk_size,
             persistent=persistent,
+            use_fast_math=use_fast_math,
         )
     return _varlen_kernel_cache[key]
 
@@ -3240,6 +3268,7 @@ def lightning_attn_fwd_varlen(
     initial_state_indices: torch.Tensor = None,
     chunk_size: int = 64,
     persistent: bool = True,
+    use_fast_math: bool | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Lightning Attention forward pass with varlen (packed variable-length sequences).
@@ -3268,6 +3297,9 @@ def lightning_attn_fwd_varlen(
     Returns:
         (O, state_pool): output tensor (1,T,HV,D) bf16, updated state pool (pool_size,HV,D,D) f32
     """
+    if use_fast_math is not None and not isinstance(use_fast_math, bool):
+        raise TypeError("use_fast_math must be boolean or None")
+    fast_math = USE_FAST_MATH if use_fast_math is None else use_fast_math
     _, T, H, D = Q.shape
     if K.shape != Q.shape:
         raise ValueError(f"K must have the same shape as Q, got K={tuple(K.shape)}, Q={tuple(Q.shape)}")
@@ -3280,21 +3312,52 @@ def lightning_attn_fwd_varlen(
     N = cu_seqlens.shape[0] - 1
     O = torch.zeros_like(V)
 
+    if initial_state_indices is not None:
+        if tuple(initial_state_indices.shape) != (N,):
+            raise ValueError(f"initial_state_indices must have shape ({N},), got {tuple(initial_state_indices.shape)}")
+        if initial_state_indices.dtype not in (torch.int32, torch.int64):
+            raise ValueError(f"initial_state_indices must be int32 or int64, got {initial_state_indices.dtype}")
+
     # Allocate state pool if not provided
     if state_pool is None:
         state_pool = torch.zeros(N, HV, D, D, dtype=torch.float32, device=Q.device)
     elif state_pool.ndim != 4 or state_pool.shape[1:] != (HV, D, D):
         raise ValueError(f"state_pool must have shape (pool_size, {HV}, {D}, {D}), got {tuple(state_pool.shape)}")
+    if state_pool.shape[0] < 1:
+        raise ValueError("state_pool must contain at least one slot")
+    if initial_state_indices is None and state_pool.shape[0] < N:
+        raise ValueError("state_pool must contain at least N slots when initial_state_indices is omitted")
 
-    # Default indices: identity mapping
+    # Default indices: identity mapping. Explicit CUDA indices are sanitized on
+    # device (invalid or duplicate slots map to -1 and are skipped by the kernel)
+    # so validation is capture-safe and re-runs on graph replay. Non-CUDA meta
+    # callers keep the host-visible validation used by metadata-only tests.
     if initial_state_indices is None:
         initial_state_indices = torch.arange(N, dtype=torch.int32, device=Q.device)
+    elif initial_state_indices.is_cuda and not initial_state_indices.is_meta:
+        if initial_state_indices.device != Q.device:
+            raise ValueError("initial_state_indices must be on the Q device")
+        if not initial_state_indices.is_contiguous():
+            raise ValueError("initial_state_indices must be contiguous")
+        initial_state_indices = sanitize_state_indices(initial_state_indices, state_pool.shape[0], Q.device)
+    else:
+        if Q.device.type == "cuda":
+            raise ValueError("initial_state_indices must be a CUDA tensor on the Q device")
+        host = initial_state_indices.detach().to("cpu")
+        if host.numel() > 0:
+            lo = int(host.min().item())
+            hi = int(host.max().item())
+            if lo < 0 or hi >= state_pool.shape[0]:
+                raise ValueError(f"initial_state_indices must be in [0, {state_pool.shape[0]}), got min={lo}, max={hi}")
+            if torch.unique(host).numel() != host.numel():
+                raise ValueError("initial_state_indices must contain unique slots")
+        initial_state_indices = initial_state_indices.to(device=Q.device, dtype=torch.int32)
 
     # Ensure int32 types
     cu_seqlens = cu_seqlens.to(torch.int32)
     initial_state_indices = initial_state_indices.to(torch.int32)
 
-    compiled_fn = _get_compiled_kernel_varlen(H, HV, D, scale, chunk_size, persistent=persistent)
+    compiled_fn = _get_compiled_kernel_varlen(H, HV, D, scale, chunk_size, persistent=persistent, use_fast_math=fast_math)
 
     # Workspace for persistent kernel atomic counter (zeroed before each call)
     workspace = torch.zeros(1, dtype=torch.int32, device=Q.device)
