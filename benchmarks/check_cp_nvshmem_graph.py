@@ -13,6 +13,7 @@ from cula.kda import cp_overlap as cp
 rank = int(os.environ["RANK"])
 world = int(os.environ["WORLD_SIZE"])
 signal_graph = os.environ.get("PROTOCOL_MODE") == "graph-signal"
+backend = "nccl" if os.environ.get("PROTOCOL_MODE") == "graph-nccl" else "nvshmem"
 assert world == (2 if signal_graph else 4)
 torch.cuda.set_device(rank)
 dist.init_process_group("nccl", device_id=torch.device("cuda", rank))
@@ -31,7 +32,7 @@ torch.cuda.synchronize()
 dist.barrier()
 os.environ.update(
     CULA_CP_OVERLAP="1",
-    CULA_CP_COMM_BACKEND="nvshmem",
+    CULA_CP_COMM_BACKEND=backend,
     CULA_CP_ALLOW_FALLBACK="0",
     CULA_CP_NVSHMEM_FUSED_REMOTE_MERGE="1",
     CULA_CP_COMM_USE_CURRENT_STREAM="1",
@@ -71,4 +72,6 @@ for step in range(3):
 dist.barrier()
 if rank == 0:
     print(json.dumps(dict(test="cp_graph", world=world, requested_signal=signal_graph, replays=3, passed=True)))
+# Captured NCCL operations retain communicator references until the graph dies.
+del graph
 dist.destroy_process_group()

@@ -64,6 +64,7 @@ _COMM_EVENTS: dict[int, torch.cuda.Event] = {}
 _NVSHMEM_STREAMS: dict[int, object] = {}
 _NVSHMEM_COMM_CACHE: dict[tuple[int, int, tuple[int, ...], torch.dtype], dict[str, object]] = {}
 _AG_HM_CACHE: dict[tuple[int, int, tuple[int, ...], torch.dtype], torch.Tensor] = {}
+_AG_HM_DONE: dict[int, tuple[torch.cuda.Event, bool]] = {}
 _COMPILED_MERGE_CACHE: dict[tuple[int, int, int, int], object] = {}
 _CP_TELEMETRY: dict[str, float | int] = {"comm_ms": 0.0, "merge_ms": 0.0, "calls": 0}
 _CP_DEBUG_LOG_COUNT = 0
@@ -427,8 +428,11 @@ def _get_or_create_ag_hm(hm: torch.Tensor, num_rows: int, group):
     key = (id(group), torch.cuda.current_device(), tuple(hm.shape), hm.dtype, int(num_rows))
     out = _AG_HM_CACHE.get(key)
     if out is None:
+        if _is_stream_capturing():
+            raise RuntimeError("CUDA graph capture requires ag_hm cache warmup before capture.")
         out = torch.empty(int(num_rows), *hm.shape, device=hm.device, dtype=hm.dtype)
         _AG_HM_CACHE[key] = out
+        _AG_HM_DONE[id(out)] = (torch.cuda.Event(external=True), False)
     return out
 
 
@@ -436,9 +440,25 @@ def _get_or_create_ag_hm_from_spec(*, shape: tuple[int, ...], dtype: torch.dtype
     key = (id(group), torch.cuda.current_device(), tuple(shape), dtype, int(num_rows))
     out = _AG_HM_CACHE.get(key)
     if out is None:
+        if _is_stream_capturing():
+            raise RuntimeError("CUDA graph capture requires ag_hm cache warmup before capture.")
         out = torch.empty(int(num_rows), *shape, device=torch.device("cuda"), dtype=dtype)
         _AG_HM_CACHE[key] = out
+        _AG_HM_DONE[id(out)] = (torch.cuda.Event(external=True), False)
     return out
+
+
+def _wait_ag_hm_consumed(out: torch.Tensor, stream: torch.cuda.Stream):
+    completion = _AG_HM_DONE.get(id(out))
+    if completion is not None and completion[1]:
+        stream.wait_event(completion[0])
+
+
+def _record_ag_hm_consumed(out: torch.Tensor, stream: torch.cuda.Stream):
+    completion = _AG_HM_DONE.get(id(out))
+    if completion is not None:
+        completion[0].record(stream)
+        _AG_HM_DONE[id(out)] = (completion[0], True)
 
 
 def _ag_hm_cache_key(hm: torch.Tensor, group, num_rows: int):
@@ -1096,6 +1116,7 @@ def chunk_gated_delta_rule_fwd_h_pre_process_overlap(
             else:
                 fetch_peers = list(range(rank - pre_num_ranks, rank))
                 _cp_debug_log(rank, f"comm_fetch_enter fetch_peers={fetch_peers}")
+                _wait_ag_hm_consumed(ag_hm, comm_stream)
                 _nvshmem_all_gather_into_tensor(
                     hm,
                     ag_hm,
@@ -1117,12 +1138,15 @@ def chunk_gated_delta_rule_fwd_h_pre_process_overlap(
             gather_dst = ag_hm
             if gather_dst is None:
                 gather_dst = _get_or_create_ag_hm(hm=hm, num_rows=world_size, group=context.group)
+            _wait_ag_hm_consumed(gather_dst, comm_stream)
             if in_capture:
                 # Graph capture path: avoid async handle + host wait inside capture.
                 dist.all_gather_into_tensor(gather_dst, hm, group=context.group)
             else:
                 work = dist.all_gather_into_tensor(gather_dst, hm, group=context.group, async_op=True)
                 work.wait()
+            if context.is_first_rank:
+                _record_ag_hm_consumed(gather_dst, comm_stream)
         else:
             raise ValueError(f"Unsupported CULA_CP_COMM_BACKEND={backend}")
         if comm_event is not None:
@@ -1204,6 +1228,8 @@ def chunk_gated_delta_rule_fwd_h_pre_process_overlap(
             merge_end.record(torch.cuda.current_stream())
             merge_end.synchronize()
             merge_ms = float(merge_start.elapsed_time(merge_end))
+    if not context.is_first_rank:
+        _record_ag_hm_consumed(ag_hm, torch.cuda.current_stream())
     if telemetry_enabled:
         _CP_TELEMETRY["comm_ms"] = float(_CP_TELEMETRY["comm_ms"]) + comm_ms
         _CP_TELEMETRY["merge_ms"] = float(_CP_TELEMETRY["merge_ms"]) + merge_ms

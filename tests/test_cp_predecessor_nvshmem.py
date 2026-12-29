@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -19,16 +20,27 @@ def _json_payload(stdout: str) -> dict:
     raise AssertionError(f"No JSON result found in output:\n{stdout}")
 
 
-def test_cp_overlap_is_disabled_by_default(monkeypatch):
+@pytest.mark.parametrize("context", [None, SimpleNamespace(group=object())])
+def test_cp_overlap_is_disabled_by_default(monkeypatch, context):
     monkeypatch.delenv("CULA_CP_OVERLAP", raising=False)
     expected = object()
-    monkeypatch.setattr(cp_overlap, "_fla_chunk_gated_delta_rule_fwd_h_pre_process", lambda **_: expected)
+
+    def vendor(**kwargs):
+        assert kwargs["context"] is context
+        return expected
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("disabled overlap must bypass distributed calls")
+
+    monkeypatch.setattr(cp_overlap, "_fla_chunk_gated_delta_rule_fwd_h_pre_process", vendor)
+    monkeypatch.setattr(torch.distributed, "get_rank", forbidden)
+    monkeypatch.setattr(torch.distributed, "get_world_size", forbidden)
 
     result = cp_overlap.chunk_gated_delta_rule_fwd_h_pre_process_overlap(
         k=None,
         w=None,
         u=None,
-        context=None,
+        context=context,
     )
 
     assert not cp_overlap._cp_overlap_enabled()
@@ -91,6 +103,9 @@ def test_nvshmem_predecessor_handoff_matches_fla_forward_and_backward(world_size
         (2, "check_cp_nvshmem_protocol.py", "ready"),
         (4, "check_cp_nvshmem_protocol.py", "fused"),
         (4, "check_cp_nvshmem_graph.py", "graph"),
+        (4, "check_cp_nvshmem_graph.py", "graph-nccl"),
+        (4, "check_cp_receive_multistream.py", "nccl"),
+        (4, "check_cp_receive_multistream.py", "nvshmem"),
         (2, "check_cp_nvshmem_graph.py", "graph-signal"),
         (2, "check_cp_nvshmem_multistream.py", "multistream"),
         *[
