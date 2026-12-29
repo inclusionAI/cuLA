@@ -694,6 +694,35 @@ def test_sm90_kimi_cp_summaries_large_reset_followed_by_small_decay(ieee_fp32_ma
     assert _rel_err(G2_out, G2_ref) < 1.5e-2
     assert _rel_err(MT2_out, MT2_ref) < 1.5e-2
 
+    # CodeRabbit 0 * inf guard: orthogonal basis keys [e1, e0, e2] with extreme alternating gates
+    # [-256, +256, -256] (and control [-64, +64, -64]) must stay finite and match FP64 oracle.
+    for amp in (64.0, 256.0):
+        k_alt = torch.zeros((3, 1, D), device=device, dtype=torch.bfloat16)
+        k_alt[0, 0, 1] = 1.0
+        k_alt[1, 0, 0] = 1.0
+        k_alt[2, 0, 2] = 1.0
+        q_alt = k_alt.clone()
+        v_alt = torch.zeros((3, 1, D), device=device, dtype=torch.bfloat16)
+        v_alt[0, 0, 0] = 0.5
+        v_alt[1, 0, 1] = 0.5
+        v_alt[2, 0, 2] = 0.5
+        do_alt = v_alt.clone()
+        b_alt = torch.full((3, 1), 0.5, device=device, dtype=torch.float32)
+        g_alt = torch.zeros((3, 1, D), device=device, dtype=torch.float32)
+        g_alt[0, 0, :] = -amp * scale_g
+        g_alt[1, 0, :] = amp * scale_g
+        g_alt[2, 0, :] = -amp * scale_g
+
+        H_a, M_a = sf.kda_summary_fwd_sm90(k_alt, v_alt, g_alt, b_alt, gate_domain=gate_domain)
+        H_ar, M_ar = _ref_summary_fwd(k_alt, v_alt, g_alt, b_alt, gate_domain=gate_domain)
+        assert torch.isfinite(H_a).all() and torch.isfinite(M_a).all()
+        assert _rel_err(H_a, H_ar) < 1e-2 and _rel_err(M_a, M_ar) < 1e-2
+
+        G_a, MT_a = sb.kda_summary_bwd_sm90(q_alt, k_alt, g_alt, b_alt, do_alt, scale=1.0, gate_domain=gate_domain)
+        G_ar, MT_ar = _ref_summary_bwd(q_alt, k_alt, g_alt, b_alt, do_alt, scale=1.0, gate_domain=gate_domain)
+        assert torch.isfinite(G_a).all() and torch.isfinite(MT_a).all()
+        assert _rel_err(G_a, G_ar) < 1e-2 and _rel_err(MT_a, MT_ar) < 1e-2
+
 
 @pytest.mark.sm90_only
 @pytest.mark.cula_fast
@@ -750,3 +779,94 @@ def test_sm90_kimi_cp_summaries_preserve_fp32_under_bf16_autocast(ieee_fp32_matm
             c_ac = cp_kda._compose_affine_summaries(su, tr, reverse=False, use_sm90_kernel=use_sm90)
         assert c_ac.dtype == torch.float32
         assert torch.equal(c_ac, c_ref)
+
+
+@pytest.mark.sm90_only
+@pytest.mark.cula_fast
+def test_sm90_compose_affine_pair_all_bm_regimes(ieee_fp32_matmul):
+    """Verify compose_affine_summaries_sm90 and compose_affine_pair_sm90 across BM=16/32/64 and R=0/1/16."""
+    del ieee_fp32_matmul
+    from cula.ops.kda.sm90.cp.compose import compose_affine_pair_sm90, compose_affine_summaries_sm90
+
+    device = torch.device("cuda")
+    D = 128
+    torch.manual_seed(9910)
+
+    # R=0 and R=1 edge cases (R=1 must return fresh clones without aliasing input).
+    su1 = torch.randn(1, 4, D, D, device=device, dtype=torch.float32)
+    tr1 = torch.randn(1, 4, D, D, device=device, dtype=torch.float32)
+    out1 = compose_affine_summaries_sm90(su1, tr1, reverse=False)
+    assert torch.equal(out1, su1[0]) and out1.data_ptr() != su1.data_ptr()
+    out1_h, out1_m = compose_affine_pair_sm90(su1, tr1, reverse=True)
+    assert torch.equal(out1_h, su1[0]) and out1_h.data_ptr() != su1.data_ptr()
+    assert torch.equal(out1_m, tr1[0]) and out1_m.data_ptr() != tr1.data_ptr()
+    out0 = compose_affine_summaries_sm90(su1[:0], tr1[:0], reverse=False)
+    assert out0.shape == (4, D, D) and torch.count_nonzero(out0) == 0
+
+    for H in (4, 8, 16, 32):
+        R = 9 if H == 4 else 5
+        su = torch.randn(R, H, D, D, device=device, dtype=torch.float32) * 0.03
+        tr = (
+            torch.eye(D, device=device, dtype=torch.float32) * 0.98 + torch.randn(R, H, D, D, device=device) * 0.005
+        ).contiguous()
+        for reverse in (False, True):
+            idxs = range(R - 1, -1, -1) if reverse else range(R)
+            s_ref = su[idxs[0]].clone()
+            m_ref = tr[idxs[0]].clone()
+            for idx in idxs[1:]:
+                s_ref = torch.matmul(s_ref, tr[idx]) + su[idx]
+                m_ref = torch.matmul(m_ref, tr[idx])
+            s_single = compose_affine_summaries_sm90(su, tr, reverse=reverse)
+            s_pair, m_pair = compose_affine_pair_sm90(su, tr, reverse=reverse)
+            assert (s_single - s_ref).abs().max().item() < 1e-5
+            assert (s_pair - s_ref).abs().max().item() < 1e-5
+            assert (m_pair - m_ref).abs().max().item() < 1e-5
+
+
+@pytest.mark.sm90_only
+@pytest.mark.cula_fast
+def test_sm90_kimi_cp_summaries_dual_stream_cuda_graph(ieee_fp32_matmul):
+    """Dual-stream concurrent scans and asymmetric wave-packing must capture and replay bit-identically in CUDA Graphs."""
+    del ieee_fp32_matmul
+    device = torch.device("cuda")
+    D = 128
+    torch.manual_seed(9920)
+
+    for H, T in ((4, 4096), (32, 16384)):
+        q = torch.nn.functional.normalize(torch.randn(T, H, D, device=device), dim=-1).bfloat16()
+        k = torch.nn.functional.normalize(torch.randn(T, H, D, device=device), dim=-1).bfloat16()
+        v = torch.randn(T, H, D, device=device, dtype=torch.bfloat16) * 0.25
+        do = torch.randn(T, H, D, device=device, dtype=torch.bfloat16) * 0.25
+        g = -(0.01 + 0.04 * torch.rand(T, H, D, device=device))
+        beta = torch.sigmoid(torch.randn(T, H, device=device))
+
+        for ct in (True, False):
+            hf_ref, mf_ref = sf.kda_summary_fwd_sm90(k, v, g, beta, compute_transition=ct)
+            gb_ref, mt_ref = sb.kda_summary_bwd_sm90(q, k, g, beta, do, compute_transition=ct)
+            torch.cuda.synchronize()
+
+            cap_stream = torch.cuda.Stream(device=device)
+            cap_stream.wait_stream(torch.cuda.current_stream(device))
+            with torch.cuda.stream(cap_stream):
+                sf.kda_summary_fwd_sm90(k, v, g, beta, compute_transition=ct)
+                sb.kda_summary_bwd_sm90(q, k, g, beta, do, compute_transition=ct)
+            torch.cuda.current_stream(device).wait_stream(cap_stream)
+
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=cap_stream):
+                hf_g, mf_g = sf.kda_summary_fwd_sm90(k, v, g, beta, compute_transition=ct)
+                gb_g, mt_g = sb.kda_summary_bwd_sm90(q, k, g, beta, do, compute_transition=ct)
+            hf_g.zero_()
+            gb_g.zero_()
+            if mf_g is not None:
+                mf_g.zero_()
+            if mt_g is not None:
+                mt_g.zero_()
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(hf_g, hf_ref)
+            assert torch.equal(gb_g, gb_ref)
+            if ct:
+                assert mf_g is not None and mt_g is not None
+                assert torch.equal(mf_g, mf_ref)
+                assert torch.equal(mt_g, mt_ref)

@@ -9,26 +9,28 @@ Computes exact FP32 affine boundary summaries ``(H, M)`` in ``[H, V, K]`` and
 Hopper SM90.
 
 Architecture (two-stage CuTeDSL, BT=64, K=V=128):
-  1. ``summary_fwd_k1_bt64_kernel`` (256 threads, 68 KB SMEM):
-     TMA-loads ``k`` and ``g``, computes register-resident log2 prefix sums,
-     takes a single-pass fast path for standard decays (``-100 <= G_log2 <= 0``)
-     that overwrites ``sK -> ws_kd`` in-place and aliases ``sK_inv``/``sL``/
-     ``sInv`` onto dead ``buf_g`` with zero per-element ``exp2`` in ``L`` and
+  1. ``summary_fwd_k1_bt64_kernel`` (256 threads, 68 KB SMEM -> 3 CTAs/SM):
+     TMA-loads ``k`` and ``g``, computes 128-bit vectorized register-resident
+     log2 prefix sums, takes a single-pass fast path for standard decays
+     (``-100 <= G_log2 <= 0``) that overwrites ``sK -> ws_kd`` in-place and
+     aliases ``sK_inv``/``sL``/``sInv`` onto dead ``buf_g`` with zero
+     per-element ``exp2`` in ``L``, ``stmatrix`` Tensor Core writebacks, and
      overlapped async TMA stores (with automatic overflow-free fallback for
      extreme/positive decays), then merges four exact FP32 16x16 diagonal
      inverses via BF16 Tensor Core ``mma.sync`` + ``ldmatrix.x4.trans`` Schur
      complement.
   2. ``summary_fwd_scan_h_bt64_kernel`` and ``summary_fwd_scan_m_bt64_kernel``
      (256 threads = DMA WG [32 regs] + Compute WG [240 regs], dedicated
-     zero-spill ``grid=(S, H)`` scans with ``STAGES=2`` for ``H`` and
-     triple-buffered ``STAGES=3`` for ``M``):
+     zero-spill triple-buffered ``STAGES=3`` ``grid=(S, H)`` scans launched
+     concurrently over a per-device cached auxiliary CUDA stream):
      Use zero-transpose ``K_SW128 <-> MN_SW128`` SMEM duality, full-width
      ``m64n128k16`` U-solve and persistent FP32 state updates, ``gt`` decay
      hidden behind ``INV @ sU`` WGMMA latency, and 3-barrier pipelined
      ``Acc0``/``Acc1`` state mirror writes.
-  3. Long spans compose in strict IEEE FP32 (``allow_tf32 = False``) with
-     bounded macro-strips. Compile cache keys solely on ``(device_index, H)``
-     and workspace allocation is CUDA Graph capture safe.
+  3. Multi-segment spans fuse ``(H, M)`` reduction into a single persistent
+     IEEE-FP32 ``compose_affine_pair_sm90`` launch (``allow_tf32 = False``)
+     with bounded macro-strips. Compile cache keys solely on
+     ``(device_index, H)`` and workspace allocation is CUDA Graph capture safe.
 """
 
 from __future__ import annotations
@@ -65,6 +67,28 @@ _WS_ARENA_ALIGN = 256
 _WS_ARENA: dict[tuple[str, int], list] = {}
 _WS_ARENA_MAXSIZE = 8
 _WS_VIEWS_MAXSIZE = 32
+_AUX_STREAM_CACHE: dict[int, tuple[torch.cuda.Stream, cuda_drv.CUstream, torch.cuda.Event, torch.cuda.Event]] = {}
+
+
+def _get_aux_stream(
+    device: torch.device,
+) -> tuple[torch.cuda.Stream, cuda_drv.CUstream, torch.cuda.Event, torch.cuda.Event] | None:
+    """Return per-device cached auxiliary CUDA stream + fork/join events (CUDA Graph safe)."""
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    entry = _AUX_STREAM_CACHE.get(dev_idx)
+    if entry is not None:
+        return entry
+    if torch.cuda.is_current_stream_capturing():
+        return None
+    with torch.cuda.device(device):
+        aux_stream = torch.cuda.Stream(device=device)
+        aux_custream = cuda_drv.CUstream(aux_stream.cuda_stream)
+        ev_fork = torch.cuda.Event()
+        ev_join = torch.cuda.Event()
+    entry = (aux_stream, aux_custream, ev_fork, ev_join)
+    _AUX_STREAM_CACHE[dev_idx] = entry
+    return entry
+
 
 # Named barrier ID (0 is reserved by cute.arch.barrier()).
 _BAR_COMPUTE = 1
@@ -112,20 +136,33 @@ def _make_sw128_mn_layout(mn: int, k: int, stages: int | None = None):
 
 @cute.jit
 def _inv_16x16_fp32_to_bf16(
-    sL_bf16: cute.Tensor,
-    sInv_bf16: cute.Tensor,
-    blk_off: cutlass.Int32,
+    sL_v8: cute.Tensor,
+    sInv_v8: cute.Tensor,
+    blk_idx: cutlass.Int32,
     lane: cutlass.Int32,
 ):
-    """Exact FP32 warp-shuffle inversion of diagonal 16x16 block ``(blk_off, blk_off)``."""
+    """Exact FP32 warp-shuffle inversion of diagonal 16x16 block ``(blk_idx, blk_idx)``."""
     row = lane & cutlass.Int32(15)
     half_base = lane & cutlass.Int32(16)
-    inv = cute.make_rmem_tensor(cute.make_layout((BC,), stride=(1,)), cutlass.Float32)
+    blk_off = blk_idx * cutlass.Int32(BC)
+    c8_0 = blk_idx * cutlass.Int32(2)
+    c8_1 = c8_0 + cutlass.Int32(1)
+    r_glob = blk_off + row
 
-    for p in cutlass.range_constexpr(BC):
-        is_lower = cutlass.Float32(p < row)
-        is_diag = cutlass.Float32(p == row)
-        inv[p] = cutlass.Float32(sL_bf16[blk_off + row, blk_off + p]) * is_lower + is_diag
+    inv = cute.make_rmem_tensor(cute.make_layout((BC,), stride=(1,)), cutlass.Float32)
+    r8_0 = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), cutlass.BFloat16)
+    r8_1 = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), cutlass.BFloat16)
+    cute.autovec_copy(sL_v8[(0, None, r_glob, c8_0)], r8_0)
+    cute.autovec_copy(sL_v8[(0, None, r_glob, c8_1)], r8_1)
+
+    for p in cutlass.range_constexpr(8):
+        is_lower0 = cutlass.Float32(p < row)
+        is_diag0 = cutlass.Float32(p == row)
+        inv[p] = cutlass.Float32(r8_0[p]) * is_lower0 + is_diag0
+        p8: cutlass.Constexpr[int] = p + 8
+        is_lower1 = cutlass.Float32(p8 < row)
+        is_diag1 = cutlass.Float32(p8 == row)
+        inv[p8] = cutlass.Float32(r8_1[p]) * is_lower1 + is_diag1
 
     for src_row in cutlass.range_constexpr(BC - 1):
         row_scale = -inv[src_row]
@@ -141,8 +178,11 @@ def _inv_16x16_fp32_to_bf16(
         inv[src_row] = cutlass.select_(row > cutlass.Int32(src_row), row_scale, inv[src_row])
 
     if lane < cutlass.Int32(BC):
-        for col in cutlass.range_constexpr(BC):
-            sInv_bf16[blk_off + row, blk_off + col] = cutlass.BFloat16(inv[col])
+        for p in cutlass.range_constexpr(8):
+            r8_0[p] = cutlass.BFloat16(inv[p])
+            r8_1[p] = cutlass.BFloat16(inv[p + 8])
+        cute.autovec_copy(r8_0, sInv_v8[(0, None, r_glob, c8_0)])
+        cute.autovec_copy(r8_1, sInv_v8[(0, None, r_glob, c8_1)])
     cute.arch.sync_warp()
 
 
@@ -153,25 +193,28 @@ def _mma_bf16_16x16(
     smem_thr_copy_A,
     smem_tiled_copy_Bt,
     smem_thr_copy_Bt,
+    tiled_copy_stm_l,
+    thr_stm_l,
     tCrA,
     tCrA_cv,
     tCrB,
     tCrB_cv,
     tCrC,
-    tCcC,
+    tCrC_bf16,
+    tCrC_bf16_cv,
     sA_tiles: cute.Tensor,
     a_bi: cutlass.Int32,
     a_bj0: cutlass.Int32,
     sB_tiles: cute.Tensor,
     b_bi0: cutlass.Int32,
     b_bj: cutlass.Int32,
-    sC: cute.Tensor,
-    c_r0: cutlass.Int32,
-    c_c0: cutlass.Int32,
+    sC_tiles: cute.Tensor,
+    c_bi: cutlass.Int32,
+    c_bj: cutlass.Int32,
     k_blocks: cutlass.Constexpr[int],
     negate: cutlass.Constexpr[bool],
 ):
-    """Warp-level Tensor Core (16, 16) = (+/-) A(16, 16*k_blocks) @ B(16*k_blocks, 16)."""
+    """Warp-level Tensor Core (16, 16) = (+/-) A(16, 16*k_blocks) @ B(16*k_blocks, 16) with STSM store."""
     tCrC.fill(0.0)
     for kb in cutlass.range_constexpr(k_blocks):
         cute.copy(
@@ -186,9 +229,9 @@ def _mma_bf16_16x16(
         )
         cute.gemm(tiled_mma_l, tCrC, tCrA, tCrB, tCrC)
     for ii in cutlass.range_constexpr(cute.size(tCrC)):
-        m, n = tCcC[ii]
         val = -tCrC[ii] if cutlass.const_expr(negate) else tCrC[ii]
-        sC[c_r0 + m, c_c0 + n] = cutlass.BFloat16(val)
+        tCrC_bf16[ii] = cutlass.BFloat16(val)
+    cute.copy(tiled_copy_stm_l, tCrC_bf16_cv, thr_stm_l.partition_D(sC_tiles[(None, None, c_bi, c_bj)]))
 
 
 @cute.kernel
@@ -237,7 +280,7 @@ def summary_fwd_k1_bt64_kernel(
         buf_g: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, BT * D], 128]
         buf_k: cute.struct.Align[cute.struct.MemRange[cutlass.BFloat16, BT * D], 128]
         buf_b: cute.struct.Align[cute.struct.MemRange[cutlass.BFloat16, BT * D], 128]
-        buf_ghalf: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, D], 128]
+        buf_ghalf: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, 2 * D], 128]
         buf_ganch: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, 3 * D], 128]
         buf_beta: cute.struct.Align[cute.struct.MemRange[cutlass.Float32, BT], 128]
         buf_flag: cute.struct.Align[cute.struct.MemRange[cutlass.Int32, 4], 16]
@@ -247,18 +290,19 @@ def summary_fwd_k1_bt64_kernel(
     sG = st.buf_g.get_tensor(g_smem_layout)
     sK = st.buf_k.get_tensor(sw128_64x128.outer, swizzle=sw128_64x128.inner)
     sBufB = st.buf_b.get_tensor(sw128_64x128.outer, swizzle=sw128_64x128.inner)
+    sStripSum = st.buf_b.get_tensor(cute.make_layout((16, D), stride=(D, 1)), dtype=cutlass.Float32)
     sG_k4 = st.buf_g.get_tensor(sw128_64x64_s4.outer, swizzle=sw128_64x64_s4.inner, dtype=cutlass.BFloat16)
     sG_mn4 = st.buf_g.get_tensor(sw128_mn_64x64_s4.outer, swizzle=sw128_mn_64x64_s4.inner, dtype=cutlass.BFloat16)
     sL_bf16 = sG_k4[(None, None, 2)]
     sL_T = sG_mn4[(None, None, 2)]
     sInv_pad = sG_k4[(None, None, 3)]
     sInv_T = sG_mn4[(None, None, 3)]
-    sGHalf = st.buf_ghalf.get_tensor(cute.make_layout((D,)))
+    sGHalf = st.buf_ghalf.get_tensor(cute.make_layout((2, D), stride=(D, 1)))
     sGAnch = st.buf_ganch.get_tensor(cute.make_layout((3, D), stride=(D, 1)))
     sBetaEff = st.buf_beta.get_tensor(cute.make_layout((BT,)))
     sFlag = st.buf_flag.get_tensor(cute.make_layout((4,)))
     sMbar_ptr = st.bar_kg.data_ptr()
-    # Reuse buf_b (16 KB) as sTmp_pad (8 KB) after L is built, and buf_g[0..16 KB] as sK_inv / safe sBufA!
+    # Reuse buf_b (16 KB) as sStripSum (8 KB) during prefix sum, then ws_kr (16 KB), then sTmp_pad (8 KB) in Schur!
     sTmp_pad = st.buf_b.get_tensor(sw128_64x64.outer, swizzle=sw128_64x64.inner)
     sK_inv = st.buf_g.get_tensor(sw128_64x128.outer, swizzle=sw128_64x128.inner, dtype=cutlass.BFloat16)
 
@@ -314,48 +358,109 @@ def summary_fwd_k1_bt64_kernel(
 
     cute.arch.mbarrier_wait(sMbar_ptr, cutlass.Int32(0))
 
-    # Parallel 2-half register-resident prefix sum of sG (eliminates 128 scalar sG LDS/STS per thread!).
-    col_e = tidx & cutlass.Int32(127)
-    half_e = tidx >> cutlass.Int32(7)
-    row_base = half_e * cutlass.Int32(32)
-    rG = cute.make_rmem_tensor(cute.make_layout((32,), stride=(1,)), cutlass.Float32)
+    # 16x16 vectorized (4 rows x 8 cols = 128-bit) prefix sum of sG!
+    row_grp = tidx >> cutlass.Int32(4)  # 0..15 (rows r0..r0+3)
+    col_grp = tidx & cutlass.Int32(15)  # 0..15 (cols c0..c0+7 = one 16B sw128 atom)
+    r0_v = row_grp * cutlass.Int32(4)
+    c0_v = col_grp * cutlass.Int32(8)
 
-    s_half = cutlass.Float32(0.0)
+    sG_v4 = cute.flat_divide(sG, (1, 4))
+    sStripSum_v4 = cute.flat_divide(sStripSum, (1, 4))
+    sK_v8 = cute.flat_divide(sK, (1, 8))
+    sBufB_v8 = cute.flat_divide(sBufB, (1, 8))
+    sKinv_v8 = cute.flat_divide(sK_inv, (1, 8))
+    sL_v8 = cute.flat_divide(sL_bf16, (1, 8))
+    sInv_v8 = cute.flat_divide(sInv_pad, (1, 8))
+    sTmp_v8 = cute.flat_divide(sTmp_pad, (1, 8))
+
+    c4_0 = col_grp * cutlass.Int32(2)
+    c4_1 = c4_0 + cutlass.Int32(1)
+    rG = cute.make_rmem_tensor(cute.make_layout((4, 8), stride=(8, 1)), cutlass.Float32)
+    rG4_0 = cute.make_rmem_tensor(cute.make_layout((4,), stride=(1,)), cutlass.Float32)
+    rG4_1 = cute.make_rmem_tensor(cute.make_layout((4,), stride=(1,)), cutlass.Float32)
     pos_flag = cutlass.Int32(0)
-    for rl in cutlass.range_constexpr(32):
-        r = row_base + cutlass.Int32(rl)
-        if r < actual_len:
-            gv_in = sG[r, col_e] * gate_scale_log2
-            if gv_in > cutlass.Float32(0.0):
-                pos_flag = cutlass.Int32(1)
-            s_half = s_half + gv_in
-        else:
-            sK[r, col_e] = cutlass.BFloat16(0.0)
-        rG[rl] = s_half
-    if half_e == cutlass.Int32(0):
-        sGHalf[col_e] = s_half
-        sGAnch[0, col_e] = rG[16]
+    if actual_len == cutlass.Int32(BT):
+        for rl in cutlass.range_constexpr(4):
+            rr = r0_v + cutlass.Int32(rl)
+            cute.autovec_copy(sG_v4[(0, None, rr, c4_0)], rG4_0)
+            cute.autovec_copy(sG_v4[(0, None, rr, c4_1)], rG4_1)
+            for jj in cutlass.range_constexpr(4):
+                g_lo = rG4_0[jj] * gate_scale_log2
+                g_hi = rG4_1[jj] * gate_scale_log2
+                if g_lo > cutlass.Float32(0.0) or g_hi > cutlass.Float32(0.0):
+                    pos_flag = cutlass.Int32(1)
+                if cutlass.const_expr(rl == 0):
+                    rG[0, jj] = g_lo
+                    rG[0, jj + 4] = g_hi
+                else:
+                    rG[rl, jj] = rG[rl - 1, jj] + g_lo
+                    rG[rl, jj + 4] = rG[rl - 1, jj + 4] + g_hi
+        for jj in cutlass.range_constexpr(4):
+            rG4_0[jj] = rG[3, jj]
+            rG4_1[jj] = rG[3, jj + 4]
+        cute.autovec_copy(rG4_0, sStripSum_v4[(0, None, row_grp, c4_0)])
+        cute.autovec_copy(rG4_1, sStripSum_v4[(0, None, row_grp, c4_1)])
+    else:
+        rZero8 = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), cutlass.BFloat16)
+        rZero8.fill(cutlass.BFloat16(0.0))
+        for jj in cutlass.range_constexpr(8):
+            cc = c0_v + cutlass.Int32(jj)
+            s_run = cutlass.Float32(0.0)
+            for rl in cutlass.range_constexpr(4):
+                rr = r0_v + cutlass.Int32(rl)
+                if rr < actual_len:
+                    gv_in = sG[rr, cc] * gate_scale_log2
+                    if gv_in > cutlass.Float32(0.0):
+                        pos_flag = cutlass.Int32(1)
+                    s_run = s_run + gv_in
+                rG[rl, jj] = s_run
+            sStripSum[row_grp, cc] = s_run
+        for rl in cutlass.range_constexpr(4):
+            rr = r0_v + cutlass.Int32(rl)
+            if rr >= actual_len:
+                cute.autovec_copy(rZero8, sK_v8[(0, None, rr, col_grp)])
     if pos_flag != cutlass.Int32(0):
         sFlag[0] = cutlass.Int32(1)
     cute.arch.barrier()
 
+    # 16-strip inclusive scan (2 halves x 8 strips, 0 bank conflicts on consecutive col_e).
+    col_e = tidx & cutlass.Int32(127)
+    half_e = tidx >> cutlass.Int32(7)
+    s_acc = cutlass.Float32(0.0)
+    if half_e == cutlass.Int32(0):
+        for si in cutlass.range_constexpr(8):
+            s_acc = s_acc + sStripSum[si, col_e]
+            sStripSum[si, col_e] = s_acc
+        sGHalf[0, col_e] = s_acc
+    else:
+        for si in cutlass.range_constexpr(8):
+            s_acc = s_acc + sStripSum[8 + si, col_e]
+            sStripSum[8 + si, col_e] = s_acc
+    cute.arch.barrier()
+
     if half_e == cutlass.Int32(1):
-        g_off = sGHalf[col_e]
-        for rl in cutlass.range_constexpr(32):
-            rG[rl] = rG[rl] + g_off
-        sGAnch[1, col_e] = rG[0]
-        sGAnch[2, col_e] = rG[16]
-        gt_tot = s_half + g_off
-        sGHalf[col_e] = gt_tot
+        g_off = sGHalf[0, col_e]
+        for si in cutlass.range_constexpr(8):
+            sStripSum[8 + si, col_e] = sStripSum[8 + si, col_e] + g_off
+        gt_tot = s_acc + g_off
+        sGHalf[0, col_e] = gt_tot
+        sGHalf[1, col_e] = cute.math.exp2(-gt_tot, fastmath=True)
         ws_gt[ws_slot * cutlass.Int32(D) + col_e] = cute.exp(gt_tot * cutlass.Float32(_LN2), fastmath=False)
         if gt_tot < cutlass.Float32(-100.0):
             sFlag[0] = cutlass.Int32(1)
     cute.arch.barrier()
 
-    gt_log2_c = sGHalf[col_e]
+    # Add exclusive strip prefix into rG[0..3, 0..7] before buf_b (sStripSum) is reused as ws_kr!
+    if row_grp > cutlass.Int32(0):
+        for jj in cutlass.range_constexpr(8):
+            g_prev = sStripSum[row_grp - cutlass.Int32(1), c0_v + cutlass.Int32(jj)]
+            for rl in cutlass.range_constexpr(4):
+                rG[rl, jj] = rG[rl, jj] + g_prev
+    cute.arch.barrier()
+
     use_safe = sFlag[0]
 
-    # Shared warp-level BF16 MMA (16x16x16 per warp) on bank-conflict-free K_SW128 buffers!
+    # Shared warp-level BF16 MMA (16x16x16 per warp) + STSM writeback on bank-conflict-free K_SW128 buffers!
     mma_atom_l = warp.MmaF16BF16Op(cutlass.BFloat16, cutlass.Float32, (16, 8, 16))
     tiled_mma_l = cute.make_tiled_mma(
         mma_atom_l,
@@ -371,37 +476,58 @@ def summary_fwd_k1_bt64_kernel(
         warp.LdMatrix8x8x16bOp(transpose=True, num_matrices=4),
         cutlass.BFloat16,
     )
+    copy_atom_stm_l = cute.make_copy_atom(
+        warp.StMatrix8x8x16bOp(transpose=False, num_matrices=4),
+        cutlass.BFloat16,
+    )
     smem_tiled_copy_A = cute.make_tiled_copy_A(copy_atom_ld, tiled_mma_l)
     smem_tiled_copy_B = cute.make_tiled_copy_B(copy_atom_ld, tiled_mma_l)
     smem_tiled_copy_Bt = cute.make_tiled_copy_B(copy_atom_ldt, tiled_mma_l)
+    tiled_copy_stm_l = cute.make_tiled_copy_C(copy_atom_stm_l, tiled_mma_l)
     smem_thr_copy_A = smem_tiled_copy_A.get_slice(lane)
     smem_thr_copy_B = smem_tiled_copy_B.get_slice(lane)
     smem_thr_copy_Bt = smem_tiled_copy_Bt.get_slice(lane)
+    thr_stm_l = tiled_copy_stm_l.get_slice(lane)
 
     sK_sub_tiles = cute.flat_divide(sK, (BC, 16))
     sB_sub_tiles = cute.flat_divide(sBufB, (BC, 16))
     sKinv_sub_tiles = cute.flat_divide(sK_inv, (BC, 16))
+    sL_tiles = cute.flat_divide(sL_bf16, (BC, BC))
+    sL_T_tiles = cute.flat_divide(sL_T, (BC, BC))
+    sInv_tiles = cute.flat_divide(sInv_pad, (BC, BC))
+    sInv_T_tiles = cute.flat_divide(sInv_T, (BC, BC))
+    sTmp_tiles = cute.flat_divide(sTmp_pad, (BC, BC))
+
     tCrA_l = thr_mma_l.make_fragment_A(thr_mma_l.partition_A(sK_sub_tiles[None, None, 0, 0]))
     tCrB_l = thr_mma_l.make_fragment_B(thr_mma_l.partition_B(sB_sub_tiles[None, None, 0, 0]))
     tCrC_l = thr_mma_l.make_fragment_C(tiled_mma_l.partition_shape_C((BC, BC)))
+    tCrC_bf16 = cute.make_rmem_tensor(tCrC_l.layout, cutlass.BFloat16)
     tCrA_l_cv = smem_thr_copy_A.retile(tCrA_l)
     tCrB_l_cv = smem_thr_copy_B.retile(tCrB_l)
     tCrBt_l_cv = smem_thr_copy_Bt.retile(tCrB_l)
+    tCrC_bf16_cv = thr_stm_l.retile(tCrC_bf16)
     tCcC_l = thr_mma_l.partition_C(cute.make_identity_tensor((BC, BC)))
 
     if use_safe == cutlass.Int32(0):
-        # ═══ FAST PATH (99.9% of training tiles: -100 <= G_log2 <= 0) ═══
-        # Overwrite sK -> ws_kd in-place, write sBufB -> ws_kr, and sK_inv -> k*2^{-G} (on buf_g[0..16 KB])!
-        inv_gt_c = cute.math.exp2(-gt_log2_c, fastmath=True)
-        for rl in cutlass.range_constexpr(32):
-            r = row_base + cutlass.Int32(rl)
-            kv = cutlass.Float32(sK[r, col_e])
-            gv = rG[rl]
-            e_fwd = cute.math.exp2(gv, fastmath=True)
-            e_rev = cute.math.exp2(gt_log2_c - gv, fastmath=True)
-            sK[r, col_e] = cutlass.BFloat16(kv * e_fwd)
-            sBufB[r, col_e] = cutlass.BFloat16(kv * e_rev)
-            sK_inv[r, col_e] = cutlass.BFloat16(kv * (e_rev * inv_gt_c))
+        # ═══ FAST PATH (99.9% of training tiles: -100 <= G_log2 <= 0, 100% 128-bit LDS.128/STS.128!) ═══
+        rK8 = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), cutlass.BFloat16)
+        rKd8 = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), cutlass.BFloat16)
+        rKr8 = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), cutlass.BFloat16)
+        for rl in cutlass.range_constexpr(4):
+            rr = r0_v + cutlass.Int32(rl)
+            cute.autovec_copy(sK_v8[(0, None, rr, col_grp)], rK8)
+            for jj in cutlass.range_constexpr(8):
+                cc = c0_v + cutlass.Int32(jj)
+                kv = cutlass.Float32(rK8[jj])
+                gv = rG[rl, jj]
+                e_fwd = cute.math.exp2(gv, fastmath=True)
+                e_rev = cute.math.exp2(sGHalf[0, cc] - gv, fastmath=True)
+                rKd8[jj] = cutlass.BFloat16(kv * e_fwd)
+                rKr8[jj] = cutlass.BFloat16(kv * e_rev)
+                rK8[jj] = cutlass.BFloat16(kv * (e_rev * sGHalf[1, cc]))
+            cute.autovec_copy(rKd8, sK_v8[(0, None, rr, col_grp)])
+            cute.autovec_copy(rKr8, sBufB_v8[(0, None, rr, col_grp)])
+            cute.autovec_copy(rK8, sKinv_v8[(0, None, rr, col_grp)])
 
         cute.arch.fence_view_async_shared()
         cute.arch.barrier()
@@ -412,7 +538,7 @@ def summary_fwd_k1_bt64_kernel(
             with cute.arch.elect_one():
                 cute.arch.cp_async_bulk_commit_group()
 
-        # ALL 8 WARPS 100% BUSY IN ONE SINGLE PARALLEL PASS (reading sK & sK_inv; sBufB untouched)!
+        # ALL 8 WARPS 100% BUSY IN ONE SINGLE PARALLEL PASS (STSM writeback, zero scalar STS.U16!)
         if warp_idx < 4:
             b_off_w = warp_idx * cutlass.Int32(BC)
             tCrC_l.fill(0.0)
@@ -424,11 +550,12 @@ def summary_fwd_k1_bt64_kernel(
                 cute.gemm(tiled_mma_l, tCrC_l, tCrA_l, tCrB_l, tCrC_l)
             for ii in cutlass.range_constexpr(cute.size(tCrC_l)):
                 m, n = tCcC_l[ii]
-                sL_bf16[b_off_w + m, b_off_w + n] = cutlass.BFloat16(
+                tCrC_bf16[ii] = cutlass.BFloat16(
                     cutlass.select_(m > n, tCrC_l[ii] * sBetaEff[b_off_w + m], cutlass.Float32(0.0))
                 )
+            cute.copy(tiled_copy_stm_l, tCrC_bf16_cv, thr_stm_l.partition_D(sL_tiles[(None, None, warp_idx, warp_idx)]))
             cute.arch.sync_warp()
-            _inv_16x16_fp32_to_bf16(sL_bf16, sInv_pad, b_off_w, lane)
+            _inv_16x16_fp32_to_bf16(sL_v8, sInv_v8, warp_idx, lane)
         else:
             w4 = warp_idx - cutlass.Int32(4)  # 0..3
             bi_f = cutlass.Int32(1) if w4 == 0 else (cutlass.Int32(2) if w4 < 3 else cutlass.Int32(3))
@@ -439,10 +566,10 @@ def summary_fwd_k1_bt64_kernel(
                 cute.copy(smem_tiled_copy_B, smem_thr_copy_B.partition_S(sKinv_sub_tiles[None, None, bj_f, k_blk]), tCrB_l_cv)
                 cute.gemm(tiled_mma_l, tCrC_l, tCrA_l, tCrB_l, tCrC_l)
             r_off_f = bi_f * cutlass.Int32(BC)
-            c_off_f = bj_f * cutlass.Int32(BC)
             for ii in cutlass.range_constexpr(cute.size(tCrC_l)):
-                m, n = tCcC_l[ii]
-                sL_bf16[r_off_f + m, c_off_f + n] = cutlass.BFloat16(tCrC_l[ii] * sBetaEff[r_off_f + m])
+                m, _ = tCcC_l[ii]
+                tCrC_bf16[ii] = cutlass.BFloat16(tCrC_l[ii] * sBetaEff[r_off_f + m])
+            cute.copy(tiled_copy_stm_l, tCrC_bf16_cv, thr_stm_l.partition_D(sL_tiles[(None, None, bi_f, bj_f)]))
 
             if w4 < 2:
                 # Warps 4 & 5 also compute (3, 1) and (3, 2) while warps 0..3 finish inv_16x16!
@@ -460,36 +587,46 @@ def summary_fwd_k1_bt64_kernel(
                         tCrB_l_cv,
                     )
                     cute.gemm(tiled_mma_l, tCrC_l, tCrA_l, tCrB_l, tCrC_l)
-                c_off_f2 = bj_f2 * cutlass.Int32(BC)
                 for ii in cutlass.range_constexpr(cute.size(tCrC_l)):
-                    m, n = tCcC_l[ii]
-                    sL_bf16[cutlass.Int32(48) + m, c_off_f2 + n] = cutlass.BFloat16(
-                        tCrC_l[ii] * sBetaEff[cutlass.Int32(48) + m]
-                    )
+                    m, _ = tCcC_l[ii]
+                    tCrC_bf16[ii] = cutlass.BFloat16(tCrC_l[ii] * sBetaEff[cutlass.Int32(48) + m])
+                cute.copy(tiled_copy_stm_l, tCrC_bf16_cv, thr_stm_l.partition_D(sL_tiles[(None, None, 3, bj_f2)]))
             elif w4 == 2:
-                r0 = lane >> cutlass.Int32(1)
-                c0 = (lane & cutlass.Int32(1)) << cutlass.Int32(3)
-                for j in cutlass.range_constexpr(8):
-                    sInv_pad[r0, cutlass.Int32(16) + c0 + cutlass.Int32(j)] = cutlass.BFloat16(0.0)
+                tCrC_bf16.fill(cutlass.BFloat16(0.0))
+                cute.copy(tiled_copy_stm_l, tCrC_bf16_cv, thr_stm_l.partition_D(sInv_tiles[(None, None, 0, 1)]))
             else:
-                r0 = lane >> cutlass.Int32(1)
-                c0 = (lane & cutlass.Int32(1)) << cutlass.Int32(3)
-                for j in cutlass.range_constexpr(8):
-                    sInv_pad[cutlass.Int32(32) + r0, cutlass.Int32(48) + c0 + cutlass.Int32(j)] = cutlass.BFloat16(0.0)
+                tCrC_bf16.fill(cutlass.BFloat16(0.0))
+                cute.copy(tiled_copy_stm_l, tCrC_bf16_cv, thr_stm_l.partition_D(sInv_tiles[(None, None, 2, 3)]))
         # Wait for background ws_kd/ws_kr TMA reads before buf_b is reused as sTmp_pad in Schur!
         if warp_idx == 0:
             with cute.arch.elect_one():
                 cute.arch.cp_async_bulk_wait_group(0, read=True)
         cute.arch.barrier()
     else:
-        # ═══ SAFE PATH (extreme decay G_log2 < -100 or positive g: overflow-free, exact pairwise diag!) ═══
-        # Keep inclusive prefix sum G_log2 in sG (buf_g) while staging ws_kd/ws_kr through sBufB (buf_b),
-        # so the 4 diagonal 16x16 L blocks compute exact pairwise exp2(G[i] - G[j]) without midpoint clamping.
-        for rl in cutlass.range_constexpr(32):
-            r = row_base + cutlass.Int32(rl)
-            gv = rG[rl]
-            sG[r, col_e] = gv
-            sBufB[r, col_e] = cutlass.BFloat16(cutlass.Float32(sK[r, col_e]) * cute.math.exp2(gv, fastmath=True))
+        # ═══ SAFE PATH (extreme decay G_log2 < -100 or positive g: overflow-free, exact pairwise diag, zero rG_safe!) ═══
+        # Write inclusive prefix sum G_log2 into sG (for pairwise diag L) and anchor rows (16, 32, 48) into sGAnch.
+        rK8_s = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), cutlass.BFloat16)
+        rOut8_s = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), cutlass.BFloat16)
+        for rl in cutlass.range_constexpr(4):
+            rr = r0_v + cutlass.Int32(rl)
+            cute.autovec_copy(sK_v8[(0, None, rr, col_grp)], rK8_s)
+            for jj in cutlass.range_constexpr(8):
+                gv = rG[rl, jj]
+                sG[rr, c0_v + cutlass.Int32(jj)] = gv
+                kv = cutlass.Float32(rK8_s[jj])
+                rOut8_s[jj] = cutlass.BFloat16(
+                    kv * cute.math.exp2(gv, fastmath=True) if kv != cutlass.Float32(0.0) else cutlass.Float32(0.0)
+                )
+            cute.autovec_copy(rOut8_s, sBufB_v8[(0, None, rr, col_grp)])
+        if row_grp == cutlass.Int32(4):
+            for jj in cutlass.range_constexpr(8):
+                sGAnch[0, c0_v + cutlass.Int32(jj)] = rG[0, jj]
+        elif row_grp == cutlass.Int32(8):
+            for jj in cutlass.range_constexpr(8):
+                sGAnch[1, c0_v + cutlass.Int32(jj)] = rG[0, jj]
+        elif row_grp == cutlass.Int32(12):
+            for jj in cutlass.range_constexpr(8):
+                sGAnch[2, c0_v + cutlass.Int32(jj)] = rG[0, jj]
         cute.arch.fence_view_async_shared()
         cute.arch.barrier()
         if warp_idx == 0:
@@ -499,10 +636,17 @@ def summary_fwd_k1_bt64_kernel(
                 cute.arch.cp_async_bulk_wait_group(0, read=True)
         cute.arch.barrier()
 
-        for rl in cutlass.range_constexpr(32):
-            r = row_base + cutlass.Int32(rl)
-            gv = rG[rl]
-            sBufB[r, col_e] = cutlass.BFloat16(cutlass.Float32(sK[r, col_e]) * cute.math.exp2(gt_log2_c - gv, fastmath=True))
+        for rl in cutlass.range_constexpr(4):
+            rr = r0_v + cutlass.Int32(rl)
+            cute.autovec_copy(sK_v8[(0, None, rr, col_grp)], rK8_s)
+            for jj in cutlass.range_constexpr(8):
+                kv = cutlass.Float32(rK8_s[jj])
+                rOut8_s[jj] = cutlass.BFloat16(
+                    kv * cute.math.exp2(sGHalf[0, c0_v + cutlass.Int32(jj)] - rG[rl, jj], fastmath=True)
+                    if kv != cutlass.Float32(0.0)
+                    else cutlass.Float32(0.0)
+                )
+            cute.autovec_copy(rOut8_s, sBufB_v8[(0, None, rr, col_grp)])
         cute.arch.fence_view_async_shared()
         cute.arch.barrier()
         if warp_idx == 0:
@@ -512,7 +656,8 @@ def summary_fwd_k1_bt64_kernel(
                 cute.arch.cp_async_bulk_wait_group(0, read=True)
         cute.arch.barrier()
 
-        # Exact pairwise 4x(16x16) diagonal L into sTmp_pad (buf_b), preserving small decays after large resets.
+        # Exact pairwise 4x(16x16) diagonal L into sTmp_pad (buf_b), preserving small decays after large resets
+        # and skipping zero key products so 0 * inf cannot introduce NaN.
         b_diag = tidx >> cutlass.Int32(6)
         lid = tidx & cutlass.Int32(63)
         m_diag = lid >> cutlass.Int32(2)
@@ -526,51 +671,80 @@ def summary_fwd_k1_bt64_kernel(
             if m_diag > n_diag:
                 acc_d = cutlass.Float32(0.0)
                 for dd in cutlass.range(D, unroll=1):
-                    diff_d = sG[rm_d, dd] - sG[rn_d, dd]
-                    acc_d = acc_d + (
-                        cutlass.Float32(sK[rm_d, dd]) * cutlass.Float32(sK[rn_d, dd]) * cute.math.exp2(diff_d, fastmath=True)
-                    )
+                    prod_d = cutlass.Float32(sK[rm_d, dd]) * cutlass.Float32(sK[rn_d, dd])
+                    if prod_d != cutlass.Float32(0.0):
+                        diff_d = sG[rm_d, dd] - sG[rn_d, dd]
+                        acc_d = acc_d + prod_d * cute.math.exp2(diff_d, fastmath=True)
                 sTmp_pad[rm_d, rn_d] = cutlass.BFloat16(acc_d * beta_m)
             else:
                 sTmp_pad[rm_d, rn_d] = cutlass.BFloat16(0.0)
         cute.arch.barrier()
 
         if warp_idx < 4:
-            b_off_w = warp_idx * cutlass.Int32(BC)
-            _inv_16x16_fp32_to_bf16(sTmp_pad, sInv_pad, b_off_w, lane)
+            _inv_16x16_fp32_to_bf16(sTmp_v8, sInv_v8, warp_idx, lane)
         cute.arch.barrier()
 
-        g_a1 = sGAnch[0, col_e]
-        g_a2 = sGAnch[1, col_e]
-        g_a3 = sGAnch[2, col_e]
-        d_21 = cute.math.exp2(g_a2 - g_a1, fastmath=True)
-        d_32 = cute.math.exp2(g_a3 - g_a2, fastmath=True)
-        d_31 = d_21 * d_32
-
-        if half_e == cutlass.Int32(0):
-            for rl in cutlass.range_constexpr(BC):
-                r0 = cutlass.Int32(rl)
-                r1 = cutlass.Int32(16 + rl)
-                g0 = rG[rl]
-                g1 = rG[16 + rl]
-                k0 = cutlass.Float32(sK[r0, col_e])
-                k1 = cutlass.Float32(sK[r1, col_e])
-                sK_inv[r1, col_e] = cutlass.BFloat16(k1 * cute.math.exp2(g1 - g_a1, fastmath=True))
-                b10 = k0 * cute.math.exp2(g_a1 - g0, fastmath=True)
-                sBufB[r0, col_e] = cutlass.BFloat16(b10)
-                sBufB[r1, col_e] = cutlass.BFloat16(b10 * d_21)
-                sBufB[cutlass.Int32(48) + r0, col_e] = cutlass.BFloat16(b10 * d_31)
-                sBufB[cutlass.Int32(32) + r0, col_e] = cutlass.BFloat16(k1 * cute.math.exp2(g_a2 - g1, fastmath=True))
+        # Pass A scaling directly from register-resident rG[4, 8] + sGAnch (sG is dead -> sK_inv/sL safe to write).
+        blk_rg = row_grp >> cutlass.Int32(2)  # 0..3 matching 16-row block
+        if blk_rg == cutlass.Int32(0):
+            rB2_s = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), cutlass.BFloat16)
+            rB3_s = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), cutlass.BFloat16)
+            for rl in cutlass.range_constexpr(4):
+                rr = r0_v + cutlass.Int32(rl)
+                cute.autovec_copy(sK_v8[(0, None, rr, col_grp)], rK8_s)
+                for jj in cutlass.range_constexpr(8):
+                    cc = c0_v + cutlass.Int32(jj)
+                    ga1 = sGAnch[0, cc]
+                    ga2 = sGAnch[1, cc]
+                    ga3 = sGAnch[2, cc]
+                    d21 = cute.math.exp2(ga2 - ga1, fastmath=True)
+                    d31 = d21 * cute.math.exp2(ga3 - ga2, fastmath=True)
+                    k0 = cutlass.Float32(rK8_s[jj])
+                    b10 = (
+                        k0 * cute.math.exp2(ga1 - rG[rl, jj], fastmath=True)
+                        if k0 != cutlass.Float32(0.0)
+                        else cutlass.Float32(0.0)
+                    )
+                    rOut8_s[jj] = cutlass.BFloat16(b10)
+                    rB2_s[jj] = cutlass.BFloat16(b10 * d21 if b10 != cutlass.Float32(0.0) else cutlass.Float32(0.0))
+                    rB3_s[jj] = cutlass.BFloat16(b10 * d31 if b10 != cutlass.Float32(0.0) else cutlass.Float32(0.0))
+                cute.autovec_copy(rOut8_s, sBufB_v8[(0, None, rr, col_grp)])
+                cute.autovec_copy(rB2_s, sBufB_v8[(0, None, cutlass.Int32(16) + rr, col_grp)])
+                cute.autovec_copy(rB3_s, sBufB_v8[(0, None, cutlass.Int32(48) + rr, col_grp)])
+        elif blk_rg == cutlass.Int32(1):
+            rB21_s = cute.make_rmem_tensor(cute.make_layout((8,), stride=(1,)), cutlass.BFloat16)
+            for rl in cutlass.range_constexpr(4):
+                rr = r0_v + cutlass.Int32(rl)
+                cute.autovec_copy(sK_v8[(0, None, rr, col_grp)], rK8_s)
+                for jj in cutlass.range_constexpr(8):
+                    cc = c0_v + cutlass.Int32(jj)
+                    ga1 = sGAnch[0, cc]
+                    ga2 = sGAnch[1, cc]
+                    k1 = cutlass.Float32(rK8_s[jj])
+                    gv = rG[rl, jj]
+                    rOut8_s[jj] = cutlass.BFloat16(
+                        k1 * cute.math.exp2(gv - ga1, fastmath=True) if k1 != cutlass.Float32(0.0) else cutlass.Float32(0.0)
+                    )
+                    rB21_s[jj] = cutlass.BFloat16(
+                        k1 * cute.math.exp2(ga2 - gv, fastmath=True) if k1 != cutlass.Float32(0.0) else cutlass.Float32(0.0)
+                    )
+                cute.autovec_copy(rOut8_s, sKinv_v8[(0, None, rr, col_grp)])
+                cute.autovec_copy(rB21_s, sBufB_v8[(0, None, cutlass.Int32(16) + rr, col_grp)])
         else:
-            for rl in cutlass.range_constexpr(BC):
-                r2 = cutlass.Int32(32 + rl)
-                r3 = cutlass.Int32(48 + rl)
-                sK_inv[r2, col_e] = cutlass.BFloat16(
-                    cutlass.Float32(sK[r2, col_e]) * cute.math.exp2(rG[rl] - g_a2, fastmath=True)
-                )
-                sK_inv[r3, col_e] = cutlass.BFloat16(
-                    cutlass.Float32(sK[r3, col_e]) * cute.math.exp2(rG[16 + rl] - g_a3, fastmath=True)
-                )
+            anc_idx = blk_rg - cutlass.Int32(1)  # 1 for blk 2 (ga2), 2 for blk 3 (ga3)
+            for rl in cutlass.range_constexpr(4):
+                rr = r0_v + cutlass.Int32(rl)
+                cute.autovec_copy(sK_v8[(0, None, rr, col_grp)], rK8_s)
+                for jj in cutlass.range_constexpr(8):
+                    cc = c0_v + cutlass.Int32(jj)
+                    ga = sGAnch[anc_idx, cc]
+                    kv = cutlass.Float32(rK8_s[jj])
+                    rOut8_s[jj] = cutlass.BFloat16(
+                        kv * cute.math.exp2(rG[rl, jj] - ga, fastmath=True)
+                        if kv != cutlass.Float32(0.0)
+                        else cutlass.Float32(0.0)
+                    )
+                cute.autovec_copy(rOut8_s, sKinv_v8[(0, None, rr, col_grp)])
         cute.arch.barrier()
 
         if warp_idx < 4:
@@ -582,21 +756,35 @@ def summary_fwd_k1_bt64_kernel(
                 cute.copy(smem_tiled_copy_B, smem_thr_copy_B.partition_S(sB_sub_tiles[None, None, warp_idx, k_blk]), tCrB_l_cv)
                 cute.gemm(tiled_mma_l, tCrC_l, tCrA_l, tCrB_l, tCrC_l)
             r_off_pa = bi_pa * cutlass.Int32(BC)
-            c_off_pa = bj_pa * cutlass.Int32(BC)
             for ii in cutlass.range_constexpr(cute.size(tCrC_l)):
-                m, n = tCcC_l[ii]
-                sL_bf16[r_off_pa + m, c_off_pa + n] = cutlass.BFloat16(tCrC_l[ii] * sBetaEff[r_off_pa + m])
+                m, _ = tCcC_l[ii]
+                tCrC_bf16[ii] = cutlass.BFloat16(tCrC_l[ii] * sBetaEff[r_off_pa + m])
+            cute.copy(tiled_copy_stm_l, tCrC_bf16_cv, thr_stm_l.partition_D(sL_tiles[(None, None, bi_pa, bj_pa)]))
         cute.arch.barrier()
 
-        if half_e == cutlass.Int32(0):
-            for rl in cutlass.range_constexpr(BC):
-                sBufB[rl, col_e] = cutlass.BFloat16(cutlass.Float32(sBufB[32 + rl, col_e]) * d_32)
-        else:
-            for rl in cutlass.range_constexpr(BC):
-                r2 = cutlass.Int32(32 + rl)
-                sBufB[16 + rl, col_e] = cutlass.BFloat16(
-                    cutlass.Float32(sK[r2, col_e]) * cute.math.exp2(g_a3 - rG[rl], fastmath=True)
-                )
+        if blk_rg == cutlass.Int32(1):
+            for rl in cutlass.range_constexpr(4):
+                r_loc = r0_v + cutlass.Int32(rl) - cutlass.Int32(16)
+                cute.autovec_copy(sBufB_v8[(0, None, cutlass.Int32(32) + r_loc, col_grp)], rK8_s)
+                for jj in cutlass.range_constexpr(8):
+                    cc = c0_v + cutlass.Int32(jj)
+                    d32 = cute.math.exp2(sGAnch[2, cc] - sGAnch[1, cc], fastmath=True)
+                    b21 = cutlass.Float32(rK8_s[jj])
+                    rOut8_s[jj] = cutlass.BFloat16(b21 * d32 if b21 != cutlass.Float32(0.0) else cutlass.Float32(0.0))
+                cute.autovec_copy(rOut8_s, sBufB_v8[(0, None, r_loc, col_grp)])
+        elif blk_rg == cutlass.Int32(2):
+            for rl in cutlass.range_constexpr(4):
+                rr = r0_v + cutlass.Int32(rl)
+                cute.autovec_copy(sK_v8[(0, None, rr, col_grp)], rK8_s)
+                for jj in cutlass.range_constexpr(8):
+                    cc = c0_v + cutlass.Int32(jj)
+                    k2 = cutlass.Float32(rK8_s[jj])
+                    rOut8_s[jj] = cutlass.BFloat16(
+                        k2 * cute.math.exp2(sGAnch[2, cc] - rG[rl, jj], fastmath=True)
+                        if k2 != cutlass.Float32(0.0)
+                        else cutlass.Float32(0.0)
+                    )
+                cute.autovec_copy(rOut8_s, sBufB_v8[(0, None, rr - cutlass.Int32(16), col_grp)])
         cute.arch.barrier()
 
         if warp_idx < 2:
@@ -606,28 +794,19 @@ def summary_fwd_k1_bt64_kernel(
                 cute.copy(smem_tiled_copy_A, smem_thr_copy_A.partition_S(sKinv_sub_tiles[None, None, 3, k_blk]), tCrA_l_cv)
                 cute.copy(smem_tiled_copy_B, smem_thr_copy_B.partition_S(sB_sub_tiles[None, None, warp_idx, k_blk]), tCrB_l_cv)
                 cute.gemm(tiled_mma_l, tCrC_l, tCrA_l, tCrB_l, tCrC_l)
-            c_off_pb = bj_pb * cutlass.Int32(BC)
             for ii in cutlass.range_constexpr(cute.size(tCrC_l)):
-                m, n = tCcC_l[ii]
-                sL_bf16[cutlass.Int32(48) + m, c_off_pb + n] = cutlass.BFloat16(tCrC_l[ii] * sBetaEff[cutlass.Int32(48) + m])
+                m, _ = tCcC_l[ii]
+                tCrC_bf16[ii] = cutlass.BFloat16(tCrC_l[ii] * sBetaEff[cutlass.Int32(48) + m])
+            cute.copy(tiled_copy_stm_l, tCrC_bf16_cv, thr_stm_l.partition_D(sL_tiles[(None, None, 3, bj_pb)]))
         if warp_idx == 2:
-            r0 = lane >> cutlass.Int32(1)
-            c0 = (lane & cutlass.Int32(1)) << cutlass.Int32(3)
-            for j in cutlass.range_constexpr(8):
-                sInv_pad[r0, cutlass.Int32(16) + c0 + cutlass.Int32(j)] = cutlass.BFloat16(0.0)
+            tCrC_bf16.fill(cutlass.BFloat16(0.0))
+            cute.copy(tiled_copy_stm_l, tCrC_bf16_cv, thr_stm_l.partition_D(sInv_tiles[(None, None, 0, 1)]))
         if warp_idx == 3:
-            r0 = lane >> cutlass.Int32(1)
-            c0 = (lane & cutlass.Int32(1)) << cutlass.Int32(3)
-            for j in cutlass.range_constexpr(8):
-                sInv_pad[cutlass.Int32(32) + r0, cutlass.Int32(48) + c0 + cutlass.Int32(j)] = cutlass.BFloat16(0.0)
+            tCrC_bf16.fill(cutlass.BFloat16(0.0))
+            cute.copy(tiled_copy_stm_l, tCrC_bf16_cv, thr_stm_l.partition_D(sInv_tiles[(None, None, 2, 3)]))
         cute.arch.barrier()
 
-    # Step 4: Tensor Core BF16 Schur complement merge (~64 cycles total!).
-    sL_T_tiles = cute.flat_divide(sL_T, (BC, BC))
-    sInv_tiles = cute.flat_divide(sInv_pad, (BC, BC))
-    sInv_T_tiles = cute.flat_divide(sInv_T, (BC, BC))
-    sTmp_tiles = cute.flat_divide(sTmp_pad, (BC, BC))
-
+    # Step 4: Tensor Core BF16 Schur complement merge (~64 cycles total, STSM writeback!).
     if warp_idx < 2:
         b2 = warp_idx * cutlass.Int32(2)
         _mma_bf16_16x16(
@@ -636,20 +815,23 @@ def summary_fwd_k1_bt64_kernel(
             smem_thr_copy_A,
             smem_tiled_copy_Bt,
             smem_thr_copy_Bt,
+            tiled_copy_stm_l,
+            thr_stm_l,
             tCrA_l,
             tCrA_l_cv,
             tCrB_l,
             tCrBt_l_cv,
             tCrC_l,
-            tCcC_l,
+            tCrC_bf16,
+            tCrC_bf16_cv,
             sInv_tiles,
             b2 + cutlass.Int32(1),
             b2 + cutlass.Int32(1),
             sL_T_tiles,
             b2 + cutlass.Int32(1),
             b2,
-            sTmp_pad,
-            warp_idx * cutlass.Int32(16),
+            sTmp_tiles,
+            warp_idx,
             cutlass.Int32(0),
             1,
             True,
@@ -661,21 +843,24 @@ def summary_fwd_k1_bt64_kernel(
             smem_thr_copy_A,
             smem_tiled_copy_Bt,
             smem_thr_copy_Bt,
+            tiled_copy_stm_l,
+            thr_stm_l,
             tCrA_l,
             tCrA_l_cv,
             tCrB_l,
             tCrBt_l_cv,
             tCrC_l,
-            tCcC_l,
+            tCrC_bf16,
+            tCrC_bf16_cv,
             sTmp_tiles,
             warp_idx,
             cutlass.Int32(0),
             sInv_T_tiles,
             b2,
             b2,
-            sInv_pad,
-            (b2 + cutlass.Int32(1)) * cutlass.Int32(BC),
-            b2 * cutlass.Int32(BC),
+            sInv_tiles,
+            b2 + cutlass.Int32(1),
+            b2,
             1,
             False,
         )
@@ -690,21 +875,24 @@ def summary_fwd_k1_bt64_kernel(
             smem_thr_copy_A,
             smem_tiled_copy_Bt,
             smem_thr_copy_Bt,
+            tiled_copy_stm_l,
+            thr_stm_l,
             tCrA_l,
             tCrA_l_cv,
             tCrB_l,
             tCrBt_l_cv,
             tCrC_l,
-            tCcC_l,
+            tCrC_bf16,
+            tCrC_bf16_cv,
             sInv_tiles,
             cutlass.Int32(2) + bi2,
             cutlass.Int32(2),
             sL_T_tiles,
             cutlass.Int32(2),
             bj2,
-            sTmp_pad,
-            bi2 * cutlass.Int32(BC),
-            bj2 * cutlass.Int32(BC),
+            sTmp_tiles,
+            bi2,
+            bj2,
             2,
             True,
         )
@@ -719,31 +907,34 @@ def summary_fwd_k1_bt64_kernel(
             smem_thr_copy_A,
             smem_tiled_copy_Bt,
             smem_thr_copy_Bt,
+            tiled_copy_stm_l,
+            thr_stm_l,
             tCrA_l,
             tCrA_l_cv,
             tCrB_l,
             tCrBt_l_cv,
             tCrC_l,
-            tCcC_l,
+            tCrC_bf16,
+            tCrC_bf16_cv,
             sTmp_tiles,
             bi2,
             cutlass.Int32(0),
             sInv_T_tiles,
             cutlass.Int32(0),
             bj2,
-            sInv_pad,
-            cutlass.Int32(32) + bi2 * cutlass.Int32(BC),
-            bj2 * cutlass.Int32(BC),
+            sInv_tiles,
+            cutlass.Int32(2) + bi2,
+            bj2,
             2,
             False,
         )
-    cute.arch.barrier()
-
-    # Step 5: Zero strict upper-right 32x32 quadrant of sInv_pad in-place (256 threads -> 4 stores/thr) and TMA store!
-    c_i = cutlass.Int32(32) + (tidx & cutlass.Int32(31))
-    r_grp = tidx >> cutlass.Int32(5)  # 0..7
-    for r_step in cutlass.range_constexpr(4):
-        sInv_pad[r_grp * cutlass.Int32(4) + cutlass.Int32(r_step), c_i] = cutlass.BFloat16(0.0)
+    elif warp_idx >= 4:
+        # Warps 4..7 zero the 4 upper-right 16x16 quadrants of sInv_pad IN PARALLEL with final Schur!
+        w4z = warp_idx - cutlass.Int32(4)
+        zi = w4z >> cutlass.Int32(1)
+        zj = cutlass.Int32(2) + (w4z & cutlass.Int32(1))
+        tCrC_bf16.fill(cutlass.BFloat16(0.0))
+        cute.copy(tiled_copy_stm_l, tCrC_bf16_cv, thr_stm_l.partition_D(sInv_tiles[(None, None, zi, zj)]))
     cute.arch.fence_view_async_shared()
     cute.arch.barrier()
 
@@ -849,7 +1040,7 @@ def summary_fwd_scan_h_bt64_kernel(
     is_dma_wg = warp_idx < 4
 
     smem = _make_smem_allocator()
-    STAGES: cutlass.Constexpr[int] = 2
+    STAGES: cutlass.Constexpr[int] = 3
 
     sw128_64x128_s = _make_sw128_k_layout(BT, D, STAGES)
     sw128_64x64_s = _make_sw128_k_layout(BT, BT, STAGES)
@@ -1564,7 +1755,7 @@ def run_summary_fwd_scan_h_bt64(
         cpasync.CopyBulkTensorTileG2SOp(), beta_view, beta_smem, (BT, 1)
     )
 
-    smem_bytes = 172 * 1024
+    smem_bytes = 224 * 1024
     summary_fwd_scan_h_bt64_kernel(
         tma_atom_v,
         tma_tensor_v,
@@ -1905,20 +2096,39 @@ def kda_summary_fwd_sm90(
         ts = ks.shape[0]
         device = ks.device
         total_tiles = (ts + BT - 1) // BT
-        S = _choose_num_segments_fwd(total_tiles, H, device) if nseg is None else min(nseg, total_tiles)
-        ws_kd, ws_kr, ws_gt, ws_inv, ws_beta, h_seg, m_seg = _get_or_alloc_ws(total_tiles, H, S, device)
+        sm_count = get_device_sm_count(device)
+        aux = _get_aux_stream(device) if total_tiles >= 8 else None
+        if nseg is None:
+            S = _choose_num_segments_fwd(total_tiles, H, device)
+            if aux is not None and (want_m or S > 1):
+                s_pair = max(1, min(sm_count // (2 * H), total_tiles // 8, 16))
+                if 2 * s_pair * H > S * H or (total_tiles <= 64 and s_pair >= 2 and 2 * s_pair * H == S * H):
+                    S = s_pair
+        else:
+            S = min(nseg, total_tiles)
+
+        first_tiles = (total_tiles + S - 1) // S
+        late_tiles = total_tiles - first_tiles
+        s_m_late = 0
+        if not want_m and S == 2 and late_tiles >= 16:
+            idle_sms = sm_count - 2 * H
+            s_m_late = 4 if (aux is not None and idle_sms >= max(8, H // 4) and late_tiles >= 64) else 2
+        ws_segs = max(S, s_m_late) if s_m_late > 0 else S
+        ws_kd, ws_kr, ws_gt, ws_inv, ws_beta, h_seg, m_seg = _get_or_alloc_ws(total_tiles, H, ws_segs, device)
         if S == 1:
             h_out = torch.empty((H, D, D), dtype=torch.float32, device=device)
             m_out = torch.empty((H, D, D), dtype=torch.float32, device=device) if want_m else None
             h_t, m_t = h_out, m_out
         else:
-            h_t, m_t = h_seg, m_seg
+            h_t, m_t = h_seg[:S], m_seg
         init_h_flat = init_h.contiguous().reshape(-1) if init_h is not None else h_t.reshape(-1)
         has_init_flag = 1 if init_h is not None else 0
         dev_idx = device.index if device.index is not None else 0
+        use_dual = aux is not None and (want_m or S > 1)
         with torch.cuda.device(device):
             ck1 = _get_compiled_k1(dev_idx, H)
             cscan_h, cscan_m = _get_compiled_scan(dev_idx, H)
+            cur_stream = torch.cuda.current_stream(device)
             stream = _get_current_custream(device)
             ck1(
                 ks,
@@ -1935,6 +2145,15 @@ def kda_summary_fwd_sm90(
                 beta_scale,
                 stream,
             )
+            if use_dual:
+                assert aux is not None
+                aux_stream, aux_custream, ev_fork, ev_join = aux
+                ev_fork.record(cur_stream)
+                aux_stream.wait_event(ev_fork)
+                m_stream = aux_custream
+            else:
+                m_stream = stream
+
             cscan_h(
                 vs,
                 ws_beta,
@@ -1963,15 +2182,17 @@ def kda_summary_fwd_sm90(
                     0,
                     total_tiles,
                     S,
-                    stream,
+                    m_stream,
                 )
+                if use_dual:
+                    assert aux is not None
+                    ev_join.record(aux_stream)
+                    cur_stream.wait_event(ev_join)
+                    if S == 1 and not torch.cuda.is_current_stream_capturing():
+                        m_out.record_stream(aux_stream)
             elif S > 1:
-                # Leading segment 0 does not need M; trailing segments [1..S-1]
-                # start at first_tiles = ceil(total_tiles / S).
-                first_tiles = (total_tiles + S - 1) // S
-                late_tiles = total_tiles - first_tiles
                 assert m_t is not None
-                if S == 2 and late_tiles >= 16:
+                if s_m_late > 0:
                     cscan_m(
                         ws_beta,
                         ws_kd,
@@ -1982,10 +2203,16 @@ def kda_summary_fwd_sm90(
                         total_tiles,
                         first_tiles,
                         late_tiles,
-                        2,
-                        stream,
+                        s_m_late,
+                        m_stream,
                     )
-                    h_acc = torch.matmul(torch.matmul(h_seg[0], m_seg[0]), m_seg[1])
+                    if use_dual:
+                        assert aux is not None
+                        ev_join.record(aux_stream)
+                        cur_stream.wait_event(ev_join)
+                    h_acc = h_seg[0]
+                    for i in range(s_m_late):
+                        h_acc = torch.matmul(h_acc, m_seg[i])
                     h_acc.add_(h_seg[1])
                     return h_acc.contiguous(), None
                 cscan_m(
@@ -1994,25 +2221,26 @@ def kda_summary_fwd_sm90(
                     ws_kr,
                     ws_gt,
                     ws_inv,
-                    m_t.reshape(-1),
+                    m_t[1:S].reshape(-1),
                     total_tiles,
                     first_tiles,
                     late_tiles,
                     S - 1,
-                    stream,
+                    m_stream,
                 )
-                h_acc = h_seg[0]
-                for s in range(1, S):
-                    h_acc = torch.matmul(h_acc, m_seg[s - 1]) + h_seg[s]
-                return h_acc.contiguous(), None
+                if use_dual:
+                    assert aux is not None
+                    ev_join.record(aux_stream)
+                    cur_stream.wait_event(ev_join)
+                from cula.ops.kda.sm90.cp.compose import compose_affine_summaries_sm90
+
+                return compose_affine_summaries_sm90(h_seg[:S], m_seg[:S], reverse=False), None
 
         if S == 1:
             return h_out, m_out
-        hm = torch.cat((h_seg[0], m_seg[0]), dim=-2)
-        for s in range(1, S):
-            hm = torch.matmul(hm, m_seg[s])
-            hm[:, :D, :].add_(h_seg[s])
-        return hm[:, :D, :].contiguous(), hm[:, D:, :].contiguous()
+        from cula.ops.kda.sm90.cp.compose import compose_affine_pair_sm90
+
+        return compose_affine_pair_sm90(h_seg[:S], m_seg[:S], reverse=False)
 
     with torch.amp.autocast(device_type="cuda", enabled=False):
         if T_span <= _MAX_STRIP_TOKENS or num_segments is not None:
