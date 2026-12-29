@@ -379,6 +379,11 @@ def _validate_boundary_summaries(
     return summaries
 
 
+@cache
+def _is_hopper_device(device_index: int) -> bool:
+    return torch.cuda.get_device_capability(device_index)[0] == 9
+
+
 def _compose_affine_summaries(
     state_updates: torch.Tensor,
     transitions: torch.Tensor,
@@ -405,7 +410,7 @@ def _compose_affine_summaries(
         and state_updates.is_cuda
         and state_updates.shape[2:] == (128, 128)
         and transitions.shape[2:] == (128, 128)
-        and torch.cuda.get_device_capability(state_updates.device)[0] == 9
+        and _is_hopper_device(state_updates.device.index if state_updates.device.index is not None else 0)
     ):
         return _load_hopper_native_compose_op()(state_updates, transitions, reverse=reverse)
     indices = range(num_ranks - 1, -1, -1) if reverse else range(num_ranks)
