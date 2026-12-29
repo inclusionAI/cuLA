@@ -536,6 +536,8 @@ def chunk_kda_bwd(
     **kwargs,
 ):
     assert transpose_state_layout is False, "transpose_state_layout=True is not supported for training."
+    if q.is_cuda and get_device_sm_version(q.device)[0] == 8 and cp_context is not None:
+        raise NotImplementedError("SM80 chunk KDA backward does not support FLA context parallelism (cp_context).")
 
     H, HV = q.shape[2], v.shape[2]
     G = HV // H

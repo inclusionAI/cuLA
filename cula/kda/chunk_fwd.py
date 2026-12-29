@@ -148,7 +148,13 @@ def chunk_kda_fwd(
     use_tf32_inverse: bool = True,
     unified_gref: bool = False,
 ):
-    chunk_gated_delta_rule_fwd_h, chunk_gla_fwd_o = _get_fwd_kernels_for_sm(*get_device_sm_version(q.device))
+    major, minor = get_device_sm_version(q.device)
+    if major == 8:
+        if cp_context is not None:
+            raise NotImplementedError("SM80 chunk KDA forward does not support FLA context parallelism (cp_context).")
+        if CPMode.parse(use_intracard_cp) is CPMode.FORCE:
+            raise NotImplementedError("SM80 chunk KDA forward does not support intracard CP.")
+    chunk_gated_delta_rule_fwd_h, chunk_gla_fwd_o = _get_fwd_kernels_for_sm(major, minor)
 
     # Apply gate activation
     g_org = None

@@ -125,3 +125,12 @@ def test_sm80_rejects_context_parallelism():
         chunk_kda(q, q, q, g, beta, cu_seqlens=offsets, safe_gate=True, cp_context=context)
     with pytest.raises(NotImplementedError, match="intracard CP"):
         chunk_kda(q, q, q, g, beta, safe_gate=True, use_intracard_cp=True)
+
+    from cula.kda import chunk_bwd, chunk_fwd
+
+    state = torch.zeros(1, 1, D, D, dtype=torch.float32, device="cuda")
+    A = torch.zeros(1, 64, 1, 64, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(NotImplementedError, match="SM80 chunk KDA forward"):
+        chunk_fwd.chunk_kda_fwd(q, q, q, g, beta, D**-0.5, state, False, cu_seqlens=offsets, cp_context=context)
+    with pytest.raises(NotImplementedError, match="SM80 chunk KDA backward"):
+        chunk_bwd.chunk_kda_bwd(q, q, q, beta, A, A, D**-0.5, state, q, state, cu_seqlens=offsets, cp_context=context)

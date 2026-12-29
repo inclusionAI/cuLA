@@ -364,6 +364,12 @@ def chunk_kda(
 
     use_intracard_cp = CPMode.parse(use_intracard_cp)
 
+    if q.is_cuda and get_device_sm_version(q.device)[0] == 8:
+        if cp_context is not None:
+            raise NotImplementedError("SM80 chunk KDA training does not support FLA context parallelism (cp_context).")
+        if use_intracard_cp is CPMode.FORCE:
+            raise NotImplementedError("SM80 chunk KDA training does not support intracard CP.")
+
     if "transpose_state_layout" in kwargs:
         if state_v_first:
             raise ValueError("Cannot pass both `state_v_first` and the deprecated `transpose_state_layout`.")
@@ -413,12 +419,6 @@ def chunk_kda(
             )
         if cu_seqlens.dtype != torch.int32:
             raise TypeError("cu_seqlens must be int32")
-
-    if q.is_cuda and get_device_sm_version(q.device)[0] == 8:
-        if cp_context is not None:
-            raise NotImplementedError("SM80 chunk KDA training does not support FLA context parallelism (cp_context).")
-        if use_intracard_cp is CPMode.FORCE:
-            raise NotImplementedError("SM80 chunk KDA training does not support intracard CP.")
 
     A_log, dt_bias = kwargs.pop("A_log", None), kwargs.pop("dt_bias", None)
     chunk_size = kwargs.pop("chunk_size", 64)
