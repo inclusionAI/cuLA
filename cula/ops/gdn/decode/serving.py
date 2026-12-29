@@ -1803,7 +1803,14 @@ def gdn_flush_kvbuffer_and_conv_kernel(
                         cute.autovec_copy(r_h_io, h_tile)
 
         # 2. Coalesced conv_state rollback across all 128 threads (zero atomics).
-        if cs_idx >= 0 and cs_idx < conv_lines and iw_idx >= 0 and iw_idx < inter_lines:
+        if (
+            cache_idx >= 0
+            and cache_idx < pool_size
+            and cs_idx >= 0
+            and cs_idx < conv_lines
+            and iw_idx >= 0
+            and iw_idx < inter_lines
+        ):
             t_last = m_n - 1
             if tidx < tile_v:
                 vch = 2 * H * K + i_hv * V + i_v * tile_v + tidx

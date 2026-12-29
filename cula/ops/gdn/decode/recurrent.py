@@ -72,7 +72,7 @@ _WS_WORK_UNIT_THRESHOLD = 192
 
 
 @cute.jit
-def _compute_scalar_alpha_beta(
+def _compute_scalar_alpha_beta_with_g(
     g_raw,
     b_raw,
     r_exp_A,
@@ -87,7 +87,7 @@ def _compute_scalar_alpha_beta(
     allow_neg_eigval: cutlass.Constexpr[bool],
     fast_math: cutlass.Constexpr[bool],
 ):
-    """Compute scalar decay ``alpha = exp(g)`` and scalar update gate ``beta``."""
+    """Compute scalar decay ``alpha = exp(g_log)``, update gate ``beta``, and ``g_log``."""
     g_val = cutlass.Float32(g_raw)
     if cutlass.const_expr(use_gate_in_kernel):
         x = g_val
@@ -107,7 +107,8 @@ def _compute_scalar_alpha_beta(
             g_log = -r_exp_A * sp_x
         alpha = cute.exp(g_log, fastmath=fast_math)
     else:
-        alpha = cute.exp(g_val, fastmath=fast_math)
+        g_log = g_val
+        alpha = cute.exp(g_log, fastmath=fast_math)
 
     beta = cutlass.Float32(b_raw)
     if cutlass.const_expr(apply_beta_sigmoid):
@@ -115,6 +116,41 @@ def _compute_scalar_alpha_beta(
         if cutlass.const_expr(allow_neg_eigval):
             beta = beta * cutlass.Float32(2.0)
 
+    return alpha, beta, g_log
+
+
+@cute.jit
+def _compute_scalar_alpha_beta(
+    g_raw,
+    b_raw,
+    r_exp_A,
+    r_dt_bias,
+    use_gate_in_kernel: cutlass.Constexpr[bool],
+    has_dt_bias: cutlass.Constexpr[bool],
+    use_lower_bound: cutlass.Constexpr[bool],
+    lower_bound: cutlass.Constexpr[float],
+    softplus_beta: cutlass.Constexpr[float],
+    softplus_threshold: cutlass.Constexpr[float],
+    apply_beta_sigmoid: cutlass.Constexpr[bool],
+    allow_neg_eigval: cutlass.Constexpr[bool],
+    fast_math: cutlass.Constexpr[bool],
+):
+    """Compute scalar decay ``alpha = exp(g)`` and scalar update gate ``beta``."""
+    alpha, beta, _ = _compute_scalar_alpha_beta_with_g(
+        g_raw,
+        b_raw,
+        r_exp_A,
+        r_dt_bias,
+        use_gate_in_kernel,
+        has_dt_bias,
+        use_lower_bound,
+        lower_bound,
+        softplus_beta,
+        softplus_threshold,
+        apply_beta_sigmoid,
+        allow_neg_eigval,
+        fast_math,
+    )
     return alpha, beta
 
 
@@ -683,6 +719,10 @@ def _run_gdn_mtp_recurrent_vk(
 def gdn_mtp_recurrent_ws_kernel(
     h0_source: cute.Tensor,  # [pool_size, HV, V, K] fp32 / bf16 / fp16
     intermediate_states: cute.Tensor,  # [N, T, HV, V, K] fp32
+    u_states: cute.Tensor,  # [u_slots, T, HV, V] fp32 (when cache_u_tuples)
+    k_states: cute.Tensor,  # [u_slots, T, HV, K] fp32 (when cache_u_tuples)
+    g_states: cute.Tensor,  # [u_slots, T, HV] fp32 (when cache_u_tuples)
+    inter_indices: cute.Tensor,  # [N] int32 (when cache_u_tuples)
     vec_size: cutlass.Constexpr[int],
     num_v_tiles: cutlass.Constexpr[int],
     tile_v: cutlass.Constexpr[int],
@@ -712,6 +752,7 @@ def gdn_mtp_recurrent_ws_kernel(
     ilp_rows: cutlass.Constexpr[int],
     use_smem_v: cutlass.Constexpr[bool],
     cache_intermediate_states: cutlass.Constexpr[bool],
+    cache_u_tuples: cutlass.Constexpr[bool],
     fast_math: cutlass.Constexpr[bool],
     use_lower_bound: cutlass.Constexpr[bool],
     lower_bound: cutlass.Constexpr[float],
@@ -722,6 +763,8 @@ def gdn_mtp_recurrent_ws_kernel(
     All 4 warps issue their first state-row prefetch immediately, then compute
     q/k L2Norm + scalar alpha/beta in parallel across tokens (i_t % 4 == warp_idx),
     eliminating the serial Warp-0 barrier stall observed in NCU baseline profiling.
+    When ``cache_u_tuples`` is enabled, writes lossless FP32 ``(u, k, g)`` tuples
+    for rank-1 replay (64x smaller VRAM than full ``[N, T, HV, V, K]`` snapshots).
     """
     tidx, _, _ = cute.arch.thread_idx()
     lane = tidx % 32
@@ -737,6 +780,10 @@ def gdn_mtp_recurrent_ws_kernel(
 
     pool_size = h0_source.layout.shape[0]
     cache_idx = h0_indices[i_n]
+    u_pool_size = u_states.layout.shape[0]
+    u_idx = i_n
+    if cutlass.const_expr(cache_u_tuples):
+        u_idx = inter_indices[i_n]
 
     smem = smem_allocator()
     sQ = smem.allocate_tensor(cutlass.Float32, cute.make_layout((T, K), stride=(K + 8, 1)), 16)
@@ -808,8 +855,13 @@ def gdn_mtp_recurrent_ws_kernel(
                     sQ[(i_t, k_start + c)] = r_q[c]
                     sK[(i_t, k_start + c)] = r_k[c]
 
+                if cutlass.const_expr(cache_u_tuples):
+                    if i_v == 0 and u_idx >= 0 and u_idx < u_pool_size:
+                        k_out_tile = cute.local_tile(k_states, (1, 1, 1, vec_size), (u_idx, i_t, i_hv, lane))
+                        cute.autovec_copy(r_k, cute.coalesce(k_out_tile))
+
                 if lane == 0:
-                    alpha_t, beta_t = _compute_scalar_alpha_beta(
+                    alpha_t, beta_t, g_log_t = _compute_scalar_alpha_beta_with_g(
                         g_in[i_n, i_t, i_hv],
                         b_in[i_n, i_t, i_hv],
                         r_exp_A,
@@ -826,6 +878,9 @@ def gdn_mtp_recurrent_ws_kernel(
                     )
                     sAlpha[i_t] = alpha_t
                     sBeta[i_t] = beta_t
+                    if cutlass.const_expr(cache_u_tuples):
+                        if i_v == 0 and u_idx >= 0 and u_idx < u_pool_size:
+                            g_states[(u_idx, i_t, i_hv)] = g_log_t
 
             if cutlass.const_expr(use_smem_v):
                 if tidx < tile_v:
@@ -874,12 +929,16 @@ def gdn_mtp_recurrent_ws_kernel(
                         r_red[r] = r_red[r] + cute.arch.shuffle_sync_bfly(r_red[r], offset=off, mask=-1, mask_and_clamp=31)
 
                 cute.autovec_copy(cute.local_tile(sQ, (1, vec_size), (i_t, lane)), r_q)
+                u_out = cutlass.Float32(0.0)
                 for r in cutlass.range_constexpr(ilp_rows):
                     if cutlass.const_expr(use_smem_v):
                         rv = sVdata[(i_t, v_base - i_v * tile_v + r)]
                     else:
                         rv = cutlass.Float32(v[i_n, i_t, i_hv, v_base + r])
                     v_new = (rv - r_alpha * r_red[r]) * r_beta
+                    if cutlass.const_expr(cache_u_tuples):
+                        if lane == r:
+                            u_out = v_new
                     o0 = cutlass.Float32(0.0)
                     o1 = cutlass.Float32(0.0)
                     for c in cutlass.range_constexpr(0, vec_size, 2):
@@ -890,6 +949,10 @@ def gdn_mtp_recurrent_ws_kernel(
                         o0 += h0 * r_q[c]
                         o1 += h1 * r_q[c + 1]
                     r_red[r] = o0 + o1
+
+                if cutlass.const_expr(cache_u_tuples):
+                    if u_idx >= 0 and u_idx < u_pool_size and lane < ilp_rows:
+                        u_states[(u_idx, i_t, i_hv, v_base + lane)] = u_out
 
                 for off in [16, 8, 4, 2, 1]:
                     for r in cutlass.range_constexpr(ilp_rows):
@@ -943,6 +1006,10 @@ def gdn_mtp_recurrent_ws_kernel(
 def _run_gdn_mtp_recurrent_ws(
     h0_source: cute.Tensor,
     intermediate_states: cute.Tensor,
+    u_states: cute.Tensor,
+    k_states: cute.Tensor,
+    g_states: cute.Tensor,
+    inter_indices: cute.Tensor,
     A_log: cute.Tensor,
     g_in: cute.Tensor,
     dt_bias: cute.Tensor,
@@ -971,6 +1038,7 @@ def _run_gdn_mtp_recurrent_ws(
     ilp_rows: cutlass.Constexpr[int],
     use_smem_v: cutlass.Constexpr[bool],
     cache_intermediate_states: cutlass.Constexpr[bool],
+    cache_u_tuples: cutlass.Constexpr[bool],
     fast_math: cutlass.Constexpr[bool],
     use_lower_bound: cutlass.Constexpr[bool],
     lower_bound: cutlass.Constexpr[float],
@@ -988,6 +1056,10 @@ def _run_gdn_mtp_recurrent_ws(
     gdn_mtp_recurrent_ws_kernel(
         h0_source,
         intermediate_states,
+        u_states,
+        k_states,
+        g_states,
+        inter_indices,
         vec_size,
         num_v_tiles,
         tile_v,
@@ -1017,6 +1089,7 @@ def _run_gdn_mtp_recurrent_ws(
         ilp_rows,
         use_smem_v,
         cache_intermediate_states,
+        cache_u_tuples,
         fast_math,
         use_lower_bound,
         lower_bound,
@@ -1583,6 +1656,7 @@ def _get_compiled_ws_kernel(
     allow_neg_eigval: bool,
     disable_state_update: bool,
     cache_intermediate_states: bool,
+    cache_u_tuples: bool,
     softplus_beta: float,
     softplus_threshold: float,
     use_lower_bound: bool,
@@ -1611,6 +1685,7 @@ def _get_compiled_ws_kernel(
         allow_neg_eigval,
         disable_state_update,
         cache_intermediate_states,
+        cache_u_tuples,
         softplus_beta,
         softplus_threshold,
         use_lower_bound,
@@ -1644,6 +1719,20 @@ def _get_compiled_ws_kernel(
         inter = torch.empty(1, 1, 1, 1, 1, dtype=torch.float32, device=dev)
         inter_t = dl_static(inter)
 
+    if cache_u_tuples:
+        u_buf = torch.zeros(mock_pool, T, HV, V, dtype=torch.float32, device=dev)
+        k_buf = torch.zeros(mock_pool, T, HV, K, dtype=torch.float32, device=dev)
+        g_buf = torch.zeros(mock_pool, T, HV, dtype=torch.float32, device=dev)
+        u_t = dl_compact_dyn0(u_buf)
+        k_t_buf = dl_compact_dyn0(k_buf)
+        g_t_buf = dl_compact_dyn0(g_buf)
+        inter_idx_t = dl_dyn_1d(torch.zeros(mock_n, dtype=torch.int32, device=dev))
+    else:
+        u_t = dl_static(torch.empty(1, 1, 1, 1, dtype=torch.float32, device=dev))
+        k_t_buf = dl_static(torch.empty(1, 1, 1, 1, dtype=torch.float32, device=dev))
+        g_t_buf = dl_static(torch.empty(1, 1, 1, dtype=torch.float32, device=dev))
+        inter_idx_t = dl_static(torch.empty(1, dtype=torch.int32, device=dev))
+
     if dyn_stride:
         q_t = dl_dyn_leading(q, leading_dim=3)
         k_t = dl_dyn_leading(k, leading_dim=3)
@@ -1658,6 +1747,10 @@ def _get_compiled_ws_kernel(
         _run_gdn_mtp_recurrent_ws,
         dl_compact_dyn0(h0_source),
         inter_t,
+        u_t,
+        k_t_buf,
+        g_t_buf,
+        inter_idx_t,
         dl_static(A_log),
         dl_compact_dyn0(g_in),
         dl_static(dt_bias),
@@ -1686,6 +1779,7 @@ def _get_compiled_ws_kernel(
         ilp_rows=ilp_rows,
         use_smem_v=use_smem_v,
         cache_intermediate_states=cache_intermediate_states,
+        cache_u_tuples=cache_u_tuples,
         fast_math=fast_math,
         use_lower_bound=use_lower_bound,
         lower_bound=lower_bound,
@@ -2201,6 +2295,10 @@ def gdn_decode_mtp_recurrent_ws(
     lower_bound: float | None = None,
     disable_state_update: bool = False,
     intermediate_states_buffer: torch.Tensor | None = None,
+    u_states_buffer: torch.Tensor | None = None,
+    k_states_buffer: torch.Tensor | None = None,
+    g_states_buffer: torch.Tensor | None = None,
+    intermediate_state_indices: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     state_layout: str = "vk",
     tile_v: int = -1,
@@ -2209,7 +2307,7 @@ def gdn_decode_mtp_recurrent_ws(
     fast_math: bool = True,
     opt_level: int = 3,
 ) -> torch.Tensor:
-    """4-warp parallel-token-prep SM90 GDN MTP decode."""
+    """4-warp parallel-token-prep SM90 GDN MTP decode (with optional lossless (u, k, g) tuple cache)."""
     (
         N,
         T,
@@ -2255,6 +2353,57 @@ def gdn_decode_mtp_recurrent_ws(
         allow_kv=False,
     )
 
+    tuple_present = (
+        u_states_buffer is not None,
+        k_states_buffer is not None,
+        g_states_buffer is not None,
+    )
+    cache_u_tuples = any(tuple_present)
+    if cache_u_tuples:
+        if not all(tuple_present):
+            raise ValueError("u_states_buffer, k_states_buffer, and g_states_buffer must all be provided together")
+        if cache_inter:
+            raise ValueError("Cannot enable both intermediate_states_buffer and lossless (u, k, g) tuple buffers")
+        u_slots = u_states_buffer.shape[0]
+        if (
+            u_states_buffer.dtype is not torch.float32
+            or k_states_buffer.dtype is not torch.float32
+            or g_states_buffer.dtype is not torch.float32
+        ):
+            raise TypeError("u_states_buffer, k_states_buffer, and g_states_buffer must be float32")
+        if (
+            u_states_buffer.shape != (u_slots, T, HV, V)
+            or k_states_buffer.shape != (u_slots, T, HV, K)
+            or g_states_buffer.shape != (u_slots, T, HV)
+        ):
+            raise ValueError(
+                f"Expected tuple buffers {(u_slots, T, HV, V)} / {(u_slots, T, HV, K)} / {(u_slots, T, HV)}, "
+                f"got {tuple(u_states_buffer.shape)} / {tuple(k_states_buffer.shape)} / {tuple(g_states_buffer.shape)}"
+            )
+        if not (u_states_buffer.is_contiguous() and k_states_buffer.is_contiguous() and g_states_buffer.is_contiguous()):
+            raise ValueError("u_states_buffer, k_states_buffer, and g_states_buffer must be contiguous")
+        if u_states_buffer.device != q.device or k_states_buffer.device != q.device or g_states_buffer.device != q.device:
+            raise ValueError("u/k/g tuple buffers must reside on the same CUDA device as q")
+        u_t = u_states_buffer
+        k_t_buf = k_states_buffer
+        g_t_buf = g_states_buffer
+        if intermediate_state_indices is None:
+            inter_idx_t = torch.arange(N, dtype=torch.int32, device=q.device)
+        else:
+            if intermediate_state_indices.ndim != 1 or intermediate_state_indices.shape[0] < N:
+                raise ValueError(
+                    f"intermediate_state_indices must be 1D with length >= {N}, got {tuple(intermediate_state_indices.shape)}"
+                )
+            inter_idx_t = intermediate_state_indices[:N]
+            if inter_idx_t.dtype is not torch.int32:
+                inter_idx_t = inter_idx_t.to(torch.int32)
+            inter_idx_t = inter_idx_t.contiguous()
+    else:
+        u_t = get_dummy_tensor((1, 1, 1, 1), q.device, torch.float32)
+        k_t_buf = get_dummy_tensor((1, 1, 1, 1), q.device, torch.float32)
+        g_t_buf = get_dummy_tensor((1, 1, 1), q.device, torch.float32)
+        inter_idx_t = get_dummy_tensor((1,), q.device, torch.int32)
+
     auto_tv, auto_ilp, auto_smem_v = _select_ws_config(N, HV, V, T)
     tv = auto_tv if tile_v <= 0 else tile_v
     ilp = auto_ilp if ilp_rows <= 0 else ilp_rows
@@ -2288,6 +2437,7 @@ def gdn_decode_mtp_recurrent_ws(
         bool(allow_neg_eigval),
         bool(disable_state_update),
         cache_inter,
+        cache_u_tuples,
         float(softplus_beta),
         float(softplus_threshold),
         use_lb,
@@ -2318,6 +2468,7 @@ def gdn_decode_mtp_recurrent_ws(
             allow_neg_eigval=bool(allow_neg_eigval),
             disable_state_update=bool(disable_state_update),
             cache_intermediate_states=cache_inter,
+            cache_u_tuples=cache_u_tuples,
             softplus_beta=float(softplus_beta),
             softplus_threshold=float(softplus_threshold),
             use_lower_bound=use_lb,
@@ -2326,7 +2477,24 @@ def gdn_decode_mtp_recurrent_ws(
             opt_level=opt_level,
             fast_math=fast_math,
         )
-    compiled(h0_source, inter_t, A_log_t, g_t, dt_bias_t, q, k, v, b_t, o, h0_indices, get_cached_stream(q.device))
+    compiled(
+        h0_source,
+        inter_t,
+        u_t,
+        k_t_buf,
+        g_t_buf,
+        inter_idx_t,
+        A_log_t,
+        g_t,
+        dt_bias_t,
+        q,
+        k,
+        v,
+        b_t,
+        o,
+        h0_indices,
+        get_cached_stream(q.device),
+    )
     return o
 
 
@@ -2978,10 +3146,50 @@ def gdn_decode_mtp(
     lower_bound: float | None = None,
     disable_state_update: bool = False,
     intermediate_states_buffer: torch.Tensor | None = None,
+    u_states_buffer: torch.Tensor | None = None,
+    k_states_buffer: torch.Tensor | None = None,
+    g_states_buffer: torch.Tensor | None = None,
+    intermediate_state_indices: torch.Tensor | None = None,
     out: torch.Tensor | None = None,
     state_layout: str = "vk",
 ) -> torch.Tensor:
-    """Auto-dispatched SM90 GDN MTP verify/decode (T=1..8, arbitrary GVA, vk/kv)."""
+    """Auto-dispatched SM90 GDN MTP verify/decode (T=1..8, arbitrary GVA, vk/kv).
+
+    Supports both full-state intermediate snapshots (``intermediate_states_buffer``)
+    and lossless low-rank ``(u, k, g)`` tuple caching (``u_states_buffer``,
+    ``k_states_buffer``, ``g_states_buffer`` with optional ``intermediate_state_indices``)
+    for 64x smaller verification memory footprint (``h <- exp(g) * h + outer(u, k)``).
+    """
+    if u_states_buffer is not None or k_states_buffer is not None or g_states_buffer is not None:
+        return gdn_decode_mtp_recurrent_ws(
+            q,
+            k,
+            v,
+            g=g,
+            beta=beta,
+            a=a,
+            b=b,
+            A_log=A_log,
+            dt_bias=dt_bias,
+            initial_state_source=initial_state_source,
+            initial_state_indices=initial_state_indices,
+            scale=scale,
+            use_qk_l2norm_in_kernel=use_qk_l2norm_in_kernel,
+            apply_beta_sigmoid=apply_beta_sigmoid,
+            allow_neg_eigval=allow_neg_eigval,
+            softplus_beta=softplus_beta,
+            softplus_threshold=softplus_threshold,
+            lower_bound=lower_bound,
+            disable_state_update=disable_state_update,
+            intermediate_states_buffer=intermediate_states_buffer,
+            u_states_buffer=u_states_buffer,
+            k_states_buffer=k_states_buffer,
+            g_states_buffer=g_states_buffer,
+            intermediate_state_indices=intermediate_state_indices,
+            out=out,
+            state_layout=state_layout,
+        )
+
     # Ultra-fast metadata-only Eager hot-path for standard contiguous 4D vk T>=2 launches.
     if (
         state_layout == "vk"

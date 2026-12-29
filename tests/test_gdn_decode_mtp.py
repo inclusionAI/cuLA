@@ -403,3 +403,198 @@ def test_gdn_cuda_graph_capture_and_replay():
     torch.cuda.synchronize()
     assert torch.equal(out_graph, out_eager)
     assert torch.equal(st_graph, st_eager)
+
+
+@pytest.mark.parametrize(
+    "N,T,H,HV",
+    [
+        (1, 4, 16, 32),
+        (16, 4, 16, 32),
+        (48, 4, 16, 32),
+        (4, 4, 16, 48),
+        (4, 1, 16, 32),
+    ],
+)
+def test_gdn_decode_mtp_lossless_ukg_tuples(N, T, H, HV):
+    """Lossless (u, k, g) tuple verify matches full-state snapshots via h = exp(g)*h + outer(u, k)."""
+    torch.manual_seed(7100 + N * 10 + T + HV)
+    K, V = 128, 128
+    inp = _make_gdn_inputs(N, T, H, HV, K, V, seed=7100 + N + HV)
+    dev = "cuda"
+
+    # Reference: full intermediate_states_buffer snapshot (disable_state_update=True).
+    st_ref = inp["state"].clone()
+    inter_ref = torch.zeros(N, T, HV, V, K, device=dev, dtype=torch.float32)
+    out_ref = gdn_decode_mtp(
+        inp["q"],
+        inp["k"],
+        inp["v"],
+        a=inp["a"],
+        b=inp["b"],
+        A_log=inp["A_log"],
+        dt_bias=inp["dt_bias"],
+        initial_state_source=st_ref,
+        initial_state_indices=inp["indices"],
+        disable_state_update=True,
+        intermediate_states_buffer=inter_ref,
+    )
+
+    # Candidate: lossless (u, k, g) tuple ring with non-positional intermediate_state_indices.
+    u_slots = N + 4
+    u_buf = torch.full((u_slots, T, HV, V), -99.0, device=dev, dtype=torch.float32)
+    k_buf = torch.full((u_slots, T, HV, K), -99.0, device=dev, dtype=torch.float32)
+    g_buf = torch.full((u_slots, T, HV), -99.0, device=dev, dtype=torch.float32)
+    inter_idx = (torch.arange(N, device=dev, dtype=torch.int32) + 2).contiguous()
+    # Add a sentinel -1 lane when N >= 4 to verify padded rows are untouched.
+    h0_idx = inp["indices"].clone()
+    padded_lane = N - 1 if N >= 4 else -1
+    if padded_lane >= 0:
+        h0_idx[padded_lane] = -1
+
+    st_cand = inp["state"].clone()
+    out_cand = gdn_decode_mtp(
+        inp["q"],
+        inp["k"],
+        inp["v"],
+        a=inp["a"],
+        b=inp["b"],
+        A_log=inp["A_log"],
+        dt_bias=inp["dt_bias"],
+        initial_state_source=st_cand,
+        initial_state_indices=h0_idx,
+        disable_state_update=True,
+        u_states_buffer=u_buf,
+        k_states_buffer=k_buf,
+        g_states_buffer=g_buf,
+        intermediate_state_indices=inter_idx,
+    )
+
+    # Initial state must remain bitwise unchanged.
+    assert torch.equal(st_cand, inp["state"])
+    active_n = N - 1 if padded_lane >= 0 else N
+    torch.testing.assert_close(out_cand[:active_n].float(), out_ref[:active_n].float(), atol=1e-3, rtol=1e-3)
+    if padded_lane >= 0:
+        assert (out_cand[padded_lane] == 0).all()
+        pad_slot = int(inter_idx[padded_lane])
+        assert (u_buf[pad_slot] == -99.0).all()
+        assert (k_buf[pad_slot] == -99.0).all()
+        assert (g_buf[pad_slot] == -99.0).all()
+
+    # Exact FP32 rank-1 replay: S_t = exp(g_t) * S_{t-1} + outer(u_t, k_t)
+    for n in range(active_n):
+        slot_h = int(h0_idx[n])
+        slot_u = int(inter_idx[n])
+        h = inp["state"][slot_h].clone()
+        for t in range(T):
+            alpha = torch.exp(g_buf[slot_u, t]).view(HV, 1, 1)
+            u_t = u_buf[slot_u, t].unsqueeze(-1)  # [HV, V, 1]
+            k_t = k_buf[slot_u, t].unsqueeze(-2)  # [HV, 1, K]
+            h = alpha * h + u_t * k_t
+            torch.testing.assert_close(h, inter_ref[n, t], atol=1e-5, rtol=1e-5)
+
+
+def test_gdn_decode_mtp_lossless_ukg_cuda_graph():
+    """CUDA Graph capture and bitwise replay for lossless (u, k, g) tuple verify."""
+    N, T, H, HV, K, V = 16, 4, 16, 32, 128, 128
+    inp = _make_gdn_inputs(N, T, H, HV, K, V, seed=7200)
+    dev = "cuda"
+    u_eager = torch.zeros(N + 2, T, HV, V, device=dev, dtype=torch.float32)
+    k_eager = torch.zeros(N + 2, T, HV, K, device=dev, dtype=torch.float32)
+    g_eager = torch.zeros(N + 2, T, HV, device=dev, dtype=torch.float32)
+    inter_idx = torch.arange(1, N + 1, device=dev, dtype=torch.int32)
+    out_eager = torch.empty(N, T, HV, V, device=dev, dtype=torch.bfloat16)
+
+    gdn_decode_mtp(
+        inp["q"],
+        inp["k"],
+        inp["v"],
+        a=inp["a"],
+        b=inp["b"],
+        A_log=inp["A_log"],
+        dt_bias=inp["dt_bias"],
+        initial_state_source=inp["state"],
+        initial_state_indices=inp["indices"],
+        disable_state_update=True,
+        u_states_buffer=u_eager,
+        k_states_buffer=k_eager,
+        g_states_buffer=g_eager,
+        intermediate_state_indices=inter_idx,
+        out=out_eager,
+    )
+    torch.cuda.synchronize()
+
+    u_g = torch.zeros_like(u_eager)
+    k_g = torch.zeros_like(k_eager)
+    g_g = torch.zeros_like(g_eager)
+    out_g = torch.empty_like(out_eager)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        gdn_decode_mtp(
+            inp["q"],
+            inp["k"],
+            inp["v"],
+            a=inp["a"],
+            b=inp["b"],
+            A_log=inp["A_log"],
+            dt_bias=inp["dt_bias"],
+            initial_state_source=inp["state"],
+            initial_state_indices=inp["indices"],
+            disable_state_update=True,
+            u_states_buffer=u_g,
+            k_states_buffer=k_g,
+            g_states_buffer=g_g,
+            intermediate_state_indices=inter_idx,
+            out=out_g,
+        )
+    u_g.zero_()
+    k_g.zero_()
+    g_g.zero_()
+    out_g.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(out_g, out_eager)
+    assert torch.equal(u_g, u_eager)
+    assert torch.equal(k_g, k_eager)
+    assert torch.equal(g_g, g_eager)
+
+
+def test_gdn_decode_mtp_lossless_ukg_validation():
+    """Partial tuple buffers or mixing full intermediate_states_buffer raises ValueError."""
+    N, T, H, HV, K, V = 2, 4, 4, 8, 128, 128
+    inp = _make_gdn_inputs(N, T, H, HV, K, V, seed=7300)
+    dev = "cuda"
+    u_buf = torch.zeros(N, T, HV, V, device=dev, dtype=torch.float32)
+    k_buf = torch.zeros(N, T, HV, K, device=dev, dtype=torch.float32)
+    g_buf = torch.zeros(N, T, HV, device=dev, dtype=torch.float32)
+    inter = torch.zeros(N, T, HV, V, K, device=dev, dtype=torch.float32)
+
+    with pytest.raises(ValueError, match="all be provided together"):
+        gdn_decode_mtp(
+            inp["q"],
+            inp["k"],
+            inp["v"],
+            a=inp["a"],
+            b=inp["b"],
+            A_log=inp["A_log"],
+            dt_bias=inp["dt_bias"],
+            initial_state_source=inp["state"],
+            initial_state_indices=inp["indices"],
+            u_states_buffer=u_buf,
+        )
+
+    with pytest.raises(ValueError, match="Cannot enable both"):
+        gdn_decode_mtp(
+            inp["q"],
+            inp["k"],
+            inp["v"],
+            a=inp["a"],
+            b=inp["b"],
+            A_log=inp["A_log"],
+            dt_bias=inp["dt_bias"],
+            initial_state_source=inp["state"],
+            initial_state_indices=inp["indices"],
+            intermediate_states_buffer=inter,
+            u_states_buffer=u_buf,
+            k_states_buffer=k_buf,
+            g_states_buffer=g_buf,
+        )

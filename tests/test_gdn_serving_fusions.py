@@ -526,3 +526,44 @@ def test_gdn_conv_decode_mtp_gated_norm_strided_qkvz(T):
     assert torch.equal(cs_s, cs_c)
     torch.testing.assert_close(o_strided.float(), o_contig.float(), atol=1e-4, rtol=1e-4)
     torch.testing.assert_close(st_s, st_c, atol=1e-4, rtol=1e-4)
+
+
+def test_gdn_flush_kvbuffer_and_conv_sentinel_skips_conv_rollback():
+    """Padded lane with SSM cache_idx=-1 must skip both SSM flush and conv_state rollback."""
+    torch.manual_seed(4300)
+    dev = "cuda"
+    N, T, H, HV, K, V = 3, 4, 4, 12, 128, 128
+    D = 2 * H * K + HV * V
+    st0 = torch.randn(4, HV, V, K, device=dev, dtype=torch.float32) * 0.1
+    cs0 = torch.randn(4, D, W - 1, device=dev, dtype=torch.float32) * 0.2
+    icw = torch.randn(4, T, D, W - 1, device=dev, dtype=torch.float32) * 0.5
+    d_buf = torch.randn(N, T, HV, V, device=dev, dtype=torch.float32) * 0.1
+    k_buf = torch.randn(N, T, HV, K, device=dev, dtype=torch.float32) * 0.1
+    g_buf = torch.rand(N, T, HV, device=dev, dtype=torch.float32) * 0.5 + 0.4
+    accept_lens = torch.tensor([2, 3, 4], device=dev, dtype=torch.int32)
+    # Lane 1 has SSM sentinel -1 while conv_state_indices[1] is a valid slot (1).
+    ssm_idx = torch.tensor([0, -1, 2], device=dev, dtype=torch.int32)
+    conv_idx = torch.tensor([0, 1, 2], device=dev, dtype=torch.int32)
+    inter_idx = torch.tensor([0, 1, 2], device=dev, dtype=torch.int32)
+
+    st = st0.clone()
+    cs = cs0.clone()
+    gdn_flush_kvbuffer_and_conv(
+        st,
+        ssm_idx,
+        d_buf,
+        k_buf,
+        g_buf,
+        accept_lens,
+        conv_state=cs,
+        conv_state_indices=conv_idx,
+        intermediate_conv_window=icw,
+        intermediate_state_indices=inter_idx,
+        num_q_heads=H,
+    )
+    # Slot 1 (padded lane) must remain completely untouched for both SSM and conv_state.
+    assert torch.equal(st[1], st0[1])
+    assert torch.equal(cs[1], cs0[1])
+    # Active lanes 0 and 2 must have rolled back conv_state to accept_lens - 1.
+    assert torch.equal(cs[0], icw[0, 1])
+    assert torch.equal(cs[2], icw[2, 3])
