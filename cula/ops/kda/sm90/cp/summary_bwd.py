@@ -628,51 +628,33 @@ def summary_bwd_k1_bt64_kernel(
                 cute.arch.cp_async_bulk_wait_group(0, read=True)
         cute.arch.barrier()
 
-        # Safe Path L (10 blocks): use sBufB (4 slots of 16x128) row-block by row-block!
-        clamp_hi = cutlass.Float32(115.0)
-        clamp_lo = cutlass.Float32(-115.0)
-        # 4 diagonal blocks of L (2 blocks per iteration -> slots 0,1 = A, slots 2,3 = B)
-        for pair in cutlass.range_constexpr(2):
-            b0_p: cutlass.Constexpr[int] = pair * 2
-            b_sel = cutlass.Int32(b0_p) + half_e
-            b_off = b_sel * cutlass.Int32(BC)
-            g_mid_b = cutlass.Float32(0.5) * (sG[b_off, col_e] + sG[b_off + cutlass.Int32(BC - 1), col_e])
-            for rl in cutlass.range_constexpr(BC):
-                r = b_off + cutlass.Int32(rl)
-                kv = cutlass.Float32(sK[r, col_e])
-                dm = sG[r, col_e] - g_mid_b
-                dm_c = cutlass.select_(dm > clamp_hi, clamp_hi, cutlass.select_(dm < clamp_lo, clamp_lo, dm))
-                sBufB[half_e * cutlass.Int32(BC) + cutlass.Int32(rl), col_e] = cutlass.BFloat16(
-                    kv * cute.math.exp2(dm_c, fastmath=True)
-                )
-                sBufB[cutlass.Int32(32) + half_e * cutlass.Int32(BC) + cutlass.Int32(rl), col_e] = cutlass.BFloat16(
-                    kv * cute.math.exp2(-dm_c, fastmath=True)
-                )
-            cute.arch.barrier()
-            if warp_idx < 2:
-                b_w = cutlass.Int32(b0_p) + warp_idx
-                b_off_w = b_w * cutlass.Int32(BC)
-                tCrC_l.fill(0.0)
-                for k_blk in cutlass.range_constexpr(D // 16):
-                    cute.copy(
-                        smem_tiled_copy_A,
-                        smem_thr_copy_A.partition_S(sB_sub_tiles[None, None, warp_idx, k_blk]),
-                        tCrA_l_cv,
+        # Safe Path L diagonal (4 blocks): exact pairwise exp2(G[i] - G[j]) without midpoint clamping.
+        b_diag = tidx >> cutlass.Int32(6)
+        lid = tidx & cutlass.Int32(63)
+        m_diag = lid >> cutlass.Int32(2)
+        n_base = (lid & cutlass.Int32(3)) << cutlass.Int32(2)
+        b_off_d = b_diag * cutlass.Int32(BC)
+        rm_d = b_off_d + m_diag
+        beta_m = sBetaEff[rm_d]
+        for jj in cutlass.range_constexpr(4):
+            n_diag = n_base + cutlass.Int32(jj)
+            rn_d = b_off_d + n_diag
+            if m_diag > n_diag:
+                acc_d = cutlass.Float32(0.0)
+                for dd in cutlass.range(D, unroll=1):
+                    diff_d = sG[rm_d, dd] - sG[rn_d, dd]
+                    acc_d = acc_d + (
+                        cutlass.Float32(sK[rm_d, dd]) * cutlass.Float32(sK[rn_d, dd]) * cute.math.exp2(diff_d, fastmath=True)
                     )
-                    cute.copy(
-                        smem_tiled_copy_B,
-                        smem_thr_copy_B.partition_S(sB_sub_tiles[None, None, cutlass.Int32(2) + warp_idx, k_blk]),
-                        tCrB_l_cv,
-                    )
-                    cute.gemm(tiled_mma_l, tCrC_l, tCrA_l, tCrB_l, tCrC_l)
-                for ii in cutlass.range_constexpr(cute.size(tCrC_l)):
-                    m, n = tCcC_l[ii]
-                    sL_bf16[b_off_w + m, b_off_w + n] = cutlass.BFloat16(
-                        cutlass.select_(m > n, tCrC_l[ii] * sBetaEff[b_off_w + m], cutlass.Float32(0.0))
-                    )
-                cute.arch.sync_warp()
-                _inv_16x16_fp32_to_bf16(sL_bf16, sInv_pad, b_off_w, lane)
-            cute.arch.barrier()
+                sL_bf16[rm_d, rn_d] = cutlass.BFloat16(acc_d * beta_m)
+            else:
+                sL_bf16[rm_d, rn_d] = cutlass.BFloat16(0.0)
+        cute.arch.barrier()
+
+        if warp_idx < 4:
+            b_off_w = warp_idx * cutlass.Int32(BC)
+            _inv_16x16_fp32_to_bf16(sL_bf16, sInv_pad, b_off_w, lane)
+        cute.arch.barrier()
 
         # 6 off-diagonal blocks of L: for bi = 1, 2, 3, slot 3 = A[bi], slots 0..bi-1 = B[0..bi-1]!
         for bi in cutlass.range_constexpr(1, 4):
@@ -852,47 +834,23 @@ def summary_bwd_k1_bt64_kernel(
                 cute.arch.cp_async_bulk_wait_group(0, read=True)
         cute.arch.barrier()
 
-        # Safe Path M_qk^T (10 blocks) into sInv_pad (now free!) using sBufB row-block by row-block!
+        # Safe Path M_qk^T diagonal (4 blocks): exact pairwise exp2(G[i] - G[j]) into sInv_pad (transposed).
         for rs in cutlass.range_constexpr(16):
             r_i = r_g * cutlass.Int32(16) + cutlass.Int32(rs)
             sInv_pad[r_i, c_i] = cutlass.BFloat16(0.0)
-        for pair in cutlass.range_constexpr(2):
-            b0_p: cutlass.Constexpr[int] = pair * 2
-            b_sel = cutlass.Int32(b0_p) + half_e
-            b_off = b_sel * cutlass.Int32(BC)
-            g_mid_b = cutlass.Float32(0.5) * (sG[b_off, col_e] + sG[b_off + cutlass.Int32(BC - 1), col_e])
-            for rl in cutlass.range_constexpr(BC):
-                r = b_off + cutlass.Int32(rl)
-                dm = sG[r, col_e] - g_mid_b
-                dm_c = cutlass.select_(dm > clamp_hi, clamp_hi, cutlass.select_(dm < clamp_lo, clamp_lo, dm))
-                sBufB[half_e * cutlass.Int32(BC) + cutlass.Int32(rl), col_e] = cutlass.BFloat16(
-                    cutlass.Float32(sQ[r, col_e]) * scale * cute.math.exp2(dm_c, fastmath=True)
-                )
-                sBufB[cutlass.Int32(32) + half_e * cutlass.Int32(BC) + cutlass.Int32(rl), col_e] = cutlass.BFloat16(
-                    cutlass.Float32(sK[r, col_e]) * cute.math.exp2(-dm_c, fastmath=True)
-                )
-            cute.arch.barrier()
-            if warp_idx < 2:
-                b_w = cutlass.Int32(b0_p) + warp_idx
-                b_off_w = b_w * cutlass.Int32(BC)
-                tCrC_l.fill(0.0)
-                for k_blk in cutlass.range_constexpr(D // 16):
-                    cute.copy(
-                        smem_tiled_copy_A,
-                        smem_thr_copy_A.partition_S(sB_sub_tiles[None, None, warp_idx, k_blk]),
-                        tCrA_l_cv,
+        cute.arch.barrier()
+        for jj in cutlass.range_constexpr(4):
+            n_diag = n_base + cutlass.Int32(jj)
+            rn_d = b_off_d + n_diag
+            if m_diag >= n_diag:
+                acc_q = cutlass.Float32(0.0)
+                for dd in cutlass.range(D, unroll=1):
+                    diff_d = sG[rm_d, dd] - sG[rn_d, dd]
+                    acc_q = acc_q + (
+                        cutlass.Float32(sQ[rm_d, dd]) * cutlass.Float32(sK[rn_d, dd]) * cute.math.exp2(diff_d, fastmath=True)
                     )
-                    cute.copy(
-                        smem_tiled_copy_B,
-                        smem_thr_copy_B.partition_S(sB_sub_tiles[None, None, cutlass.Int32(2) + warp_idx, k_blk]),
-                        tCrB_l_cv,
-                    )
-                    cute.gemm(tiled_mma_l, tCrC_l, tCrA_l, tCrB_l, tCrC_l)
-                for ii in cutlass.range_constexpr(cute.size(tCrC_l)):
-                    m, n = tCcC_l[ii]
-                    if m >= n:
-                        sInv_pad[b_off_w + n, b_off_w + m] = cutlass.BFloat16(tCrC_l[ii])
-            cute.arch.barrier()
+                sInv_pad[rn_d, rm_d] = cutlass.BFloat16(acc_q * scale)
+        cute.arch.barrier()
 
         for bi in cutlass.range_constexpr(1, 4):
             bi_off: cutlass.Constexpr[int] = bi * BC
@@ -2271,36 +2229,37 @@ def kda_summary_bwd_sm90(
             gm[:, :D, :].add_(g_seg[s])
         return gm[:, :D, :].contiguous(), gm[:, D:, :].contiguous()
 
-    if T_span <= _MAX_STRIP_TOKENS or num_segments is not None:
-        return run_strip(q_c, k_c, g_c, beta_f32, do_c, num_segments, compute_transition)
+    with torch.amp.autocast(device_type="cuda", enabled=False):
+        if T_span <= _MAX_STRIP_TOKENS or num_segments is not None:
+            return run_strip(q_c, k_c, g_c, beta_f32, do_c, num_segments, compute_transition)
 
-    strips = list(range(0, T_span, _MAX_STRIP_TOKENS))
-    if not compute_transition:
-        g_acc: torch.Tensor | None = None
+        strips = list(range(0, T_span, _MAX_STRIP_TOKENS))
+        if not compute_transition:
+            g_acc: torch.Tensor | None = None
+            for off in reversed(strips):
+                end = min(off + _MAX_STRIP_TOKENS, T_span)
+                g_acc, _ = run_strip(
+                    q_c[off:end],
+                    k_c[off:end],
+                    g_c[off:end],
+                    beta_f32[off:end],
+                    do_c[off:end],
+                    None,
+                    False,
+                    init_g=g_acc,
+                )
+            assert g_acc is not None
+            return g_acc.contiguous(), None
+
+        gm: torch.Tensor | None = None
         for off in reversed(strips):
             end = min(off + _MAX_STRIP_TOKENS, T_span)
-            g_acc, _ = run_strip(
-                q_c[off:end],
-                k_c[off:end],
-                g_c[off:end],
-                beta_f32[off:end],
-                do_c[off:end],
-                None,
-                False,
-                init_g=g_acc,
-            )
-        assert g_acc is not None
-        return g_acc.contiguous(), None
-
-    gm: torch.Tensor | None = None
-    for off in reversed(strips):
-        end = min(off + _MAX_STRIP_TOKENS, T_span)
-        gi, mti = run_strip(q_c[off:end], k_c[off:end], g_c[off:end], beta_f32[off:end], do_c[off:end], None, True)
-        assert mti is not None
-        if gm is None:
-            gm = torch.cat((gi, mti), dim=-2)
-        else:
-            gm = torch.matmul(gm, mti)
-            gm[:, :D, :].add_(gi)
-    assert gm is not None
-    return gm[:, :D, :].contiguous(), gm[:, D:, :].contiguous()
+            gi, mti = run_strip(q_c[off:end], k_c[off:end], g_c[off:end], beta_f32[off:end], do_c[off:end], None, True)
+            assert mti is not None
+            if gm is None:
+                gm = torch.cat((gi, mti), dim=-2)
+            else:
+                gm = torch.matmul(gm, mti)
+                gm[:, :D, :].add_(gi)
+        assert gm is not None
+        return gm[:, :D, :].contiguous(), gm[:, D:, :].contiguous()

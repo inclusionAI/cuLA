@@ -628,3 +628,125 @@ def test_sm90_kimi_cp_summaries_multidevice_cache_and_arena_isolation(ieee_fp32_
     assert torch.equal(H0.cpu(), H1.cpu()) and torch.equal(M0.cpu(), M1.cpu())
     assert torch.equal(G0.cpu(), G1.cpu()) and torch.equal(MT0.cpu(), MT1.cpu())
     assert torch.equal(C0.cpu(), C1.cpu())
+
+
+@pytest.mark.sm90_only
+@pytest.mark.cula_fast
+@pytest.mark.parametrize("gate_domain", ["log2", "log"])
+def test_sm90_kimi_cp_summaries_large_reset_followed_by_small_decay(ieee_fp32_matmul, gate_domain):
+    """Exact pairwise safe-path check: a large reset (-256) followed by a small decay (-1) must not clamp away."""
+    del ieee_fp32_matmul
+    device = torch.device("cuda")
+    D = 128
+    scale_g = 1.0 if gate_domain == "log2" else math.log(2.0)
+
+    # Exact 3-token counterexample from review: k=e0, beta=0.5, v=[0, e0, 0], g_ch0=[0, -256, -1] (log2).
+    k = torch.zeros((3, 1, D), device=device, dtype=torch.bfloat16)
+    k[:, 0, 0] = 1.0
+    q = k.clone()
+    v = torch.zeros((3, 1, D), device=device, dtype=torch.bfloat16)
+    v[1, 0, 0] = 1.0
+    dO = torch.zeros((3, 1, D), device=device, dtype=torch.bfloat16)
+    dO[2, 0, 0] = 1.0
+    beta = torch.full((3, 1), 0.5, device=device, dtype=torch.float32)
+    g = torch.zeros((3, 1, D), device=device, dtype=torch.float32)
+    g[1, 0, 0] = -256.0 * scale_g
+    g[2, 0, 0] = -1.0 * scale_g
+
+    H_out, M_out = sf.kda_summary_fwd_sm90(k, v, g, beta, gate_domain=gate_domain)
+    H_ref, M_ref = _ref_summary_fwd(k, v, g, beta, gate_domain=gate_domain)
+    assert torch.isfinite(H_out).all() and torch.isfinite(M_out).all()
+    assert abs(H_ref[0, 0, 0].item() - 0.125) < 1e-6
+    assert abs(H_out[0, 0, 0].item() - H_ref[0, 0, 0].item()) < 1e-3
+    assert _rel_err(H_out, H_ref) < 5e-3
+    assert _rel_err(M_out, M_ref) < 5e-3
+
+    G_out, MT_out = sb.kda_summary_bwd_sm90(q, k, g, beta, dO, scale=1.0, gate_domain=gate_domain)
+    G_ref, MT_ref = _ref_summary_bwd(q, k, g, beta, dO, scale=1.0, gate_domain=gate_domain)
+    assert torch.isfinite(G_out).all() and torch.isfinite(MT_out).all()
+    assert _rel_err(G_out, G_ref) < 5e-3
+    assert _rel_err(MT_out, MT_ref) < 5e-3
+
+    # Multi-subblock (T=70) random sequence with large resets followed by small decays inside & across 16-token blocks.
+    T2, H2 = 70, 2
+    torch.manual_seed(9800 + (0 if gate_domain == "log2" else 1))
+    q2 = torch.nn.functional.normalize(torch.randn(T2, H2, D, device=device), dim=-1).bfloat16()
+    k2 = torch.nn.functional.normalize(torch.randn(T2, H2, D, device=device), dim=-1).bfloat16()
+    v2 = torch.randn(T2, H2, D, device=device, dtype=torch.bfloat16) * 0.25
+    dO2 = torch.randn(T2, H2, D, device=device, dtype=torch.bfloat16) * 0.25
+    beta2 = torch.sigmoid(torch.randn(T2, H2, device=device)) * 0.5
+    g2 = -(0.02 + 0.05 * torch.rand(T2, H2, D, device=device)) * scale_g
+    # Inject large resets at tokens 5, 19, 47 followed by small decays.
+    g2[5, :, :32] = -256.0 * scale_g
+    g2[6, :, :32] = -1.0 * scale_g
+    g2[19, :, 32:64] = -300.0 * scale_g
+    g2[20, :, 32:64] = -0.5 * scale_g
+    g2[47, :, 64:] = -240.0 * scale_g
+    g2[48, :, 64:] = -0.25 * scale_g
+
+    H2_out, M2_out = sf.kda_summary_fwd_sm90(k2, v2, g2, beta2, gate_domain=gate_domain)
+    H2_ref, M2_ref = _ref_summary_fwd(k2, v2, g2, beta2, gate_domain=gate_domain)
+    assert _rel_err(H2_out, H2_ref) < 1.5e-2
+    assert _rel_err(M2_out, M2_ref) < 1.5e-2
+
+    G2_out, MT2_out = sb.kda_summary_bwd_sm90(q2, k2, g2, beta2, dO2, scale=D**-0.5, gate_domain=gate_domain)
+    G2_ref, MT2_ref = _ref_summary_bwd(q2, k2, g2, beta2, dO2, scale=D**-0.5, gate_domain=gate_domain)
+    assert _rel_err(G2_out, G2_ref) < 1.5e-2
+    assert _rel_err(MT2_out, MT2_ref) < 1.5e-2
+
+
+@pytest.mark.sm90_only
+@pytest.mark.cula_fast
+def test_sm90_kimi_cp_summaries_preserve_fp32_under_bf16_autocast(ieee_fp32_matmul):
+    """Multi-segment, multi-strip, and rank composition must stay FP32 inside torch.autocast('cuda', bfloat16)."""
+    del ieee_fp32_matmul
+    from cula.distributed import kda as cp_kda
+
+    device = torch.device("cuda")
+    H, D = 4, 128
+    torch.manual_seed(9900)
+
+    # Exact review repro: T=1024, H=4, num_segments=2 (both compute_transition=True and False), plus unequal span T=128.
+    for T, nseg in ((1024, 2), (128, 1)):
+        q = torch.nn.functional.normalize(torch.randn(T, H, D, device=device), dim=-1).bfloat16()
+        k = torch.nn.functional.normalize(torch.randn(T, H, D, device=device), dim=-1).bfloat16()
+        v = torch.randn(T, H, D, device=device, dtype=torch.bfloat16) * 0.25
+        dO = torch.randn(T, H, D, device=device, dtype=torch.bfloat16) * 0.25
+        g = -(0.01 + 0.04 * torch.rand(T, H, D, device=device))
+        beta = torch.sigmoid(torch.randn(T, H, device=device))
+
+        for ct in (True, False):
+            h_ref, m_ref = sf.kda_summary_fwd_sm90(k, v, g, beta, num_segments=nseg, compute_transition=ct)
+            g_ref, mt_ref = sb.kda_summary_bwd_sm90(q, k, g, beta, dO, num_segments=nseg, compute_transition=ct)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                h_ac, m_ac = sf.kda_summary_fwd_sm90(k, v, g, beta, num_segments=nseg, compute_transition=ct)
+                g_ac, mt_ac = sb.kda_summary_bwd_sm90(q, k, g, beta, dO, num_segments=nseg, compute_transition=ct)
+            assert h_ac.dtype == torch.float32 and g_ac.dtype == torch.float32
+            assert torch.equal(h_ac, h_ref) and torch.equal(g_ac, g_ref)
+            if ct:
+                assert m_ac is not None and mt_ac is not None
+                assert m_ac.dtype == torch.float32 and mt_ac.dtype == torch.float32
+                assert torch.equal(m_ac, m_ref) and torch.equal(mt_ac, mt_ref)
+
+    # Multi-strip (> _MAX_STRIP_TOKENS) under autocast.
+    T_long, H_long = 34000, 2
+    q_l = torch.nn.functional.normalize(torch.randn(T_long, H_long, D, device=device), dim=-1).bfloat16()
+    k_l = torch.nn.functional.normalize(torch.randn(T_long, H_long, D, device=device), dim=-1).bfloat16()
+    v_l = torch.randn(T_long, H_long, D, device=device, dtype=torch.bfloat16) * 0.2
+    do_l = torch.randn(T_long, H_long, D, device=device, dtype=torch.bfloat16) * 0.2
+    g_l = torch.full((T_long, H_long, D), -1e-4, device=device, dtype=torch.float32)
+    b_l = torch.full((T_long, H_long), 1e-2, device=device, dtype=torch.float32)
+    with torch.autocast("cuda", dtype=torch.bfloat16):
+        hl, ml = sf.kda_summary_fwd_sm90(k_l, v_l, g_l, b_l, compute_transition=True)
+        gl, mtl = sb.kda_summary_bwd_sm90(q_l, k_l, g_l, b_l, do_l, compute_transition=True)
+    assert hl.dtype == ml.dtype == gl.dtype == mtl.dtype == torch.float32
+
+    # Rank composition fallback & SM90 kernel under autocast.
+    su = torch.randn(3, H, D, D, device=device, dtype=torch.float32) * 0.1
+    tr = torch.randn(3, H, D, D, device=device, dtype=torch.float32) * 0.08
+    for use_sm90 in (False, True):
+        c_ref = cp_kda._compose_affine_summaries(su, tr, reverse=False, use_sm90_kernel=use_sm90)
+        with torch.autocast("cuda", dtype=torch.bfloat16):
+            c_ac = cp_kda._compose_affine_summaries(su, tr, reverse=False, use_sm90_kernel=use_sm90)
+        assert c_ac.dtype == torch.float32
+        assert torch.equal(c_ac, c_ref)
