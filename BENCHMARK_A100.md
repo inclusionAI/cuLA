@@ -65,6 +65,21 @@ python benchmarks/bench_kda_sm90_prefill.py --mode both --heads 64
 
 This command reproduces the timing tables only: it discards final states and does not run compute-sanitizer. The `ht` parity figures were measured separately with final states enabled, and sanitizer was run on the full dense, dense tail, and packed varlen tail cases listed above.
 
+## Full SM80 chunk KDA training orchestration
+
+`cula.kda.chunk_kda` now runs forward + backward on SM80-family GPUs. The orchestration
+routes SM80 to the shared Triton delta-H forward, W/U recompute, and forward/backward
+intra kernels, then dispatches the fused WY `dq+kg` primitive to the SM80 CuTe DSL kernel
+(`cula/ops/kda/sm80/bwd_wy_dqkg.py`). SM90/SM100 dispatch branches are unchanged; SM80
+CP (`cp_context` / forced intracard CP) is explicitly rejected.
+
+### Validation
+
+- A100-40GB pytest: `tests/test_kda_chunk_sm80.py` + `tests/test_kda_chunk_api_compat.py` +
+  `tests/test_kda_bwd_wy_dqkg_sm80.py` `69 passed`.
+- Coverage: fixed-length `T=64/128`, packed varlen, GVA (`H=1,HV=2`), recompute on/off,
+  SM80->Triton dispatch even when `CULA_KDA_BWD_INTRA_BACKEND=cutedsl`, and SM80 CP rejection.
+
 ## KDA backward WY dq+kg (`kda_bwd_wy_dqkg_sm80`)
 
 Correctness-first SM80 port (`cula/ops/kda/sm80/bwd_wy_dqkg.py`), one 128-thread CTA per

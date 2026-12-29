@@ -12,7 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""SM90/SM100 modular chunk KDA forward orchestration."""
+"""SM80/SM90/SM100 modular chunk KDA forward orchestration."""
 
 import functools
 
@@ -50,7 +50,7 @@ def _sm90_triton_chunk_gated_delta_rule_fwd_h(
     cu_seqlens_cpu: torch.Tensor | None = None,
     use_intracard_cp=None,
 ):
-    """FLA Triton delta-H adapter for the SM90 forward path."""
+    """FLA Triton delta-H adapter shared by the SM80/SM90 forward paths."""
     del persistent, _no_cp
     if CPMode.parse(use_intracard_cp) is CPMode.FORCE:
         raise NotSplittableError("SM90 chunk training does not support forced intracard CP.")
@@ -86,7 +86,7 @@ def _sm90_triton_chunk_gla_fwd_o(
     is_varlen: bool = False,
     persistent: bool = True,
 ):
-    """FLA Triton output adapter for the SM90 forward path."""
+    """FLA Triton output adapter shared by the SM80/SM90 forward paths."""
     del is_varlen, persistent
     h_fla = h.flatten(0, 1) if h.dim() == 5 else h
     out = _triton_chunk_gla_fwd_o_gk(
@@ -110,7 +110,7 @@ def _sm90_triton_chunk_gla_fwd_o(
 
 @functools.cache
 def _get_fwd_kernels_for_sm(major: int, minor: int):
-    if major == 9 and minor == 0:
+    if major == 8 or (major == 9 and minor == 0):
         return _sm90_triton_chunk_gated_delta_rule_fwd_h, _sm90_triton_chunk_gla_fwd_o
     if major == 10 and minor in (0, 3):
         from cula.ops.kda.sm100.delta_h import chunk_gated_delta_rule_fwd_h
@@ -119,7 +119,7 @@ def _get_fwd_kernels_for_sm(major: int, minor: int):
         return chunk_gated_delta_rule_fwd_h, chunk_gla_fwd_o
     raise RuntimeError(
         f"Unsupported CUDA compute capability sm_{major}{minor}. "
-        "Only sm90a (Hopper) and Blackwell (SM100/SM103) are supported."
+        "Only sm80 (Ampere), sm90a (Hopper) and Blackwell (SM100/SM103) are supported."
     )
 
 

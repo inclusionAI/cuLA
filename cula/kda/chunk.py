@@ -31,6 +31,7 @@ from cula.kda.chunk_bwd import chunk_kda_bwd
 from cula.kda.chunk_fwd import chunk_kda_fwd
 from cula.ops.kda.cp_mode import CPMode
 from cula.ops.kda.index import validated_cu_seqlens_cpu
+from cula.utils import get_device_sm_version
 
 
 class ChunkKDAFunction(torch.autograd.Function):
@@ -412,6 +413,12 @@ def chunk_kda(
             )
         if cu_seqlens.dtype != torch.int32:
             raise TypeError("cu_seqlens must be int32")
+
+    if q.is_cuda and get_device_sm_version(q.device)[0] == 8:
+        if cp_context is not None:
+            raise NotImplementedError("SM80 chunk KDA training does not support FLA context parallelism (cp_context).")
+        if use_intracard_cp is CPMode.FORCE:
+            raise NotImplementedError("SM80 chunk KDA training does not support intracard CP.")
 
     A_log, dt_bias = kwargs.pop("A_log", None), kwargs.pop("dt_bias", None)
     chunk_size = kwargs.pop("chunk_size", 64)
