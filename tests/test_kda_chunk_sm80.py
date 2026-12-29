@@ -8,6 +8,8 @@ from __future__ import annotations
 import pytest
 import torch
 
+pytest.importorskip("triton")
+
 pytestmark = [
     pytest.mark.kda_fast,
     pytest.mark.skipif(
@@ -86,6 +88,40 @@ def test_sm80_varlen_training_matches_recurrence():
 
 def test_sm80_gva_training_matches_recurrence():
     _check_training([64], value_heads=2)
+
+
+def test_sm80_training_accepts_unaligned_contiguous_inputs():
+    from cula.kda import chunk_kda
+
+    torch.manual_seed(2027)
+    shape = (1, 64, 1, D)
+    q, k, v = [torch.randn(shape, device="cuda", dtype=torch.bfloat16) for _ in range(3)]
+    k = torch.nn.functional.normalize(k.float(), dim=-1).to(k.dtype)
+    g = -torch.rand(shape, device="cuda", dtype=torch.float32) * 0.04
+    beta = torch.rand((1, 64, 1), device="cuda", dtype=torch.float32)
+    dout = torch.randn_like(v)
+
+    def run(inputs):
+        out, _ = chunk_kda(*inputs, safe_gate=True)
+        out.backward(dout)
+        torch.cuda.synchronize()
+        return [out.detach(), *(x.grad for x in inputs)]
+
+    aligned_inputs = [x.detach().clone().requires_grad_() for x in (q, k, v, g, beta)]
+    aligned = run(aligned_inputs)
+
+    def offset(t):
+        flat = torch.empty(t.numel() + 1, dtype=t.dtype, device=t.device)
+        view = flat[1:].view(t.shape)
+        view.copy_(t)
+        view.requires_grad_(True)
+        assert view.is_contiguous() and view.is_leaf and view.data_ptr() % 16 != 0
+        return view
+
+    offset_inputs = [offset(x) for x in (q, k, v, g, beta)]
+    actual = run(offset_inputs)
+    for name, got, ref in zip(("output", "dq", "dk", "dv", "dg", "dbeta"), actual, aligned, strict=True):
+        assert torch.allclose(got.float(), ref.float(), atol=2e-2, rtol=2e-2), name
 
 
 def test_sm80_dispatch_routes_to_triton_backends(monkeypatch):

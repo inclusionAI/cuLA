@@ -377,6 +377,10 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
     tl.store(p_db, b_db.to(p_db.dtype.element_ty), boundary_check=(0,))
 
 
+def _align16(t: torch.Tensor) -> torch.Tensor:
+    return t if t.data_ptr() % 16 == 0 else t.clone()
+
+
 def chunk_kda_bwd_dAv(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -655,6 +659,8 @@ def chunk_kda_bwd(
     del w, u, qg, kg
 
     chunk_kda_bwd_wy_dqkg_fused_impl = _select_chunk_kda_bwd_wy_dqkg_fused(q, v)
+    if q.is_cuda and get_device_sm_version(q.device)[0] == 8:
+        q, k, v, v_new, g, beta, Akk, do, dv, h, dh = (_align16(t) for t in (q, k, v, v_new, g, beta, Akk, do, dv, h, dh))
     dq, dk, dv, db, dg, dAkk = chunk_kda_bwd_wy_dqkg_fused_impl(
         q=q,
         k=k,
