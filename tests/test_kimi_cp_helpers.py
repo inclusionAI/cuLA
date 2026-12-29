@@ -196,6 +196,21 @@ def test_affine_summary_composition_uses_causal_order_in_both_directions():
     assert forward.item() == 18.0  # (0 * 5 + 2) * 7 + 4
     assert reverse.item() == 22.0  # (0 * 7 + 4) * 5 + 2
 
+    # One-rank shortcut must return an independent clone (never alias a reusable transport buffer).
+    one_update = torch.tensor([3.5], dtype=torch.float32).reshape(1, 1, 1, 1)
+    one_transition = torch.tensor([1.0], dtype=torch.float32).reshape(1, 1, 1, 1)
+    single = cp._compose_affine_summaries(one_update, one_transition, reverse=False)
+    one_update.fill_(99.0)
+    assert single.dtype == torch.float32
+    assert single.item() == 3.5
+
+    # Fallback rank composition must remain FP32 under autocast.
+    with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+        fwd_ac = cp._compose_affine_summaries(updates, transitions, reverse=False)
+        rev_ac = cp._compose_affine_summaries(updates, transitions, reverse=True)
+    assert fwd_ac.dtype == torch.float32 and rev_ac.dtype == torch.float32
+    assert fwd_ac.item() == 18.0 and rev_ac.item() == 22.0
+
 
 def test_ieee_composition_validation_precedes_cuda_collectives():
     original = cp.torch.backends.cuda.matmul.allow_tf32
@@ -266,7 +281,7 @@ def test_hopper_state_probe_rejects_in_kernel_backward_transforms():
         plan_name=None,
         summary_plan_name=None,
     )
-    for option in ("use_qk_l2norm_in_kernel", "use_beta_sigmoid_in_kernel", "safe_gate"):
+    for option in ("use_qk_l2norm_in_kernel", "use_beta_sigmoid_in_kernel", "allow_neg_eigval", "safe_gate"):
         values = dict(base)
         values[option] = True
         try:
@@ -275,6 +290,16 @@ def test_hopper_state_probe_rejects_in_kernel_backward_transforms():
             assert option in str(error)
         else:
             raise AssertionError(f"SM90 accepted unsupported Hopper option {option}")
+
+    for domain in ("log2", "linear"):
+        values = dict(base)
+        values["gate_domain"] = domain
+        try:
+            cp._validate_hopper_state_probe_options(cp._KdaOptions(**values))
+        except ValueError as error:
+            assert "gate_domain" in str(error)
+        else:
+            raise AssertionError(f"SM90 accepted unsupported Hopper gate_domain={domain!r}")
 
     options = cp._KdaOptions(**base)
     for name, kwargs in (
@@ -329,7 +354,7 @@ def test_hopper_native_summary_autograd_avoids_state_probes_and_redundant_bwd(mo
         scale=0.5,
         use_qk_l2norm_in_kernel=False,
         use_beta_sigmoid_in_kernel=False,
-        allow_neg_eigval=True,
+        allow_neg_eigval=False,
         safe_gate=False,
         lower_bound=None,
         gate_domain="log",
@@ -399,20 +424,20 @@ def test_hopper_native_summary_autograd_avoids_state_probes_and_redundant_bwd(mo
     assert counts == {"summary_fwd": 1, "summary_bwd": 1, "attention": 1, "backward": 1}
     assert observed["fwd_span_len"] == plan.last_boundary_tokens
     assert observed["bwd_span_len"] == plan.first_boundary_tokens
-    expected_fwd_kwargs = {"allow_neg_eigval": True, "gate_domain": "log"}
+    expected_fwd_kwargs = {"allow_neg_eigval": False, "gate_domain": "log"}
     if multiple_documents:
         expected_fwd_kwargs["compute_transition"] = False
     assert observed["fwd_kwargs"] == expected_fwd_kwargs
     expected_bwd_kwargs = {
         "scale": 0.5,
-        "allow_neg_eigval": True,
+        "allow_neg_eigval": False,
         "gate_domain": "log",
         "compute_transition": False,
     }
     assert observed["bwd_kwargs"] == expected_bwd_kwargs
     assert observed["init_shape"] == (plan.num_local_sequences, heads, value_dim, key_dim)
     assert observed["d_final_shape"] == (plan.num_local_sequences, heads, value_dim, key_dim)
-    assert observed["bwd_allow_neg"] is True
+    assert observed["bwd_allow_neg"] is False
     assert len(grads) == 10
 
 

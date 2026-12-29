@@ -399,7 +399,7 @@ def _compose_affine_summaries(
     if num_ranks == 0:
         return state_updates.new_zeros(state_updates.shape[1:])
     if num_ranks == 1:
-        return state_updates[0].contiguous()
+        return state_updates[0].clone(memory_format=torch.contiguous_format)
     if (
         use_sm90_kernel
         and state_updates.is_cuda
@@ -409,9 +409,10 @@ def _compose_affine_summaries(
     ):
         return _load_hopper_native_compose_op()(state_updates, transitions, reverse=reverse)
     indices = range(num_ranks - 1, -1, -1) if reverse else range(num_ranks)
-    state = state_updates[indices[0]]
-    for index in indices[1:]:
-        state = torch.matmul(state, transitions[index]) + state_updates[index]
+    with torch.amp.autocast(device_type=state_updates.device.type, enabled=False):
+        state = state_updates[indices[0]]
+        for index in indices[1:]:
+            state = torch.matmul(state, transitions[index]) + state_updates[index]
     return state.contiguous()
 
 
@@ -420,14 +421,18 @@ def _validate_hopper_state_probe_options(
     a_log: torch.Tensor | None = None,
     dt_bias: torch.Tensor | None = None,
 ) -> None:
-    """Reject transformations unsupported by the Hopper backward engine."""
+    """Reject transformations unsupported by the pinned cuDNN Hopper engine."""
     unsupported = []
     if options.use_qk_l2norm_in_kernel:
         unsupported.append("use_qk_l2norm_in_kernel")
     if options.use_beta_sigmoid_in_kernel:
         unsupported.append("use_beta_sigmoid_in_kernel")
+    if options.allow_neg_eigval:
+        unsupported.append("allow_neg_eigval")
     if options.safe_gate:
         unsupported.append("safe_gate")
+    if options.gate_domain != "log":
+        unsupported.append(f"gate_domain={options.gate_domain!r}")
     if a_log is not None:
         unsupported.append("a_log")
     if dt_bias is not None:
@@ -435,8 +440,9 @@ def _validate_hopper_state_probe_options(
     if unsupported:
         names = ", ".join(unsupported)
         raise ValueError(
-            "SM90 Kimi CP requires canonicalized q/k, beta, and log-space g because "
-            f"the cuDNN Hopper backward engine does not support in-kernel transforms: {names}"
+            "SM90 Kimi CP requires canonicalized q/k, beta (allow_neg_eigval=False), and "
+            "natural-log g (gate_domain='log') because the pinned cuDNN Hopper engine does "
+            f"not support these options without in-kernel transforms: {names}"
         )
 
 
@@ -536,7 +542,8 @@ def _supports_hopper_native_summary(
         and v.dtype == torch.bfloat16
         and g.dtype == torch.float32
         and beta.dtype in (torch.float32, torch.bfloat16)
-        and options.gate_domain in ("log", "log2")
+        and options.gate_domain == "log"
+        and not options.allow_neg_eigval
     )
 
 
@@ -1197,6 +1204,9 @@ def cudnn_kda_cp(
         )
         return attention_outputs[0]
     resolved_backend = _resolve_kimi_cp_backend(backend, q.device)
+    if resolved_backend in ("hopper-native-summary", "hopper-state-probe"):
+        _validate_hopper_state_probe_options(options, a_log, dt_bias)
+        _validate_ieee_fp32_composition(q.device)
     if resolved_backend == "hopper-native-summary":
         if not _supports_hopper_native_summary(q, k, v, g, beta, options):
             if backend == "auto":
@@ -1204,14 +1214,13 @@ def cudnn_kda_cp(
             else:
                 raise ValueError(
                     "backend='hopper-native-summary' requires matching non-GVA q/k/v/g shapes "
-                    f"with K=V=128, BF16 q/k/v, FP32 g, FP32/BF16 beta, and gate_domain in ('log', 'log2'); "
-                    f"got q={tuple(q.shape)}({q.dtype}), k={tuple(k.shape)}({k.dtype}), "
+                    "with K=V=128, BF16 q/k/v, FP32 g, FP32/BF16 beta, gate_domain='log', and "
+                    f"allow_neg_eigval=False; got q={tuple(q.shape)}({q.dtype}), k={tuple(k.shape)}({k.dtype}), "
                     f"v={tuple(v.shape)}({v.dtype}), g={tuple(g.shape)}({g.dtype}), "
-                    f"beta={tuple(beta.shape)}({beta.dtype}), gate_domain={options.gate_domain!r}"
+                    f"beta={tuple(beta.shape)}({beta.dtype}), gate_domain={options.gate_domain!r}, "
+                    f"allow_neg_eigval={options.allow_neg_eigval}"
                 )
     if resolved_backend == "hopper-native-summary":
-        _validate_hopper_state_probe_options(options, a_log, dt_bias)
-        _validate_ieee_fp32_composition(q.device)
         return _CudnnKdaCPHopperNative.apply(
             q.contiguous(),
             k.contiguous(),
@@ -1225,8 +1234,6 @@ def cudnn_kda_cp(
             resolved_transport,
         )
     if resolved_backend == "hopper-state-probe":
-        _validate_hopper_state_probe_options(options, a_log, dt_bias)
-        _validate_ieee_fp32_composition(q.device)
         return _CudnnKdaCPHopper.apply(
             q.contiguous(),
             k.contiguous(),

@@ -138,11 +138,17 @@ reject an enabled PyTorch TF32 matmul policy; callers must retain
 contract cannot silently change with a process-global setting.
 
 The Hopper backward engine requires canonical inputs: normalized q/k,
-post-sigmoid beta, and log-space g. Framework adapters must apply q/k
-normalization, beta sigmoid, and safe-gate conversion before calling cuLA so
-PyTorch owns those outer chain-rule gradients. The SM90 backend rejects the
-corresponding in-kernel flags instead of silently producing incomplete gate
-gradients.
+post-sigmoid beta (`allow_neg_eigval=False`), and natural-log g
+(`gate_domain="log"`). Framework adapters must apply q/k normalization, beta
+sigmoid (and any `2 * sigmoid(beta)` scaling for negative eigenvalues), and
+safe-gate / log-domain conversion before calling cuLA so PyTorch owns those
+outer chain-rule gradients. The SM90 `cudnn_kda_cp` wrapper rejects unsupported
+in-kernel flags, `gate_domain != "log"`, and `allow_neg_eigval=True` before
+boundary communication rather than failing in the pinned cuDNN apply step or
+silently producing incomplete gradients. The standalone SM90 summary operators
+(`kda_summary_fwd_sm90` and `kda_summary_bwd_sm90`) additionally support
+`gate_domain="log2"` and `allow_neg_eigval=True` for direct callers that supply
+their own apply engine.
 
 The ordinary cuDNN Hopper backward state contract requires one FP32 state row
 per local sequence; its `state_indices` indirection is forward-only. The SM90
