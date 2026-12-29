@@ -47,6 +47,10 @@ _LAZY = {
         "cula.ops.kda.sm100.bwd_wy_dqkg",
         "chunk_kda_bwd_wy_dqkg_fused",
     ),
+    "kda_bwd_wy_dqkg_sm80": (
+        "cula.ops.kda.sm80.bwd_wy_dqkg",
+        "chunk_kda_bwd_wy_dqkg_fused",
+    ),
     "kda_bwd_wy_dqkg_sm90": (
         "cula.ops.kda.sm90.bwd_wy_dqkg",
         "chunk_kda_bwd_wy_dqkg_fused",

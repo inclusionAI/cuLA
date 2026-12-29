@@ -112,13 +112,15 @@ def _select_recompute_w_u_backend(device: torch.device):
 
 def _select_chunk_kda_bwd_wy_dqkg_fused(q: torch.Tensor, v: torch.Tensor):
     major, minor = get_device_sm_version(q.device)
+    if major == 8:
+        return importlib.import_module("cula.ops.kda.sm80.bwd_wy_dqkg").chunk_kda_bwd_wy_dqkg_fused
     if major == 9 and minor == 0:
         return importlib.import_module("cula.ops.kda.sm90.bwd_wy_dqkg").chunk_kda_bwd_wy_dqkg_fused
     if major == 10 and minor in (0, 3):
         return chunk_kda_bwd_wy_dqkg_fused_cutedsl
     raise RuntimeError(
         f"Unsupported CUDA compute capability sm_{major}{minor}. "
-        "Only sm90a (Hopper) and Blackwell (SM100/SM103) are supported."
+        "Only sm80 (Ampere), sm90a (Hopper) and Blackwell (SM100/SM103) are supported."
     )
 
 
