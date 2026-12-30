@@ -24,7 +24,7 @@ CTA atomically announces that its read is complete; the last arrival writes the
 rolled q/k history and resets the per-stream counter. This avoids relying on
 unspecified CUDA block scheduling order while preserving single-kernel launch.
 
-Dispatch (variant="auto"): large_batch if N*HV>=512 or (T>=8 and N*HV>=64), else small_batch (graph-timed, H200).
+Dispatch (variant="auto"): large_batch if N*HV>=512 or (T>=8 and N*HV>=64), else small_batch.
 """
 
 import logging
@@ -1267,7 +1267,7 @@ def kda_conv_decode_mtp_verify(
     use_qk_l2norm_in_kernel: bool = True,
     bv: int = -1,
     variant: str = "auto",  # "small_batch" (2-warp small/medium-batch) / "large_batch" (8-warp large-batch) / "auto"
-    bvw: int = -1,  # large_batch: v-cols per warp (tile_v = 8*bvw); -1 = auto (8 on H200)
+    bvw: int = -1,  # large_batch: v-cols per warp (tile_v = 8*bvw), -1 selects a divisor automatically
     out: torch.Tensor | None = None,
 ):
     H, HV, K, V = num_q_heads, num_v_heads, head_k_dim, head_v_dim

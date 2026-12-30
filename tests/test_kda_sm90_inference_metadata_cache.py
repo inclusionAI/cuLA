@@ -89,6 +89,13 @@ def test_sm90_varlen_inference_cpu_mirror_caches_by_values_and_tracks_mutation()
     "use_cp,cu_vals", [(False, [0, 10, 32]), (False, [0, 128, 256]), (True, [0, 2049, 4096]), ("direct", [0, 2049, 4096])]
 )
 def test_sm90_varlen_inference_cuda_graph_capture_with_cpu_mirror(use_cp, cu_vals):
+    from cula.ops.kda.sm90 import k2
+    from cula.ops.kda.sm90.cp import merge
+
+    order_cache = k2._IDENTITY_ORDER_CACHE
+    merge_cache = merge._PER_SEQ_TENSOR_CACHE
+    order_cache.clear()
+    merge_cache.clear()
     q, k, v, g, beta, A_log, dt_bias = _make_varlen_inputs(T=cu_vals[-1], H=2, D=128, seed=1)
 
     sm90_fwd._VARLEN_METADATA_CACHE.clear()
@@ -156,12 +163,26 @@ def test_sm90_varlen_inference_cuda_graph_capture_with_cpu_mirror(use_cp, cu_val
         assert captured_meta is warmed_meta
         ref = weakref.ref(captured_meta)
         del captured_meta, warmed_meta
+        if use_cp:
+            (key,) = merge_cache
+            index_refs = [weakref.ref(t) for t in merge_cache[key]]
+        else:
+            (key,) = order_cache
+            index_refs = [weakref.ref(order_cache[key])]
         with torch.cuda.stream(capture_stream):
             for i in range(1, sm90_fwd._VARLEN_LAYOUT_CACHE_MAXSIZE + 2):
                 mirror = torch.tensor([0, i, 512], dtype=torch.int32)
                 sm90_fwd._get_or_build_varlen_metadata(mirror.cuda(), mirror)
                 sm90_fwd._get_or_build_varlen_layout((i, 512 - i), q.device, torch.int32)
+            if use_cp:
+                for n in range(1, merge._PER_SEQ_TENSOR_CACHE_MAXSIZE + 2):
+                    merge._get_per_seq_tensors(((0, n),), q.device)
+            else:
+                for n in range(3, k2._IDENTITY_ORDER_CACHE_MAXSIZE + 4):
+                    k2._get_identity_order(n, q.device)
         capture_stream.synchronize()
+        assert key not in (merge_cache if use_cp else order_cache)
+        assert all(r() is not None for r in index_refs)
         assert all(meta is not ref() for meta in sm90_fwd._VARLEN_VALUES_METADATA_CACHE.values())
         assert ref() is not None
         out_graph.zero_()
@@ -173,6 +194,7 @@ def test_sm90_varlen_inference_cuda_graph_capture_with_cpu_mirror(use_cp, cu_val
         torch.testing.assert_close(state_captured, state_ref, atol=0.0, rtol=0.0)
         del graph, cu_gpu
         assert ref() is None
+        assert all(r() is None for r in index_refs)
 
 
 @pytest.mark.skipif(not _is_sm90(), reason="SM90 KDA prefill requires Hopper GPU")

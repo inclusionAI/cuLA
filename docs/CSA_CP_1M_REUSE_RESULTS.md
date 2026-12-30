@@ -1,6 +1,6 @@
-# B300 CP8: 31 one-million-token layouts with four-layer plan reuse
+# Four-layer plan reuse across 31 one-million-token layouts with CP8
 
-All **31 historical THD distributions** were rerun on eight B300 GPUs using
+The CP8 rerun covered **31 historical THD distributions** using
 cuLA `b65230095daaf2f3232f932fd6e6f085997bcab2`. Each pack contains exactly 1,048,576 tokens.
 Contiguous, complete per-document zigzag and planner use the same four sets
 of synthetic layer inputs. Each policy prepares one host plan and one device
@@ -180,7 +180,7 @@ history and is not attributed as an individual policy's live storage.
 ```bash
 OMP_NUM_THREADS=4 torchrun --standalone --nproc-per-node=8 \
   -m benchmarks.bench_csa_cp_reuse \
-  --profile benchmarks/profiles/thd_selection_b300_cp8.json \
+  --profile benchmarks/profiles/thd_selection_cp8.json \
   --output-dir results/csa-1m-reuse --layers 4 \
   --warmups 2 --repeats 7 --prepare-repeats 5 \
   --min-gain-ms 0 --source-revision <tested-commit>

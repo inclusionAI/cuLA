@@ -591,9 +591,14 @@ def _dispatch_cute(
         n_qk, n_cc, total_tiles * HV * K1_D, T_total * HV, q.device, beta.dtype
     )
 
+    seq_order = None
     if static_cu is not None and torch.cuda.is_current_stream_capturing():
+        from cula.ops.kda.sm90.k2 import _get_identity_order
+
+        # Pass the exact buffer we retain, even if another launch evicts it.
+        seq_order = _get_identity_order(k2_cu_seqlens_tiles.numel() - 1, v.device)
         # All workspace views share the same arena storage.
-        _retain_for_replay(static_cu, varlen_meta, k2_cu_seqlens_tiles, ws_qd)
+        _retain_for_replay(static_cu, varlen_meta, k2_cu_seqlens_tiles, ws_qd, seq_order)
 
     # K1 reads beta from its original packed [T, HV] layout and emits raw beta
     # into ws_beta (tail rows = -80); K2 reads ws_beta directly, so no
@@ -636,6 +641,7 @@ def _dispatch_cute(
         state_transposed=state_transposed,
         v_tile_starts=k2_v_tile_starts,
         v_tile_actual_lens=k2_v_tile_actual_lens,
+        seq_order=seq_order,
     )
 
     if need_t_pad:

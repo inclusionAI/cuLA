@@ -7,7 +7,8 @@ model measurement. The 31 shapes contain exactly 1,048,576 tokens each.
 
 ## Setup and accounting
 
-- H20-3e: two nodes, eight GPUs per node, real CP16. B300: one node, real CP8.
+- CP16 spans two nodes with eight ranks each. CP8 uses a single node.
+  Compare policies within each configuration, since the test environments differ.
 - cuDNN Frontend commit `855ccd77ba9efed22441fd454f7cc0206a068e94`, backend 9.20.0.48, CuTeDSL 4.8.1.
 - KDA: H32, K=V=128, batch invariant enabled; CSA MLA-absorb: H64, D576, V512; indexer: H64/D128, Top-K512, ratio-4 pooling.
 - Non-deterministic selection/pooling/sparse backward. The transport never changes dtypes; pool gradients retain the per-loss-rank ordering before FP32 accumulation.
@@ -22,7 +23,7 @@ C = contiguous; Z = complete per-document zigzag; P = calibrated selection plann
 All table times are milliseconds. The machine-readable [results](results/thd_selection_20261115.json)
 include per-policy preparation, memory, errors and original record hashes.
 
-| Case | Docs | H20 C | H20 Z | H20 P | B300 C | B300 Z | B300 P |
+| Case | Docs | CP16 C | CP16 Z | CP16 P | CP8 C | CP8 Z | CP8 P |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | 20s2l | 22 | 1770.25 | 1361.15 | 1326.95 | 606.72 | 525.02 | 523.09 |
 | count-mixed-1000-1long | 1000 | 1738.30 | 1107.86 | 1078.85 | 564.92 | 480.15 | 466.27 |
@@ -56,7 +57,7 @@ include per-policy preparation, memory, errors and original record hashes.
 | single | 1 | 2908.84 | 1934.28 | 1926.76 | 879.36 | 667.50 | 664.84 |
 | uniform | 64 | 653.51 | 690.32 | 657.16 | 261.74 | 267.41 | 261.72 |
 
-| Metric | H20 CP16 | B300 CP8 |
+| Metric | CP16 | CP8 |
 |---|---:|---:|
 | Largest P slowdown vs faster C/Z, steady | 1.541% | 0.304% |
 | Largest P slowdown vs faster C/Z, prepare + one iteration | 4.038% | 5.188% |
@@ -72,7 +73,7 @@ These results do **not** show universal optimality or a strict <3% preparation
 guarantee. The complete planner preparation is larger than its net incremental
 cost over contiguous, and the fresh-layout metric is more conservative than
 steady-state throughput. Preparation was sampled once per case, so host jitter
-is visible. Profile margins are explicit: 5% plus 40 ms on H20 and 20 ms on B300.
+is visible. Profile margins are explicit: 5% plus 40 ms for CP16 and 20 ms for CP8.
 
 ## Precision and calibration
 
@@ -80,8 +81,8 @@ All 186 policy/shape/platform results passed finite-value checks. Forward, inver
 and both autograd row-marker checks were bitwise exact. Every policy used the
 same source input fingerprints and compared all 14 output/gradient tensors
 against a lossless CPU copy of contiguous results. KDA output and all five KDA
-gradients had zero difference. Worst CSA relative RMS was 0.145868% on H20 and
-0.161238% on B300; maximum auxiliary KL absolute differences were 3.2014e-10
+gradients had zero difference. Worst CSA relative RMS was 0.145868% for CP16 and
+0.161238% for CP8; maximum auxiliary KL absolute differences were 3.2014e-10
 and 1.7462e-10. These are auxiliary indexer losses, not training loss results.
 
 Four additional small FP32 attention/teacher/KL/pooling-gradient fixtures per
@@ -92,7 +93,7 @@ it does not independently prove the selector's discrete ranking.
 Compute coefficients used seven calibration shapes and their C/Z runs.
 The other 24 matrix cases were not used for compute fitting. Independent
 communication sweeps held out sizes/topologies: absolute percentage error
-averaged 7.14% on H20 and 10.53% on B300. Four additional mixed-link H20
+averaged 7.14% for CP16 and 10.53% for CP8. Four additional mixed-link CP16
 checks had 2.01--3.73% error. These are effective-cost models, not physical
 network simulators. No final E2E result is used as a case-specific lookup.
 
@@ -101,18 +102,18 @@ network simulators. No final E2E result is used as a case-specific lookup.
 Install the compatible cuDNN build and cuLA's `cudnn-hybrid` extra first. Under
 CUDA 13, preserve the `[cu13]` extra when pinning `nvidia-cutlass-dsl`. Use the
 appropriate NCCL/rendezvous configuration for the machine; rank-to-node mapping
-must match the explicit profile. For the single-node B300 configuration:
+must match the explicit profile. Run the single-node CP8 case with the following command.
 
 ```bash
 OMP_NUM_THREADS=4 torchrun --standalone --nproc-per-node=8 -m benchmarks.bench_csa_layout_matrix \
   --suite validation --heads 64 --warmups 3 --repeats 10 \
   --planner-strategy selection \
-  --planner-cost-model benchmarks/profiles/thd_selection_b300_cp8.json \
-  --output-dir results/b300-cp8
-python -m benchmarks.summarize_csa_layout_matrix results/b300-cp8 --output results/b300-summary.json
+  --planner-cost-model benchmarks/profiles/thd_selection_cp8.json \
+  --output-dir results/cp8
+python -m benchmarks.summarize_csa_layout_matrix results/cp8 --output results/cp8-summary.json
 ```
 
-For H20, launch on two eight-GPU nodes with `--nnodes=2`, distinct node ranks
+For CP16, launch on two eight-GPU nodes with `--nnodes=2`, distinct node ranks
 and shared rendezvous; select `thd_selection_h20_cp16.json`. The runner first
 executes small FP32 checks, then all 31 cases, keeping contiguous first and
 alternating the other two policies. `--list-cases` lists shapes without CUDA.
@@ -140,7 +141,7 @@ removes repeated scans of already-grouped documents; it does not change scratch
 capacity, math precision or kernel launch boundaries.
 ## Original submission GPU regression
 
-On both H20 CP16 and B300 CP8, the original submission source passed four small FP32 fixtures
+On both CP16 and CP8, the original submission source passed four small FP32 fixtures
 and three representative 1M shapes (single long, 1000 documents with one long,
 and 1000-document tiny mixture), each under C/Z/P: **42 complete CSA rows**.
 The 1M rerun used three warmups and five measurements. A separate six-case KDA
@@ -153,7 +154,9 @@ planner decisions still match every measured rank's policy, row count, span
 count and remote rows. All **2,232** DSA rank plans across the full 31 x 3 x
 (CP16 + CP8) matrix have field-for-field identical window metadata before and
 after the integer running-total optimization. The [regression record](results/thd_selection_review_20261115.json)
-includes source hashes, correctness maxima and per-case timings.
+includes source hashes, correctness maxima and per-case timings. The CP8
+profile path uses its current name. The hashes identify the original files
+used for the run, which may differ from the current versions.
 
 337 focused CPU tests and both repository pre-commit hooks passed. Review
 covered the complete proposed diff and its distributed/hybrid call paths:

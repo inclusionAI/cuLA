@@ -421,7 +421,9 @@ def k2_kernel(
                     tOrO = cute.make_fragment_like(tOsO, cutlass.BFloat16)
                     cute.autovec_copy(tOsO, tOrO)
 
-                    out_chunk_off = cutlass.Int64(out_start) * cutlass.Int64(HV * D) + cutlass.Int64(head_idx) * cutlass.Int64(D)
+                    out_chunk_off = cutlass.Int64(out_start) * cutlass.Int64(HV * D) + cutlass.Int64(head_idx) * cutlass.Int64(
+                        D
+                    )
                     out_chunk_raw = out_gmem.iterator + out_chunk_off
                     out_chunk_ptr = cute.make_ptr(
                         cutlass.BFloat16,

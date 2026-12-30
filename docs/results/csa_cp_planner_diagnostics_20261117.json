@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "scope": "B300 CP8 planner diagnostics; selection-only timing and one-instance full-CSA routing-scope experiments are separate from the four-instance qualification matrix",
+  "scope": "CP8 planner diagnostics; selection-only timing and one-instance full-CSA routing-scope experiments are separate from the four-instance qualification matrix",
   "baseline_revision": "837a15a87693f63590488ce0ff3fde23a496ac54",
   "cost_runtime_revision": "932b3b4b9e00a05ba4f93aab53f229953e7b5eb1",
   "raw_sha256": {

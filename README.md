@@ -155,29 +155,23 @@ planning, query routing and result restoration for downstream frameworks.
 
 ## Benchmarks
 
-Benchmarks run on a single **NVIDIA GB200/H200** GPU with **PyTorch 2.9.1**, **Triton 3.5.1**.
+These historical results compare cuLA with FLA on the same inputs within
+each run. The timings depend on the test environment and workload. Use the
+reported speedups for comparisons within a run.
 
-Historical result files use FLA as an external baseline. Only reference comparisons require a separate FLA installation.
-
-**Blackwell (SM10X)**
-
-See [BENCHMARK_GB200_CUDA_130.md](BENCHMARK_GB200_CUDA_130.md) tested with CUDA 13.0 for detailed results.
-
-**Hopper (SM90)**
-
-See [BENCHMARK_H200.md](BENCHMARK_H200.md) for CuTe DSL FlashKDA results on an H200 141GB with CUDA 12.9.
-
-**Highlights:**
-- **KDA Modular Forward (Blackwell):** **avg 1.33x** speedup on fixed-length, **avg 1.35x** on variable-length (18 configs, uniform/skewed/random).
-- **Lightning Attention Prefill (Blackwell):** up to **2.08x** speedup (B=2).
-- **Lightning Attention Varlen (Blackwell):** **avg 1.47x** speedup across 126 configs (uniform/skewed/random).
-- **FlashKDA Prefill (Hopper):** **avg 2.72x** speedup over FLA across 28 fixed-length and variable-length configs, up to **7.56x**.
-- **FlashKDA Intracard CP (Hopper):** **4.29x geo-mean** speedup over serial FlashKDA on 28 CP-engaged long-sequence configs, up to **7.83x**.
+- [KDA and Lightning Attention](BENCHMARK_KDA_LA_2026_05.md) (CUDA 13.0).
+  KDA modular forward averaged **1.33×** for fixed lengths and **1.35×**
+  for variable lengths. Lightning Attention averaged **1.47×** over
+  126 variable-length configurations.
+- [FlashKDA prefill and intracard CP](BENCHMARK_FLASHKDA_SM90.md) (CUDA 12.9).
+  Prefill averaged **2.72×** over FLA across 28 configurations. On the 28
+  long-sequence cases where CP engaged, its geometric mean speedup over
+  serial FlashKDA was **4.29×**.
 
 The commands below run the currently maintained benchmark entry points. The
 Blackwell KDA command is an intra-kernel microbenchmark; it does not reproduce
-the historical full-KDA headline numbers above, which used different shapes
-and included the complete operator pipeline.
+the historical full-KDA measurements, which used different shapes and
+included the complete operator pipeline.
 
 Install FLA separately to run the comparison commands below.
 
@@ -196,7 +190,7 @@ python benchmarks/bench_kda_bwd_wy_dqkg_sm90.py --mode both --heads 32
 ## Tests
 
 ```bash
-# Time-bounded default suite (representative CUDA shapes, about five minutes on GB200)
+# Default suite with representative CUDA shapes
 python -m pytest -q
 
 # Extended CUDA parameter sweeps only

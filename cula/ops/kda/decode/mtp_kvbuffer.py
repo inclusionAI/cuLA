@@ -52,7 +52,7 @@ from cula.ops.kda.decode.mtp import (
 logger = logging.getLogger(__name__)
 
 
-# tile_v by WU=N*HV: <=32->16, <256->32, >=256->64 (H200 sweep).
+# Prefer wider V tiles as N*HV grows, subject to divisibility.
 def _select_kvb_tile_v(V, N, HV):
     """work-unit (N*HV) dependent tile_v. Returns the first candidate that divides V."""
     wu = N * HV
@@ -1356,8 +1356,8 @@ def kda_decode_mtp_tensor_core_kvbuffer(
     assert bv == 32, f"tensor_core-kvbuffer (BT) requires bv=32 (one n-tile per warp), got {bv}"
     assert V % bv == 0 and bv % 16 == 0, f"bv must divide V and be 16-aligned, got {bv}"
     if num_v_tiles <= 0:
-        # auto: split V across CTAs until the grid reaches ~512 (fills H200's 132 SMs
-        # at small batch); producer redundancy per extra slice is negligible.
+        # Split V across CTAs to expose more parallelism at small batch sizes.
+        # Stop at a grid of at least 512 CTAs or one V tile per CTA.
         num_v_tiles = 1
         while num_v_tiles < V // bv and N * HV * num_v_tiles < 512:
             num_v_tiles *= 2

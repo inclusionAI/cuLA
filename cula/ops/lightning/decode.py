@@ -21,8 +21,8 @@ Linear Attention updates during decode phase. Simplified compared to GDN.
 Architecture Design:
 - Uses cp.async for efficient Global Memory → Shared Memory transfers
 - Employs N-stage pipeline to overlap loading and computation, hiding memory latency
-- Per-path config (sweep-tuned on GB200): small path uses TILE_V=4 / 4 warps,
-  big path uses TILE_V=32 / 8 warps; both run with NUM_STAGES=3.
+- The small path uses TILE_V=4 / 4 warps and the
+  big path uses TILE_V=32 / 8 warps. Both run with NUM_STAGES=3.
 
 Computation Flow:
 1. Warp 0 handles TMA prefetch, loading data from GMEM to SMEM
@@ -52,7 +52,6 @@ from cula.utils import USE_FAST_MATH
 # ============================================================================
 # Global configuration
 # ============================================================================
-# Per-path tile / pipeline / warp configuration was sweep-tuned on GB200.
 # Small path (B <= 32, grid expanded by NUM_BLOCKS_PER_STATE):
 #   smaller TILE_V keeps the grid wide, deeper NUM_STAGES hides cp.async latency.
 # Big path (B > 32, grid = B*H):

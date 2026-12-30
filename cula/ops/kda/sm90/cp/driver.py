@@ -14,7 +14,7 @@ import torch
 
 from cula.ops.kda.cp_mode import NotSplittableError
 from cula.ops.kda.sm90._common import _stream_key
-from cula.ops.kda.sm90.cp.merge import launch_merge
+from cula.ops.kda.sm90.cp.merge import _get_per_seq_tensors, launch_merge
 from cula.ops.kda.sm90.cp.plan import CPPlan, plan_auto, plan_manual, split_balanced
 from cula.ops.kda.sm90.cp.pre_scan import launch_pre_scan
 from cula.ops.kda.sm90.fwd import (
@@ -349,7 +349,8 @@ def _run_pipeline(
         if state_transposed:
             init_bhvk = init_bhvk.transpose(-1, -2).contiguous()
     carries = _get_scratch("carries", (n_seg, H, D, D), torch.float32, device)
-    launch_merge(carries, m_seg, b_seg, plan.per_seq, init_bhvk)
+    per_seq_tensors = _get_per_seq_tensors(tuple(plan.per_seq), device)
+    launch_merge(carries, m_seg, b_seg, plan.per_seq, init_bhvk, per_seq_tensors=per_seq_tensors)
 
     out_flat = out.view(1, T_total, H, D) if B > 1 else out
     seg_final = None
@@ -389,6 +390,7 @@ def _run_pipeline(
             seg_cu_tiles,
             seg_order,
             prescan_order,
+            *per_seq_tensors,
             b_seg,
             m_seg,
             carries,
