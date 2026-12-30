@@ -76,8 +76,8 @@ MMA_MIN_T: int = 4
 def get_mtp_config(B: int, T: int, HV: int, V: int) -> tuple:
     """Pick (tile_v, vec_size, ilp_rows) for the verify + state-update kernels.
 
-    Grid-searched on the LA verify kernel (B200, H=HV=64, K=V=128,
-    B ∈ [1..128], T ∈ [2,4,8]).  This is the *opposite* regime from the decode
+    The LA verify grid search covered H=HV=64, K=V=128, B ∈ [1..128],
+    T ∈ [2,4,8]. This is the *opposite* regime from the decode
     kernel's ``get_mtp_config``: the verify kernel runs tensor-core MMA GEMMs
     (T>=4) and is compute-bound, so it wants LARGE tiles with ilp_rows=8 — more
     V-rows per block amortize the q/k SMEM staging and fill the m16n8k8 MMA

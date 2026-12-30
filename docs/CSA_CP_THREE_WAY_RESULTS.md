@@ -4,7 +4,7 @@ For all 31 historical 1M distributions with four actual CSA instances sharing
 one plan/workspace, see the [dedicated reuse rerun](CSA_CP_1M_REUSE_RESULTS.md).
 The 24 cases below remain eight distributions at each of three context lengths.
 
-This is the complete rerun after reducing host preparation work. On B300 CP8,
+This is the complete rerun after reducing host preparation work. With CP8,
 adaptive selection routing stays within **0.339%** of the faster fixed
 contiguous/zigzag policy in steady execution across these 24 cases. All selected
 layouts match the previous revision. The largest gains occur with unequal long
@@ -20,7 +20,7 @@ a connected seven-KDA/one-CSA training block.
 
 ## Measurement and workloads
 
-- Eight B300 GPUs, CSA H64/D576/V512, indexer H64/D128, Top-K512.
+- CP8, CSA H64/D576/V512, indexer H64/D128, Top-K512.
 - BF16 Q/K/weights; FP32 scores, nonlinearities and communication reductions.
   TF32 and BF16 reduced-precision GEMM intermediate reductions are disabled.
   Native nondeterministic mode is unchanged.
@@ -310,7 +310,7 @@ fixtures; they are not isolated per-policy memory claims.
 ```bash
 python -m torch.distributed.run --standalone --nproc-per-node=8 \
   -m benchmarks.bench_csa_cp_windows \
-  --profile benchmarks/profiles/thd_selection_b300_cp8.json \
+  --profile benchmarks/profiles/thd_selection_cp8.json \
   --output-dir results/csa-three-way --tokens 131072 262144 1048576 \
   --cases single uniform-64 near-uniform-64 mixed-22 \
           uniform-1024 near-uniform-512 mixed-1000 long-tail-1000 \

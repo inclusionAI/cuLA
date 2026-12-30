@@ -5,7 +5,7 @@
 
 Trivial plan means serial path. AUTO engages only when splitting shortens the
 critical path enough to pay the pre_scan + segment-K2 re-run; constants below
-are H100-fitted ratios of like chains (no per-SKU recalibration).
+estimate the relative cost of comparable work in the two paths.
 """
 
 from __future__ import annotations
@@ -23,10 +23,10 @@ CHUNK = 16
 # Hand-crafted splits (plan_manual) stay non-degenerate.
 MIN_SEG_TILES = 4
 
-# Auto segment-length floor; H100-tuned.
+# Minimum tiles per segment for automatic splitting.
 AUTO_MIN_SEG_TILES = int(os.environ.get("CULA_KDA_CP_AUTO_MIN_SEG_TILES", "32"))
 
-# CP re-run cost (pre_scan + segment-K2) vs serial K2, per tile; H100-tuned.
+# Estimated cost per tile of pre_scan + segment-K2 relative to serial K2.
 RERUN_RATIO = float(os.environ.get("CULA_KDA_CP_RERUN_RATIO", "3"))
 
 
@@ -96,8 +96,8 @@ def split_balanced(seq_tiles: list[int], H: int, sm_count: int) -> CPPlan:
 def plan_auto(seq_tiles: list[int], H: int, sm_count: int) -> CPPlan:
     """split_balanced, then keep CP only if serial_wall >= RERUN_RATIO * cp_wall.
 
-    Example: seq_tiles = [896] + [8] * 16, H=16, 132 SMs:
-      parallel_segs    = 132 // 16 = 8
+    Example: seq_tiles = [896] + [8] * 16, H=16, sm_count=128:
+      parallel_segs    = 128 // 16 = 8
       target_seg_tiles = max(32, ceil(1024 / 8)) = 128
       split  = 896 -> 7 segments of 128; the 8-tile sequences stay whole
       engage = serial wall max(896, 128) >= CP wall 3 * max(128, 128) -> CP

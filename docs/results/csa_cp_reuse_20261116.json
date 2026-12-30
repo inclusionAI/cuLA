@@ -1505,7 +1505,7 @@
   },
   "host_benchmark_protocol": {
     "function": "plan_thd_selection",
-    "host": "B300 host CPU",
+    "host": "host CPU",
     "gpu_timing": false,
     "world_sizes": [
       8,
@@ -1520,7 +1520,7 @@
     "min_gain_ms": 0,
     "min_chunk_tokens": 1024,
     "max_chunks_per_rank": 6,
-    "profile": "benchmarks/profiles/thd_selection_b300_cp8.json",
+    "profile": "benchmarks/profiles/thd_selection_cp8.json",
     "benchmark_script_sha256": "823aabe28165a2b238ef9a356e6a3d45c1278ea65f8065b37e8112c92a445a04"
   },
   "amortization": {

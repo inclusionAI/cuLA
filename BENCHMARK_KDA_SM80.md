@@ -1,11 +1,11 @@
-# Benchmark Results — Ampere (SM80)
+# KDA prefill and training benchmarks (SM80)
 
-> **GPU:** NVIDIA A100-SXM4-40GB (108 SMs, sm_80) | **CUDA:** 13.0 | **PyTorch:** 2.14.1+cu130 | **Triton:** bundled with torch cu130
+> **CUDA:** 13.0 | **PyTorch:** 2.14.1+cu130 | **Triton:** bundled with torch cu130
 
 > FLA baseline: [flash-linear-attention v0.5.0](https://github.com/fla-org/flash-linear-attention/releases/tag/v0.5.0)
 
 These results use cuLA's SM80 CuTe DSL KDA prefill backend (K1+K2, cp.async, K2 V-tiled across 4 CTAs), commit `2e1a7d5` on branch `sm80-support`.
-Inputs are BF16, `H=64`, `D=128`, `safe_gate=True`, no initial state; 25 warmup iterations and 100 measured iterations aggregated with the IQR mean (same protocol as `BENCHMARK_H200.md`).
+Inputs are BF16, `H=64`, `D=128`, `safe_gate=True`, no initial state; 25 warmup iterations and 100 measured iterations aggregated with the IQR mean (same protocol as `BENCHMARK_FLASHKDA_SM90.md`).
 
 ## FlashKDA Prefill vs FLA
 
@@ -51,13 +51,13 @@ Across all 28 fixed-length and variable-length configs, the arithmetic mean of t
 
 Parity vs FLA on the same inputs: max |o diff| = 9.77e-04, max |ht diff| = 2.27e-02 (ht compared after cuLA VK→FLA KV transpose). H=64 long-T `ht` parity remains an open follow-up, so this sampled maximum should not be read as covering that case.
 
-Sanitizer on A100-40GB: compute-sanitizer memcheck 0 errors; racecheck 0 hazards in K1 on full dense, dense tail (`T=15`), and packed varlen tail (`cu_seqlens=[0,15,32,63]`) cases. The two warp-level WAR hazards on `sM_bf16` in `_inv_fwd_subst_16` were fixed with `cute.arch.sync_warp()` after each ldmatrix read before the buffer is overwritten.
+Compute Sanitizer found no memcheck errors or racecheck hazards in K1 for full dense, dense tail (`T=15`), and packed varlen tail (`cu_seqlens=[0,15,32,63]`) cases. The two warp-level WAR hazards on `sM_bf16` in `_inv_fwd_subst_16` were fixed with `cute.arch.sync_warp()` after each ldmatrix read before the buffer is overwritten.
 
-Final rebase/offset-fix validation on A100-40GB (`29dbe19`): `23 passed` in `tests/test_kda_prefill_sm80.py` plus `tests/test_kda_flashkda_arch.py`, including the `2^31`-element initial/final state boundary test; memcheck 0 errors and racecheck 0 hazards on full dense, dense tail, and packed varlen tail cases.
+Final rebase/offset-fix validation (`29dbe19`): `23 passed` in `tests/test_kda_prefill_sm80.py` plus `tests/test_kda_flashkda_arch.py`, including the `2^31`-element initial/final state boundary test; memcheck 0 errors and racecheck 0 hazards on full dense, dense tail, and packed varlen tail cases.
 
 Intracard CP comparison is not included: no SM80 CP kernel is shipped (the chunk-parallel prototype in `sm80-kda-c2` was correct but slower than the serial K2 path).
 
-To reproduce on an A100-40GB (requires `flash-linear-attention==0.5.0` for the FLA baseline):
+Install `flash-linear-attention==0.5.0` for the FLA baseline and run the timing benchmark on a compatible device.
 
 ```bash
 python benchmarks/bench_kda_sm90_prefill.py --mode both --heads 64
@@ -75,7 +75,7 @@ CP (`cp_context` / forced intracard CP) is explicitly rejected.
 
 ### Validation
 
-- A100-40GB pytest: `tests/test_kda_chunk_sm80.py` + `tests/test_kda_chunk_api_compat.py` +
+- pytest: `tests/test_kda_chunk_sm80.py` + `tests/test_kda_chunk_api_compat.py` +
   `tests/test_kda_bwd_wy_dqkg_sm80.py` `69 passed`.
 - Coverage: fixed-length `T=64/128`, packed varlen, GVA (`H=1,HV=2`), recompute on/off,
   SM80->Triton dispatch even when `CULA_KDA_BWD_INTRA_BACKEND=cutedsl`, and SM80 CP rejection.
@@ -84,11 +84,11 @@ CP (`cp_context` / forced intracard CP) is explicitly rejected.
 
 Correctness-first SM80 port (`cula/ops/kda/sm80/bwd_wy_dqkg.py`), one 128-thread CTA per
 `(chunk, value-head)`, warp-level `mma.sync.m16n8k16` (64x64 tiles, padded SMEM,
-universal copies). Validated on A100-40GB against the in-repo Triton/FLA v0.5.0 fused kernel
+universal copies). Validated against the in-repo Triton/FLA v0.5.0 fused kernel
 `cula.kda.chunk_bwd.chunk_kda_bwd_wy_dqkg_fused` (`BT=64`, `K=V=128`, BF16 inputs, FP32
 `g`; outputs `dq, dk, dv2, db, dg, dA`).
 
-### Parity vs Triton/FLA reference (A100-40GB)
+### Parity vs Triton/FLA reference
 
 Relative L2 error on fixed and packed GVA/varlen cases:
 
@@ -103,7 +103,7 @@ The `dg` difference is confined to the last valid token row (the `m_last * dgk` 
 elsewhere matches to ~1e-8) and is consistent with FP32 `h*dh` accumulation vs the Triton
 reference path; well inside the existing `1e-2` backward tolerance.
 
-### Timing (A100-40GB, CUDA events, 2 warmups / 8 measured)
+### Timing (CUDA events, 2 warmups / 8 measured)
 
 | Shape | cuLA SM80 (ms) | Triton reference (ms) | Triton/cuLA |
 |---|---:|---:|---:|
@@ -117,12 +117,12 @@ WGMMA/TMA on SM80).
 
 ### Validation
 
-- A100-40GB pytest: `tests/test_kda_bwd_wy_dqkg_sm80.py` `20 passed` (fixed, GVA, ragged
+- pytest: `tests/test_kda_bwd_wy_dqkg_sm80.py` `20 passed` (fixed, GVA, ragged
   varlen, partial chunks, zero-length packed sequences, beta BF16/FP32, malformed
   `cu_seqlens`/`chunk_indices` coverage/duplicate/OOB/canonical-order rejection,
   mutated shared metadata caches, cu-only ragged partial chunks, inference-tensor metadata, `.data` mutation
   revalidation, CUDA graph capture rejection, dispatch selector; pure-torch chunk reference).
-- A100-40GB compute-sanitizer: memcheck **0 errors**; racecheck **0 hazards** on fixed
+- compute-sanitizer: memcheck **0 errors**; racecheck **0 hazards** on fixed
   `H=2,HV=2,T=64` and ragged `cu=[0,48,112,128]` GVA cases.
 - `ruff check .` / `ruff format --check .` clean; registry surface tests pass.
 

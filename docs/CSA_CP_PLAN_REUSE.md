@@ -1,6 +1,6 @@
 # Reusing CSA plans across layers
 
-The [31-case B300 CP8 study](CSA_CP_1M_REUSE_RESULTS.md) now directly measures
+The [31-case CP8 study](CSA_CP_1M_REUSE_RESULTS.md) now directly measures
 four complete CSA instances sharing one plan/workspace at 1M. The cross-window
 amortization table below remains a projection from its original single-CSA
 cohort; it is not relabeled as that new measurement.
@@ -54,7 +54,7 @@ one-time costs and must not be divided. The library does not infer a layer
 count or silently change the supplied profile.
 
 The following is an **accounting projection**, not a measured multilayer model
-run. It uses the [completed 24-case B300 CP8 cohort](results/csa_cp_preparation_20261116.json)
+run. It uses the [completed 24-case CP8 cohort](results/csa_cp_preparation_20261116.json)
 on source `489779b`, with `P = prepare_ms` and `S = step_ms`. It assumes all
 measured metadata/workspace preparation is shared and each compatible layer
 has the measured single-layer cost. The complete-CSA harness also prepares
@@ -111,8 +111,8 @@ the complete key, preserving the locality and load tie breaks. This is an
 independent cuLA optimization motivated by the scheduling study, not a port of
 MagiAttention's solver or a change to native attention math.
 
-The following measures **`plan_thd_selection` on the B300 host CPU**. CP16/CP64
-are logical metadata sizes, not H20 or 16-/64-GPU execution results. Baseline is
+The following measures **`plan_thd_selection` on the host CPU**. CP16 and CP64
+indicate the logical sizes of the metadata in this CPU benchmark. Baseline is
 `aafd594`; each variant has two warmups and 15 samples in alternating order.
 Both use the same profile with zero absolute headroom, a 1,024-token floor,
 six grids/rank and twice-source row capacity. The full report includes all 24
@@ -142,7 +142,7 @@ Validation on the final implementation:
   field exactly, including candidate scores. The broader 660 comparisons retain
   the previously established layout/score parity; 300 DSA plans and 69,281
   windows remain identical.
-- Eight B300 GPUs run two disjoint CP4 subgroups. The 128 native fixtures cover
+- The test splits eight ranks into two disjoint CP4 subgroups. The 128 native fixtures cover
   BF16 and FP32 weights, unequal sources, empty destinations and three distinct
   sequential inputs per plan/workspace. All 256 later-layer comparisons against
   fresh workspaces have identical canonical IDs and zero score difference.

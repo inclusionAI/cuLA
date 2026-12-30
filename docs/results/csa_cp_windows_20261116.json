@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "date": "2026-11-16",
-  "platform": "B300 CP8",
+  "platform": "CP8",
   "scope": "Complete CSA operator forward/backward; no KDA, projections, MoE or optimizer",
   "native_source_verification": {
     "commit": "855ccd77ba9efed22441fd454f7cc0206a068e94",

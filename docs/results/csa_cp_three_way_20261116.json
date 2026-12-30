@@ -1,6 +1,6 @@
 {
   "scope": "Complete CSA operator forward/backward, including layouts and communication; no KDA/projections/MoE",
-  "platform": "B300 CP8",
+  "platform": "CP8",
   "native_source_commit": "855ccd77ba9efed22441fd454f7cc0206a068e94",
   "runtime_commit": "d2cf4fdf7b7ec8fc4e22ecd780dd4a48d0a61670",
   "cases": {

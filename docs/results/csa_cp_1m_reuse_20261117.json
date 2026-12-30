@@ -5,7 +5,7 @@
     "schema_version": 1,
     "source_revision": "b65230095daaf2f3232f932fd6e6f085997bcab2",
     "arguments": {
-      "profile": "benchmarks/profiles/thd_selection_b300_cp8.json",
+      "profile": "benchmarks/profiles/thd_selection_cp8.json",
       "cases": null,
       "layers": 4,
       "warmups": 2,

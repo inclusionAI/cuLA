@@ -1,6 +1,6 @@
-# B300 CP8: planner cost refinement with four-layer plan reuse
+# Refining CP8 planner costs with four-layer plan reuse
 
-All **31 historical THD distributions** were rerun on eight B300 GPUs using
+The CP8 rerun covered **31 historical THD distributions** using
 cuLA `932b3b4b9e00a05ba4f93aab53f229953e7b5eb1`. Each pack contains exactly 1,048,576 tokens.
 Contiguous, complete per-document zigzag and planner use the same four sets
 of synthetic layer inputs. Each policy prepares one host plan and one device
@@ -189,7 +189,7 @@ history and is not attributed as an individual policy's live storage.
 ```bash
 OMP_NUM_THREADS=4 torchrun --standalone --nproc-per-node=8 \
   -m benchmarks.bench_csa_cp_reuse \
-  --profile benchmarks/profiles/thd_selection_b300_cp8.json \
+  --profile benchmarks/profiles/thd_selection_cp8.json \
   --output-dir results/csa-1m-reuse --layers 4 \
   --warmups 1 --repeats 3 --prepare-repeats 3 \
   --min-gain-ms 0 --source-revision <tested-commit>
@@ -215,7 +215,7 @@ Global identity still skips the collective and its copy costs completely.
 Older profiles without the coefficient retain exactly the same scores and
 selected layouts: all 31 layouts were compared against the preceding source.
 
-The B300 transport profile was recalibrated independently using 20 synthetic
+The CP8 transport profile was recalibrated independently using 20 synthetic
 routing fixtures, with 15 held-out fixtures. Packing was recalibrated too;
 the observed changes must not be attributed solely to the diagonal term.
 No THD case name, document-count lookup, precision reduction, timing feedback,

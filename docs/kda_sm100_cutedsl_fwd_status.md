@@ -72,8 +72,8 @@ the full outputs and compares every byte to those frozen csrc vectors.
 
 The table measures the complete public forward boundary: exact intra,
 standalone exact inverse, and recompute-WU. Every measured output was bitwise
-equal to csrc. Values are CUDA-event medians in milliseconds on GB200; ratios
-greater than one favor CuTeDSL.
+equal to csrc. The table reports median CUDA event times in milliseconds.
+Ratios greater than one favor CuTeDSL.
 
 | Beta | B | T | HQK/HV | csrc | CuTeDSL | csrc / CuTeDSL |
 |---|---:|---:|---:|---:|---:|---:|

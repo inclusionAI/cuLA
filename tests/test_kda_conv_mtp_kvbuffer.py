@@ -196,7 +196,7 @@ def test_fused_matches_unfused(T, gate, H, HV):
     torch.testing.assert_close(out_fused, out_base, atol=3e-2, rtol=2e-2)
     torch.testing.assert_close(fused_bufs[0], base_bufs[0], atol=4e-3, rtol=3e-3)
     # Rare conv FMA -> bf16 boundary flips amplify through L2 normalization.
-    # The H200 sweep observed max_abs=8.34e-4 and max_rel=5.46e-3.
+    # The tolerance accounts for observed errors up to 8.34e-4 absolute and 5.46e-3 relative.
     torch.testing.assert_close(fused_bufs[1], base_bufs[1], atol=1e-3, rtol=6e-3)
     torch.testing.assert_close(fused_bufs[2], base_bufs[2], atol=2e-5, rtol=2e-5)
 

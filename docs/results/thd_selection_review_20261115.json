@@ -43,7 +43,7 @@
     "benchmarks/large_cp_emulation/transport.py": "c9a762491e150881fd3360a127f69ce2ebc580cb739d061cc883ff49264d87fe",
     "benchmarks/large_cp_emulation/workload.py": "383f23380d7bb340ba2c03c98cecf63b520fb455e89de345389b97a4a3be9f8b",
     "benchmarks/profiles/README.md": "4b15ea28c35d6dbcb65fb4be02d233fd82a93bedfecacbc9df08926ac290f0a6",
-    "benchmarks/profiles/thd_selection_b300_cp8.json": "d166704b094b2c6aef277290e0d77672b4ea06cbd8f24bdd110ebb316fe1eb72",
+    "benchmarks/profiles/thd_selection_cp8.json": "d166704b094b2c6aef277290e0d77672b4ea06cbd8f24bdd110ebb316fe1eb72",
     "benchmarks/profiles/thd_selection_h20_cp16.json": "63839a024e0120c256576a159e555441c1f4850524af07d10ea0b1cc5fc774de",
     "benchmarks/stress_kda_sm100_cutedsl_determinism.py": "42f5449481c5880556a7adaff6b559197f9ada5c21d405987235598c37df6d06",
     "benchmarks/summarize_csa_layout_matrix.py": "058a536d36c0117f70ebf6309d290909a537bfa7e816d9cf04ea58b2495c8d0f",
@@ -610,7 +610,7 @@
       },
       "independent_raw_sha256": "3829d509f0bf33a97df9065301cd294d52e2dbf0323df0124586080e5b7818d7"
     },
-    "b300_cp8": {
+    "cp8": {
       "full_csa_rows": 21,
       "fp32_check_rows": 12,
       "one_m_cases": {

@@ -1,8 +1,8 @@
-# Benchmark Results — Hopper (SM90)
+# FlashKDA prefill and intracard context parallelism (SM90)
 
 > Measured on 2026-08-12.
 
-> **GPU:** NVIDIA H200 141GB, 132 SMs  |  **CUDA:** 12.9  |  **PyTorch:** 2.9.1+cu129  |  **Triton:** 3.5.1
+> **CUDA:** 12.9  |  **PyTorch:** 2.9.1+cu129  |  **Triton:** 3.5.1
 
 > FLA baseline: [flash-linear-attention v0.5.0](https://github.com/fla-org/flash-linear-attention/releases/tag/v0.5.0)
 
@@ -67,8 +67,8 @@ python benchmarks/bench_kda_sm90_prefill.py --mode both
 
 The following comparison uses the same FlashKDA binary with
 `use_intracard_cp="auto"` and `use_intracard_cp=False`. It covers the long
-single-sequence and ragged packed-sequence shapes where intracard CP fills the
-H200's SM array more effectively. Each row uses BF16, `D=128`,
+single-sequence and ragged packed-sequence shapes where intracard CP can
+keep more SMs busy. Each row uses BF16, `D=128`,
 `safe_gate=True`, 10 warmup iterations, and 100 measured iterations.
 
 | Config | H | CP engaged | CP off (ms) | CP auto (ms) | Speedup |

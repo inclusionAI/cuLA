@@ -95,7 +95,7 @@ def hq_dot_pair(h_lo, h_hi, q_lo, q_hi, sum_lo, sum_hi, use_packed_fma: cutlass.
 def get_mtp_config(B: int, T: int, HV: int, V: int, disable_state_update: bool) -> tuple:
     """Pick (tile_v, vec_size, ilp_rows) for the decode kernel based on work units.
 
-    LA grid search on B200 (H=HV=64, K=V=128) with B ∈ [1..128], T ∈ [2,4,8].
+    The LA grid search covered H=HV=64, K=V=128, B ∈ [1..128], T ∈ [2,4,8].
     LA's per-step compute is ~30% lighter than GDN (no delta rule), so the
     compute/memory ratio is lower — favouring smaller tiles with more blocks
     to improve occupancy and amortize per-block overhead.

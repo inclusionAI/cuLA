@@ -103,7 +103,7 @@ def _prepare_chunk_indices(
     )
 
 
-# Tunable thresholds — empirically calibrated on B200 SM100 (SM=152).
+# Heuristics for balancing extra parallelism against the cost of splitting a sequence.
 NUM_V_BLOCKS = 2  # fwd_h grid V-tile factor: grid = (NUM_V_BLOCKS, N*H)
 MIN_SUBSEQ_CHUNKS = 16  # min chunks per sub-sequence
 MIN_LONG_SEQ_CHUNKS = 256  # min chunks of the longest seq to consider CP

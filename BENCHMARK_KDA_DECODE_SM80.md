@@ -1,8 +1,8 @@
-# A100 KDA single-token decode benchmark (SM80)
+# KDA decode benchmarks (SM80)
 
 ## KDA single-token decode (SM80)
 
-Harness: `modal_bench_kda_round2.py`, A100-40GB (sm_80), torch 2.14.1+cu130, FLA 0.5.0 `fused_recurrent_kda`, K=V=128, HV=128 (GVA), 25 warmup / 100 iters CUDA-event IQR mean, state reset outside the timed window. Parity vs FP32 state: fp16 output rel RMS ~3e-4 (state ~2.1e-4), bf16 ~8e-4; FP32 exact.
+The single-token benchmark used PyTorch 2.14.1+cu130 and FLA 0.5.0 `fused_recurrent_kda` with K=V=128 and HV=128 (GVA). Each case used 25 warmup iterations followed by 100 CUDA event timings. The table reports the IQR mean, excluding state resets. Parity vs FP32 state: fp16 output rel RMS ~3e-4 (state ~2.1e-4), bf16 ~8e-4; FP32 exact.
 
 | N | H | state | layout | base cuLA ms | +vectorized 16b (K2) ms | register-resident vk (K1) ms | FLA ms | best vs FLA |
 |---|---|---|---|---|---|---|---|---|
@@ -19,14 +19,14 @@ Harness: `modal_bench_kda_round2.py`, A100-40GB (sm_80), torch 2.14.1+cu130, FLA
 
 - K1 is the register-resident zero-SMEM vk kernel (`cula/ops/kda/decode/k1.py`, 256 threads / 8 warps / 64 FP32 state regs per lane, 94 regs total, 2 CTAs/SM). It requires K=128 and V%128==0; kv layout and other shapes fall back to the tiled kernels.
 - K2 vectorizes 16-bit state loads/stores in the tiled kernels (128-bit kv/fp32, 64-bit vk 16-bit with K-contiguous SMEM) and is used for kv/fallback; fp32 kv unchanged.
-- Pool-index guard: `pool_idx < 0` and `pool_idx >= pool_size` are treated as PAD (state untouched, output row zero); validated on sm_86 and A100. Rationale: `deltanet-spec-kernel-bounds-fix`.
+- Pool-index guard: `pool_idx < 0` and `pool_idx >= pool_size` are treated as PAD (state untouched, output row zero); validated on both sm_86 and sm_80.
 - Optional 16-bit (fp16/bf16) state storage keeps all math in FP32 and rounds once per store; FP32 remains default. Single-step parity ~3e-4 out (fp16) / ~2.1e-4 state; long-horizon drift and model-level PPL/KL validation are still required before making 16-bit default.
-- A100 validation of the merged branch: `52 passed` (decode 12 + packed 30 + fp16 8 + K1 2), compute-sanitizer memcheck 0 errors / racecheck 0 hazards. A merged-branch sanity timing run showed 1.626 ms (fp32 vk) / 0.859 ms (fp16 vk) at N=128 H=64 vs 1.335 / 0.770 ms for K1 alone — treat as clock/run variance pending repeat.
+- Merged branch validation: `52 passed` (decode 12 + packed 30 + fp16 8 + K1 2), compute-sanitizer memcheck 0 errors / racecheck 0 hazards. A merged-branch sanity timing run showed 1.626 ms (fp32 vk) / 0.859 ms (fp16 vk) at N=128 H=64 vs 1.335 / 0.770 ms for K1 alone — treat as clock/run variance pending repeat.
 
 
 ## KDA MTP, conv-MTP, and KV-buffer flush variants (SM80)
 
-Harness: `modal_bench_kda_variants.py`, A100-SXM4-40GB (`sm_80`), torch 2.14.1+cu130, K=V=128. CUDA events time each launch; median of 30 iterations after 10 warmup; state/conv buffers are reset outside the timed window. The `loop` baseline is `T` sequential single-token `kda_decode` calls with pre-sliced contiguous inputs. MTP variants have state updates enabled; `auto(vk)` follows `kda_decode_mtp` auto-routing and includes wrapper dispatch overhead.
+These benchmarks used PyTorch 2.14.1+cu130 with K=V=128. CUDA events time each launch; median of 30 iterations after 10 warmup; state/conv buffers are reset outside the timed window. The `loop` baseline is `T` sequential single-token `kda_decode` calls with pre-sliced contiguous inputs. MTP variants have state updates enabled; `auto(vk)` follows `kda_decode_mtp` auto-routing and includes wrapper dispatch overhead.
 
 ### KDA MTP recurrent decode
 
@@ -42,7 +42,7 @@ Harness: `modal_bench_kda_variants.py`, A100-SXM4-40GB (`sm_80`), torch 2.14.1+c
 
 ### Fused conv-MTP and KV-buffer flush
 
-| Operator | Shape | A100 ms |
+| Operator | Shape | Latency (ms) |
 |---|---|---:|
 | `kda_conv_decode_mtp_verify` (`auto`) | N=4, T=4, H=8, HV=8 | 0.0625 |
 | `kda_conv_decode_mtp_kvbuffer` (`auto`, default `disable_state_update=True`) | N=4, T=4, H=8, HV=8 | 0.0758 |
@@ -52,4 +52,4 @@ Harness: `modal_bench_kda_variants.py`, A100-SXM4-40GB (`sm_80`), torch 2.14.1+c
 | `kda_flush_kvbuffer_all_layers` | L=2, N=2, T=4, HV=16, pool=4 | 0.0635 |
 
 - Conv-MTP and flush kernels are unchanged upstream SIMT implementations enabled for `sm80` by this PR; timings are single-launch measurements and do not include a fused-vs-unfused decomposition or an external Triton/sglang baseline.
-- A100 validation for PR #156: `272 passed`; compute-sanitizer memcheck 0 errors / racecheck 0 hazards.
+- Validation for PR #156: `272 passed`; compute-sanitizer memcheck 0 errors / racecheck 0 hazards.
