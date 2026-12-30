@@ -191,6 +191,19 @@ def _validate_launch_options(v, out, lower_bound, use_gate_in_kernel) -> None:
         raise ValueError(f"lower_bound must be in the safe range [-5, 0), got {lower_bound}.")
 
 
+# A graph replays raw addresses, even after eviction from the eager caches.
+# The caller keeps its static cu_seqlens input alive through the last replay.
+_CAPTURE_REFS: dict[int, dict[int, object]] = {}
+
+
+def _retain_for_replay(cu_seqlens, *resources):
+    key = id(cu_seqlens)
+    if key not in _CAPTURE_REFS:
+        _CAPTURE_REFS[key] = {}
+        weakref.finalize(cu_seqlens, _CAPTURE_REFS.pop, key, None)
+    _CAPTURE_REFS[key].update((id(x), x) for x in resources if x is not None)
+
+
 _VARLEN_LAYOUT_CACHE: dict = {}
 _VARLEN_METADATA_CACHE: dict[tuple, tuple[weakref.ReferenceType[torch.Tensor], tuple, _VarlenMetadata]] = {}
 _VARLEN_VALUES_METADATA_CACHE: dict[tuple[tuple[int, ...], tuple[str, int], torch.dtype], _VarlenMetadata] = {}
@@ -268,6 +281,8 @@ def _get_or_build_varlen_layout(seq_lens: tuple[int, ...], device, cu_dtype):
     if cached is not None:
         return cached
 
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("Warm up the same varlen layout on the capture stream before capture")
     out_offsets = [0]
     for sl in seq_lens:
         aligned = ((sl + CHUNK - 1) // CHUNK) * CHUNK
@@ -320,6 +335,8 @@ def _get_or_build_varlen_metadata(
                 return meta
             _VARLEN_METADATA_CACHE.pop(cache_key, None)
 
+    if cu_seqlens_cpu is None and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("Pass cu_seqlens_cpu and warm up varlen metadata before capture")
     src_cpu = cu_seqlens_cpu if cu_seqlens_cpu is not None else cu_seqlens.detach().to("cpu")
     cu_values = tuple(int(v) for v in src_cpu.tolist())
     if cu_values[0] != 0:
@@ -329,6 +346,8 @@ def _get_or_build_varlen_metadata(
     values_key = (cu_values, stream_key, cu_seqlens.dtype)
     meta = _VARLEN_VALUES_METADATA_CACHE.get(values_key)
     if meta is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Warm up the same cu_seqlens on the capture stream before capture")
         seq_lens = tuple(cu_values[i + 1] - cu_values[i] for i in range(len(cu_values) - 1))
         if any(sl <= 0 for sl in seq_lens):
             raise ValueError(f"all variable-length sequences must be non-empty, got seq_lens={seq_lens}")
@@ -436,7 +455,8 @@ def flash_kda_fwd(
             GPU->host sync when building varlen metadata. Required when capturing
             a CUDA Graph with inference-tensor ``cu_seqlens`` (after warming up on
             the capture stream) so cached metadata is reused without host sync or
-            device allocation during capture.
+            device allocation during capture. Keep the original CUDA cu_seqlens
+            tensor alive and unchanged until the last graph replay.
         state_transposed: False -> [N,HV,V,K] (default), True -> [N,HV,K,V].
     """
     if _problem is None:
@@ -515,6 +535,7 @@ def _dispatch_cute(
 
     # Varlen: K1/K2 read original q/k/g/v; beta remains padded for the
     # existing compact workspace layout.
+    static_cu = cu_seqlens
     k2_cu_seqlens_tiles_cached = None
     k2_v_tile_starts = None
     k2_v_tile_actual_lens = None
@@ -569,6 +590,10 @@ def _dispatch_cute(
     ws_qd, ws_kd, ws_kr, ws_gt, ws_inv, ws_mqk, ws_beta = _get_or_alloc_workspaces(
         n_qk, n_cc, total_tiles * HV * K1_D, T_total * HV, q.device, beta.dtype
     )
+
+    if static_cu is not None and torch.cuda.is_current_stream_capturing():
+        # All workspace views share the same arena storage.
+        _retain_for_replay(static_cu, varlen_meta, k2_cu_seqlens_tiles, ws_qd)
 
     # K1 reads beta from its original packed [T, HV] layout and emits raw beta
     # into ws_beta (tail rows = -80); K2 reads ws_beta directly, so no

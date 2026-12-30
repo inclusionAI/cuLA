@@ -288,7 +288,9 @@ def cula_kda_prefill(
             CUDA Graph capture when `cu_seqlens` is an inference tensor (after
             warming up on the capture stream with unchanged boundaries) so cached
             metadata is reused without host sync or allocation. Trusted, not
-            verified (FLA convention). Default: `None`.
+            verified (FLA convention). Keep the original CUDA ``cu_seqlens``
+            tensor alive and unchanged until the last replay so captured buffers
+            survive cache eviction. Default: `None`.
         chunk_indices (torch.IntTensor):
             Accepted for API compatibility; unused by CuTeDSL.
         use_intracard_cp (Literal["auto"] | bool):

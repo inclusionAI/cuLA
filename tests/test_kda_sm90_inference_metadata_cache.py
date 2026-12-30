@@ -1,6 +1,8 @@
 # Copyright 2025-2026 Ant Group Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
+import weakref
+
 import pytest
 import torch
 
@@ -83,7 +85,9 @@ def test_sm90_varlen_inference_cpu_mirror_caches_by_values_and_tracks_mutation()
 
 
 @pytest.mark.skipif(not _is_sm90(), reason="SM90 KDA prefill requires Hopper GPU")
-@pytest.mark.parametrize("use_cp,cu_vals", [(False, [0, 10, 32]), (True, [0, 2049, 4096])])
+@pytest.mark.parametrize(
+    "use_cp,cu_vals", [(False, [0, 10, 32]), (False, [0, 128, 256]), (True, [0, 2049, 4096]), ("direct", [0, 2049, 4096])]
+)
 def test_sm90_varlen_inference_cuda_graph_capture_with_cpu_mirror(use_cp, cu_vals):
     q, k, v, g, beta, A_log, dt_bias = _make_varlen_inputs(T=cu_vals[-1], H=2, D=128, seed=1)
 
@@ -97,10 +101,28 @@ def test_sm90_varlen_inference_cuda_graph_capture_with_cpu_mirror(use_cp, cu_val
         out_graph = torch.empty_like(v)
         final_state_graph = torch.empty(2, 2, 128, 128, dtype=torch.float32, device="cuda")
 
-        # Warm up on the capture stream so value-keyed metadata, layout, and workspaces are cached.
-        torch.cuda.synchronize()
-        with torch.cuda.stream(capture_stream):
-            out_ref, state_ref = cula_kda_prefill(
+        def run(out, state, cu_gpu):
+            if use_cp == "direct":
+                from cula.ops.kda.sm90.cp import intracard_prefill
+
+                intracard_prefill(
+                    q,
+                    k,
+                    v,
+                    g,
+                    beta,
+                    scale=128**-0.5,
+                    out=out,
+                    A_log=A_log,
+                    dt_bias=dt_bias.view(2, 128),
+                    lower_bound=-5.0,
+                    final_state=state,
+                    cu_seqlens=cu_gpu,
+                    cu_seqlens_cpu=cu_cpu,
+                    s_split=4,
+                )
+                return out, state
+            return cula_kda_prefill(
                 q,
                 k,
                 v,
@@ -114,35 +136,34 @@ def test_sm90_varlen_inference_cuda_graph_capture_with_cpu_mirror(use_cp, cu_val
                 output_final_state=True,
                 safe_gate=True,
                 lower_bound=-5.0,
-                out=out_graph.clone(),
-                final_state=final_state_graph.clone(),
+                out=out,
+                final_state=state,
             )
+
+        # Warm up on the capture stream so value-keyed metadata, layout, and workspaces are cached.
+        torch.cuda.synchronize()
+        with torch.cuda.stream(capture_stream):
+            out_ref, state_ref = run(out_graph.clone(), final_state_graph.clone(), cu_gpu)
             warmed_meta = sm90_fwd._get_or_build_varlen_metadata(cu_gpu, cu_seqlens_cpu=cu_cpu)
         capture_stream.synchronize()
 
         # Capture with unchanged boundaries: must reuse warmed metadata with zero D2H sync.
         graph = torch.cuda.CUDAGraph()
         with torch.cuda.graph(graph, stream=capture_stream):
-            out_captured, state_captured = cula_kda_prefill(
-                q,
-                k,
-                v,
-                g,
-                beta,
-                A_log=A_log,
-                dt_bias=dt_bias,
-                cu_seqlens=cu_gpu,
-                cu_seqlens_cpu=cu_cpu,
-                use_intracard_cp=use_cp,
-                output_final_state=True,
-                safe_gate=True,
-                lower_bound=-5.0,
-                out=out_graph,
-                final_state=final_state_graph,
-            )
+            out_captured, state_captured = run(out_graph, final_state_graph, cu_gpu)
             captured_meta = sm90_fwd._get_or_build_varlen_metadata(cu_gpu, cu_seqlens_cpu=cu_cpu)
 
         assert captured_meta is warmed_meta
+        ref = weakref.ref(captured_meta)
+        del captured_meta, warmed_meta
+        with torch.cuda.stream(capture_stream):
+            for i in range(1, sm90_fwd._VARLEN_LAYOUT_CACHE_MAXSIZE + 2):
+                mirror = torch.tensor([0, i, 512], dtype=torch.int32)
+                sm90_fwd._get_or_build_varlen_metadata(mirror.cuda(), mirror)
+                sm90_fwd._get_or_build_varlen_layout((i, 512 - i), q.device, torch.int32)
+        capture_stream.synchronize()
+        assert all(meta is not ref() for meta in sm90_fwd._VARLEN_VALUES_METADATA_CACHE.values())
+        assert ref() is not None
         out_graph.zero_()
         final_state_graph.zero_()
         graph.replay()
@@ -150,6 +171,8 @@ def test_sm90_varlen_inference_cuda_graph_capture_with_cpu_mirror(use_cp, cu_val
 
         torch.testing.assert_close(out_captured, out_ref, atol=0.0, rtol=0.0)
         torch.testing.assert_close(state_captured, state_ref, atol=0.0, rtol=0.0)
+        del graph, cu_gpu
+        assert ref() is None
 
 
 @pytest.mark.skipif(not _is_sm90(), reason="SM90 KDA prefill requires Hopper GPU")

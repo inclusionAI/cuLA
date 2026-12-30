@@ -20,6 +20,7 @@ from cula.ops.kda.sm90.cp.pre_scan import launch_pre_scan
 from cula.ops.kda.sm90.fwd import (
     _get_or_alloc_workspaces,
     _PrefillProblem,
+    _retain_for_replay,
     _seq_tiles_from_problem,
     _validate_inputs,
     _validate_launch_options,
@@ -113,6 +114,7 @@ def _run_cp(
             final_state,
             _problem.varlen_meta,
             state_transposed,
+            cu_seqlens=cu_seqlens,
         )
 
 
@@ -133,11 +135,17 @@ def intracard_prefill(
     state_transposed=False,
     s_split=None,
     allow_fallback=True,
+    cu_seqlens_cpu=None,
 ) -> None:
     """Plan-and-run for direct callers. s_split forces a manual split;
     allow_fallback=False means forced CP (structural split only, raise on a
-    trivial plan); otherwise a trivial plan falls back to the serial kernel."""
-    problem = _validate_inputs(q, k, v, g, beta, A_log, dt_bias, initial_state, final_state, cu_seqlens)
+    trivial plan); otherwise a trivial plan falls back to the serial kernel.
+
+    For inference-mode graph capture, pass a matching cu_seqlens_cpu mirror,
+    warm up on the capture stream and keep the CUDA cu_seqlens tensor alive
+    and unchanged through the final replay.
+    """
+    problem = _validate_inputs(q, k, v, g, beta, A_log, dt_bias, initial_state, final_state, cu_seqlens, cu_seqlens_cpu)
     _validate_launch_options(v, out, lower_bound, True)
     if problem.H != problem.HV:
         raise NotImplementedError("SM90 KDA GVA prefill does not support intracard context parallelism")
@@ -259,6 +267,8 @@ def _run_pipeline(
     final_state,
     varlen_meta,
     state_transposed,
+    *,
+    cu_seqlens=None,
 ) -> None:
     B, T, H, K = q.shape
     device = q.device
@@ -370,3 +380,18 @@ def _run_pipeline(
             torch.index_select(seg_final, 0, last_idx, out=final_state)
         else:
             final_state.copy_(seg_final.index_select(0, last_idx).transpose(-1, -2))
+
+    if cu_seqlens is not None and torch.cuda.is_current_stream_capturing():
+        _retain_for_replay(
+            cu_seqlens,
+            varlen_meta,
+            ws_qd,
+            seg_cu_tiles,
+            seg_order,
+            prescan_order,
+            b_seg,
+            m_seg,
+            carries,
+            seg_final,
+            last_idx if final_state is not None else None,
+        )
