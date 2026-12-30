@@ -142,8 +142,9 @@ def intracard_prefill(
     trivial plan); otherwise a trivial plan falls back to the serial kernel.
 
     For inference-mode graph capture, pass a matching cu_seqlens_cpu mirror,
-    warm up on the capture stream and keep the CUDA cu_seqlens tensor alive
-    and unchanged through the final replay.
+    warm up on the capture stream and keep a distinct CUDA cu_seqlens view
+    per graph until the last replay completes. To share the tensor, wrap
+    each capture in cula.ops.kda.sm90.fwd.varlen_graph_resources(graph).
     """
     problem = _validate_inputs(q, k, v, g, beta, A_log, dt_bias, initial_state, final_state, cu_seqlens, cu_seqlens_cpu)
     _validate_launch_options(v, out, lower_bound, True)

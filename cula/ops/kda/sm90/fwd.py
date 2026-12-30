@@ -25,6 +25,8 @@ two-kernel (K1 Prepare + K2 Recurrence), CHUNK=16, D=128.
 from __future__ import annotations
 
 import weakref
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 import torch
@@ -191,16 +193,38 @@ def _validate_launch_options(v, out, lower_bound, use_gate_in_kernel) -> None:
         raise ValueError(f"lower_bound must be in the safe range [-5, 0), got {lower_bound}.")
 
 
-# A graph replays raw addresses, even after eviction from the eager caches.
-# The caller keeps its static cu_seqlens input alive through the last replay.
+# Replay reads raw addresses even after eviction from the eager caches.
 _CAPTURE_REFS: dict[int, dict[int, object]] = {}
+_CAPTURE_OWNER: ContextVar[torch.cuda.CUDAGraph | None] = ContextVar("kda_capture_owner", default=None)
+
+
+@contextmanager
+def varlen_graph_resources(graph: torch.cuda.CUDAGraph):
+    """Bind SM90 varlen prefill buffers to one CUDA graph's lifetime.
+
+    Use a fresh graph per capture when sharing a static cu_seqlens tensor::
+
+        with varlen_graph_resources(graph), torch.cuda.graph(graph, stream=stream):
+            ...
+
+    Keep the graph alive until its last replay has completed. Without this
+    scope, use a separate cu_seqlens tensor per graph and release it with
+    that graph. A view with its own Python lifetime is sufficient.
+    """
+    token = _CAPTURE_OWNER.set(graph)
+    try:
+        yield
+    finally:
+        _CAPTURE_OWNER.reset(token)
 
 
 def _retain_for_replay(cu_seqlens, *resources):
-    key = id(cu_seqlens)
+    graph = _CAPTURE_OWNER.get()
+    owner = cu_seqlens if graph is None else graph
+    key = id(owner)
     if key not in _CAPTURE_REFS:
         _CAPTURE_REFS[key] = {}
-        weakref.finalize(cu_seqlens, _CAPTURE_REFS.pop, key, None)
+        weakref.finalize(owner, _CAPTURE_REFS.pop, key, None)
     _CAPTURE_REFS[key].update((id(x), x) for x in resources if x is not None)
 
 
@@ -455,8 +479,9 @@ def flash_kda_fwd(
             GPU->host sync when building varlen metadata. Required when capturing
             a CUDA Graph with inference-tensor ``cu_seqlens`` (after warming up on
             the capture stream) so cached metadata is reused without host sync or
-            device allocation during capture. Keep the original CUDA cu_seqlens
-            tensor alive and unchanged until the last graph replay.
+            device allocation during capture. Use a distinct cu_seqlens view per
+            graph until its last replay completes, or wrap each capture with
+            varlen_graph_resources(graph) when sharing cu_seqlens.
         state_transposed: False -> [N,HV,V,K] (default), True -> [N,HV,K,V].
     """
     if _problem is None:

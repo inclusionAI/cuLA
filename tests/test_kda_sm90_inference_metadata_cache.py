@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import weakref
+from contextlib import nullcontext
 
 import pytest
 import torch
@@ -156,7 +157,9 @@ def test_sm90_varlen_inference_cuda_graph_capture_with_cpu_mirror(use_cp, cu_val
 
         # Capture with unchanged boundaries: must reuse warmed metadata with zero D2H sync.
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=capture_stream):
+        scoped = use_cp or cu_vals[-1] == 256
+        scope = sm90_fwd.varlen_graph_resources(graph) if scoped else nullcontext()
+        with scope, torch.cuda.graph(graph, stream=capture_stream):
             out_captured, state_captured = run(out_graph, final_state_graph, cu_gpu)
             captured_meta = sm90_fwd._get_or_build_varlen_metadata(cu_gpu, cu_seqlens_cpu=cu_cpu)
 
@@ -192,7 +195,10 @@ def test_sm90_varlen_inference_cuda_graph_capture_with_cpu_mirror(use_cp, cu_val
 
         torch.testing.assert_close(out_captured, out_ref, atol=0.0, rtol=0.0)
         torch.testing.assert_close(state_captured, state_ref, atol=0.0, rtol=0.0)
-        del graph, cu_gpu
+        del graph
+        if not scoped:
+            assert ref() is not None
+            del cu_gpu
         assert ref() is None
         assert all(r() is None for r in index_refs)
 
@@ -206,3 +212,36 @@ def test_invalid_boundaries_not_cached(bounds):
         sm90_fwd._get_or_build_varlen_metadata(cu, packed_len=32)
     assert not sm90_fwd._VARLEN_VALUES_METADATA_CACHE
     assert (id(cu), sm90_fwd._stream_key(cu.device)) not in sm90_fwd._VARLEN_METADATA_CACHE
+
+
+@pytest.mark.skipif(not _is_sm90(), reason="SM90 KDA prefill requires Hopper GPU")
+def test_shared_boundaries_release_replaced_arena_per_graph():
+    stream = torch.cuda.Stream()
+    cu = torch.tensor([0, 16], dtype=torch.int32, device="cuda")
+    stream.wait_stream(torch.cuda.current_stream())
+
+    def capture(size):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.stream(stream):
+            ws = sm90_fwd._get_or_alloc_workspaces(size, size, size, size, cu.device, torch.bfloat16)[0]
+            out = torch.empty_like(ws)
+        with sm90_fwd.varlen_graph_resources(graph), torch.cuda.graph(graph, stream=stream):
+            sm90_fwd._retain_for_replay(cu, ws)
+            ws.fill_(3)
+            out.copy_(ws)
+        return graph, weakref.ref(ws), out
+
+    with torch.cuda.stream(stream):
+        sm90_fwd._WS_ARENA.pop(sm90_fwd._stream_key(cu.device), None)
+    first, old, out = capture(256)
+    second, new, other = capture(4096)
+    assert old() is not None
+    first.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out, torch.full_like(out, 3))
+    del first
+    assert old() is None
+    assert new() is not None
+    second.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(other, torch.full_like(other, 3))
