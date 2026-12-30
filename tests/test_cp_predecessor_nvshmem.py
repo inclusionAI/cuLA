@@ -108,6 +108,7 @@ def test_nvshmem_predecessor_handoff_matches_fla_forward_and_backward(world_size
         (4, "check_cp_receive_multistream.py", "nvshmem"),
         (2, "check_cp_nvshmem_graph.py", "graph-signal"),
         (2, "check_cp_nvshmem_multistream.py", "multistream"),
+        (4, "check_cp_nvshmem_team_order.py", "team-order"),
         *[
             (2, "check_cp_nvshmem_signal_capability.py", f"{missing}-{policy}")
             for missing in ("buffer", "rma", "direct")

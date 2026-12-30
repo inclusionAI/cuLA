@@ -49,6 +49,8 @@ The CUDA-event timer in `benchmarks/bench_cp_predecessor_nvshmem.py` wraps the c
 
 ## Current stream and graph ordering
 
+The supported NVSHMEM global team has one completion dependency shared across slots, shapes, and compatible process groups. Each submission waits for the preceding collective before starting publication; cold symmetric allocation drains that dependency before its host collectives. Host submissions must use the same operation order on all ranks.
+
 Each symmetric slot carries a CUDA completion event recorded after the consumer-completion barrier. A caller on another stream waits for that event before overwriting the slot. Ordinary copy publication uses the same dependency. Cached receive tensors carry a separate consumption event recorded after the local copy or recurrence merge. The communication stream waits for that event before the next fetch or all-gather overwrites the tensor.
 
 CUDA graph capture disables signal publication, including when `CULA_CP_NVSHMEM_READY_WAIT_IN_GRAPH=1` is requested. Publication before peer reads requires `CULA_CP_NVSHMEM_ENFORCE_VISIBILITY=1` (the default) or `CULA_CP_NVSHMEM_PRE_BARRIER=1`. With both settings disabled, capture skips the publication barrier. The completion barrier follows peer reads and orders later slot reuse. The captured Python signal epoch stays fixed across replay, so readiness signals are confined to eager execution. External CUDA event nodes preserve slot completion tracking across capture, replay, and later eager submissions.

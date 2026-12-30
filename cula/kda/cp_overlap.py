@@ -62,6 +62,8 @@ _NVSHMEM_INIT_GROUP = None
 _COMM_STREAMS: dict[int, torch.cuda.Stream] = {}
 _COMM_EVENTS: dict[int, torch.cuda.Event] = {}
 _NVSHMEM_STREAMS: dict[int, object] = {}
+# All supported process groups map to the same NVSHMEM global PE team.
+_NVSHMEM_TEAM_DONE: dict[int, tuple[torch.cuda.Event, bool]] = {}
 _NVSHMEM_COMM_CACHE: dict[tuple[int, int, tuple[int, ...], torch.dtype], dict[str, object]] = {}
 _AG_HM_CACHE: dict[tuple[int, int, tuple[int, ...], torch.dtype], torch.Tensor] = {}
 _AG_HM_DONE: dict[int, tuple[torch.cuda.Event, bool]] = {}
@@ -358,6 +360,19 @@ def _get_nvshmem_stream(stream: torch.cuda.Stream):
     return ns
 
 
+def _wait_nvshmem_team(stream: torch.cuda.Stream):
+    event, recorded = _NVSHMEM_TEAM_DONE[torch.cuda.current_device()]
+    if recorded:
+        stream.wait_event(event)
+
+
+def _record_nvshmem_team(stream: torch.cuda.Stream):
+    device = torch.cuda.current_device()
+    event, _ = _NVSHMEM_TEAM_DONE[device]
+    event.record(stream)
+    _NVSHMEM_TEAM_DONE[device] = (event, True)
+
+
 def _get_or_create_nvshmem_cache(*, shape: tuple[int, ...], dtype: torch.dtype, group):
     key = (id(group), torch.cuda.current_device(), tuple(shape), dtype)
     cached = _NVSHMEM_COMM_CACHE.get(key)
@@ -365,6 +380,14 @@ def _get_or_create_nvshmem_cache(*, shape: tuple[int, ...], dtype: torch.dtype, 
         return cached
     if _is_stream_capturing():
         raise RuntimeError("CUDA graph capture requires NVSHMEM symmetric buffers to be allocated during warmup.")
+    device = torch.cuda.current_device()
+    completion = _NVSHMEM_TEAM_DONE.get(device)
+    if completion is None:
+        _NVSHMEM_TEAM_DONE[device] = (torch.cuda.Event(external=True), False)
+    elif completion[1]:
+        # Symmetric allocation is a host collective. Drain the previous team's
+        # stream work before allocating or entering the bootstrap barrier.
+        completion[0].synchronize()
     # Agree before the first symmetric allocation: optional ready buffers must
     # have the same allocation order on every PE. Cache the vote for graph and
     # steady-state calls, where a host collective would be unsafe.
@@ -719,6 +742,7 @@ def _nvshmem_all_gather_into_tensor(
         fetch_peers = list(range(world_size))
 
     state = _get_or_create_nvshmem_cache(shape=tuple(inp.shape), dtype=inp.dtype, group=group)
+    _wait_nvshmem_team(stream)
     if reserved_slot is None:
         slot = int(state["step"]) & 1
         state["step"] = int(state["step"]) + 1
@@ -789,6 +813,7 @@ def _nvshmem_all_gather_into_tensor(
     # Every consumer must finish reading before any producer can reuse a slot.
     # Publication signals alone cannot acknowledge remote read completion.
     _nvshmem_core.barrier_all(stream=ns)
+    _record_nvshmem_team(stream)
     state["slot_done"][slot].record(stream)
     state["slot_recorded"][slot] = True
 
@@ -804,6 +829,7 @@ def _nvshmem_publish_only(
     allow_signal_mode: bool = True,
 ) -> None:
     state = _get_or_create_nvshmem_cache(shape=tuple(inp.shape), dtype=inp.dtype, group=group)
+    _wait_nvshmem_team(stream)
     world_size = dist.get_world_size(group=group)
     rank = dist.get_rank(group=group)
     if reserved_slot is None:
@@ -844,6 +870,7 @@ def _nvshmem_publish_only(
     # Every consumer must finish reading before any producer can reuse a slot.
     # Publication signals alone cannot acknowledge remote read completion.
     _nvshmem_core.barrier_all(stream=ns)
+    _record_nvshmem_team(stream)
     state["slot_done"][slot].record(stream)
     state["slot_recorded"][slot] = True
 
