@@ -27,9 +27,11 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))  # for sibling 
 from test_kda_decode import torch_kda_decode_ref  # trusted single-token reference
 
 from cula.kda import kda_decode
+from cula.kernels import get_kernel
 from cula.ops.kda.decode.mtp import (
     _select_mtp_config,
     _select_mtp_tile_v,
+    kda_decode_mtp,
     kda_decode_mtp_recurrent,
     kda_decode_mtp_recurrent_ws,
 )
@@ -885,6 +887,89 @@ def test_select_shuffle_kvb_ilp_rows_invariants(tile_v, T):
     """ilp_rows must divide rows_per_group = tile_v/4 (the wrapper asserts this)."""
     ilp = _select_shuffle_kvb_ilp_rows(tile_v, T)
     assert ilp >= 1 and (tile_v // 4) % ilp == 0, f"ilp_rows={ilp} must divide tile_v/4={tile_v // 4}"
+
+
+def test_sm80_mtp_registry_and_auto_dispatch(monkeypatch):
+    """SM80 registry metadata + kda_decode_mtp auto-dispatch routing (no kernel launch)."""
+    for name in ("kda_decode_mtp", "kda_decode_mtp_recurrent", "kda_decode_mtp_recurrent_ws"):
+        assert "sm80" in get_kernel(name).architectures
+
+    import cula.ops.kda.decode.mtp as mtp_mod
+
+    calls = []
+
+    def fake_recurrent(**kw):
+        calls.append(("recurrent", kw["variant"], kw.get("k_split"), kw.get("bv")))
+        return "recurrent"
+
+    def fake_ws(**kw):
+        calls.append(("ws", kw["state_layout"]))
+        return "ws"
+
+    monkeypatch.setattr(mtp_mod, "kda_decode_mtp_recurrent", fake_recurrent)
+    monkeypatch.setattr(mtp_mod, "kda_decode_mtp_recurrent_ws", fake_ws)
+
+    def _args(N, T, H, HV, K=128, V=128):
+        return dict(
+            A_log=torch.empty(HV),
+            dt_bias=torch.empty(HV, K),
+            q=torch.empty(N, T, H, K),
+            k=torch.empty(N, T, H, K),
+            v=torch.empty(N, T, HV, V),
+            a=torch.empty(N, T, HV, K),
+            b=torch.empty(N, T, HV),
+            initial_state_source=torch.empty(N, HV, V, K),
+            initial_state_indices=torch.arange(N, dtype=torch.int32),
+        )
+
+    assert kda_decode_mtp(**_args(4, 4, 8, 16), state_layout="kv") == "recurrent"
+    assert calls[-1] == ("recurrent", "kv", -1, None)
+    assert kda_decode_mtp(**_args(4, 2, 8, 16)) == "recurrent"  # T < 4 -> single-warp vk
+    assert calls[-1] == ("recurrent", "vk", None, -1)
+    assert kda_decode_mtp(**_args(64, 4, 8, 16)) == "recurrent"  # low work units -> single-warp vk
+    assert calls[-1] == ("recurrent", "vk", None, -1)
+    assert kda_decode_mtp(**_args(128, 4, 8, 16)) == "ws"  # T >= 4, N*HV >= 2048 -> warp-spec
+    assert calls[-1] == ("ws", "vk")
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability()[0] != 8,
+    reason="SM80-family CUDA device required",
+)
+@pytest.mark.parametrize(
+    "N,T,H,HV,layout",
+    [
+        pytest.param(4, 4, 8, 16, "kv", id="kv-auto"),
+        pytest.param(4, 2, 8, 16, "vk", id="vk-auto"),
+        pytest.param(128, 4, 8, 16, "vk", id="ws-auto"),
+    ],
+)
+def test_sm80_mtp_auto_dispatch_matches_loop(N, T, H, HV, layout):
+    """kda_decode_mtp auto-dispatch on SM80 matches the single-token loop baseline."""
+    K, V = 128, 128
+    scale = K**-0.5
+    q, k, v, a, b, A_log, dt_bias, state = make_inputs_mtp(N, T, H, HV, K, V)
+    o_ref, st_ref = run_kda_decode_mtp_via_loop_dense(q, k, v, a, b, A_log, dt_bias, state, scale)
+    st_in = state.clone().contiguous()
+    if layout == "kv":
+        st_in = st_in.transpose(-2, -1).contiguous()
+    indices = torch.arange(N, device=q.device, dtype=torch.int32)
+    o = kda_decode_mtp(
+        A_log=A_log,
+        dt_bias=dt_bias,
+        q=q.to(torch.bfloat16),
+        k=k.to(torch.bfloat16),
+        v=v.to(torch.bfloat16),
+        a=a.to(torch.bfloat16),
+        b=b.to(torch.bfloat16),
+        initial_state_source=st_in,
+        initial_state_indices=indices,
+        scale=scale,
+        state_layout=layout,
+    )
+    st_out = st_in.transpose(-2, -1).contiguous() if layout == "kv" else st_in
+    _assert_close(f"{layout} auto output", o_ref, o)
+    _assert_close(f"{layout} auto final state", st_ref, st_out)
 
 
 if __name__ == "__main__":

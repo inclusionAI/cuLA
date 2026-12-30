@@ -19,7 +19,6 @@ from cula.ops.kda.sm90.cp.plan import CPPlan, plan_auto, plan_manual, split_bala
 from cula.ops.kda.sm90.cp.pre_scan import launch_pre_scan
 from cula.ops.kda.sm90.fwd import (
     _get_or_alloc_workspaces,
-    _get_or_build_varlen_metadata,
     _PrefillProblem,
     _seq_tiles_from_problem,
     _validate_inputs,
@@ -78,6 +77,8 @@ def _run_cp(
     state_transposed=False,
 ) -> None:
     """Execute a non-trivial CPPlan verbatim -- no re-planning, no fallback."""
+    if _problem.H != _problem.HV:
+        raise NotImplementedError("SM90 KDA GVA prefill does not support intracard context parallelism")
     if not _problem.is_varlen and _problem.T % CHUNK != 0:
         _run_padded_dense(
             plan,
@@ -110,7 +111,7 @@ def _run_cp(
             lower_bound,
             initial_state,
             final_state,
-            cu_seqlens,
+            _problem.varlen_meta,
             state_transposed,
         )
 
@@ -137,7 +138,9 @@ def intracard_prefill(
     allow_fallback=False means forced CP (structural split only, raise on a
     trivial plan); otherwise a trivial plan falls back to the serial kernel."""
     problem = _validate_inputs(q, k, v, g, beta, A_log, dt_bias, initial_state, final_state, cu_seqlens)
-    _validate_launch_options(q, out, lower_bound, True)
+    _validate_launch_options(v, out, lower_bound, True)
+    if problem.H != problem.HV:
+        raise NotImplementedError("SM90 KDA GVA prefill does not support intracard context parallelism")
     seq_tiles = _seq_tiles_from_problem(problem)
     H = q.shape[2]
     if s_split is not None:
@@ -254,18 +257,17 @@ def _run_pipeline(
     lower_bound,
     initial_state,
     final_state,
-    cu_seqlens,
+    varlen_meta,
     state_transposed,
 ) -> None:
     B, T, H, K = q.shape
     device = q.device
 
-    if cu_seqlens is None:
+    if varlen_meta is None:
         T_total = B * T
         tile_starts = tile_actual_lens = None
         is_varlen_padded = False
     else:
-        varlen_meta = _get_or_build_varlen_metadata(cu_seqlens)
         T_total = T
         is_varlen_padded = varlen_meta.needs_padding
         tile_starts = varlen_meta.tile_starts if is_varlen_padded else None

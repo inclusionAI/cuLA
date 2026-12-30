@@ -83,9 +83,9 @@ def test_sm90_varlen_inference_cpu_mirror_caches_by_values_and_tracks_mutation()
 
 
 @pytest.mark.skipif(not _is_sm90(), reason="SM90 KDA prefill requires Hopper GPU")
-def test_sm90_varlen_inference_cuda_graph_capture_with_cpu_mirror():
-    q, k, v, g, beta, A_log, dt_bias = _make_varlen_inputs(T=32, H=2, D=128, seed=1)
-    cu_vals = [0, 10, 32]  # non-chunk-aligned to exercise tile_starts / tile_actual_lens & padding layout
+@pytest.mark.parametrize("use_cp,cu_vals", [(False, [0, 10, 32]), (True, [0, 2049, 4096])])
+def test_sm90_varlen_inference_cuda_graph_capture_with_cpu_mirror(use_cp, cu_vals):
+    q, k, v, g, beta, A_log, dt_bias = _make_varlen_inputs(T=cu_vals[-1], H=2, D=128, seed=1)
 
     sm90_fwd._VARLEN_METADATA_CACHE.clear()
     sm90_fwd._VARLEN_VALUES_METADATA_CACHE.clear()
@@ -110,6 +110,7 @@ def test_sm90_varlen_inference_cuda_graph_capture_with_cpu_mirror():
                 dt_bias=dt_bias,
                 cu_seqlens=cu_gpu,
                 cu_seqlens_cpu=cu_cpu,
+                use_intracard_cp=use_cp,
                 output_final_state=True,
                 safe_gate=True,
                 lower_bound=-5.0,
@@ -132,6 +133,7 @@ def test_sm90_varlen_inference_cuda_graph_capture_with_cpu_mirror():
                 dt_bias=dt_bias,
                 cu_seqlens=cu_gpu,
                 cu_seqlens_cpu=cu_cpu,
+                use_intracard_cp=use_cp,
                 output_final_state=True,
                 safe_gate=True,
                 lower_bound=-5.0,
@@ -148,3 +150,14 @@ def test_sm90_varlen_inference_cuda_graph_capture_with_cpu_mirror():
 
         torch.testing.assert_close(out_captured, out_ref, atol=0.0, rtol=0.0)
         torch.testing.assert_close(state_captured, state_ref, atol=0.0, rtol=0.0)
+
+
+@pytest.mark.skipif(not _is_sm90(), reason="SM90 KDA prefill requires Hopper GPU")
+@pytest.mark.parametrize("bounds", [[1, 10, 32], [0, 10, 33], [0, 0, 32]])
+def test_invalid_boundaries_not_cached(bounds):
+    cu = torch.tensor(bounds, dtype=torch.int32, device="cuda")
+    sm90_fwd._VARLEN_VALUES_METADATA_CACHE.clear()
+    with pytest.raises(ValueError):
+        sm90_fwd._get_or_build_varlen_metadata(cu, packed_len=32)
+    assert not sm90_fwd._VARLEN_VALUES_METADATA_CACHE
+    assert (id(cu), sm90_fwd._stream_key(cu.device)) not in sm90_fwd._VARLEN_METADATA_CACHE

@@ -107,7 +107,7 @@ def test_real_bthd_views_head_batch_grid_and_exact_tma_rings() -> None:
     assert text.count("cpasync.make_tiled_tma_atom(") == 4
     assert "grid = (1, HV, B)" in text
     assert "if cutlass.const_expr(self.is_varlen):" in text
-    assert "grid = (1, HV, self.num_sequences)" in text
+    assert "grid = (1, HV, num_sequences)" in text
     assert "block=(self.threads_per_cta, 1, 1)" in text
     assert "min_blocks_per_mp=1" in text
     assert "assert self.dynamic_smem_bytes == DYNAMIC_SMEM_ESTIMATE_BYTES" in text
@@ -231,7 +231,7 @@ def test_state_layout_gva_mapping_and_compile_time_state_paths() -> None:
     store_text = ast.unparse(_method(backend, "store_state_fragment"))
 
     assert "HV = self.value_heads" in call_text
-    assert "state_batches = self.state_pool_size if self.is_varlen else B" in call_text
+    assert "initial_state_in.shape[0]" in call_text
     assert "expected_state_elements = state_batches * HV * VALUE_DIM * HEAD_DIM" in call_text
     assert (
         "state_layout = cute.make_layout((HEAD_DIM, VALUE_DIM, (HV, state_batches)), "
@@ -277,7 +277,9 @@ def test_fixed_public_wrapper_freezes_state_and_gva_contract() -> None:
     assert "initial_state is not None" in wrapper_text
     assert "output_final_state" in wrapper_text
     assert "torch.empty((B, HV, VALUE_DIM, HEAD_DIM)" in wrapper_text
-    assert "initial_arg = initial_state if initial_state is not None else decay" in wrapper_text
+    assert (
+        "initial_arg = initial_state.view(B, HV, VALUE_DIM, HEAD_DIM) if initial_state is not None else decay" in wrapper_text
+    )
     assert "torch.cuda.synchronize" not in wrapper_text
     assert not _calls(wrapper, "torch.Tensor.item")
     assert not _calls(wrapper, "torch.isfinite")
@@ -310,33 +312,37 @@ def test_packed_mapping_tail_store_and_state_pool_contract() -> None:
         "cula.lightning.sm90a.cutedsl.prefill.varlen.persistent_static"
     )
     assert "cute.size(cu_seqlens_in) != self.num_sequences + 1" in call_text
-    assert "grid = (1, HV, self.num_sequences)" in call_text
+    assert "grid = (1, HV, num_sequences)" in call_text
     assert "sequence_bos = cu_seqlens[batch_idx]" in kernel_text
     assert "tensormap_workspace_slot = cutlass.Int32(0)" in kernel_text
     assert "if cutlass.const_expr(self.is_varlen):" in kernel_text
     assert "tensormap_workspace_slot = batch_idx * cutlass.Int32(self.value_heads) + value_head_idx" in kernel_text
     assert "sequence_length_use = cu_seqlens[batch_idx + cutlass.Int32(1)] - sequence_bos" in kernel_text
     assert "state_idx = initial_state_indices[batch_idx]" in kernel_text
+    assert "if state_idx >= cutlass.Int32(0):" in kernel_text
+    assert "sequence_idx = work_idx // cutlass.Int32(self.value_heads)" in persistent_scheduler_text
+    assert "if initial_state_indices[sequence_idx] >= cutlass.Int32(0):" in persistent_scheduler_text
+    assert "sanitize_state_indices(initial_state_indices, pool_size, Q.device)" in wrapper_text
     assert "cute.domain_offset((sequence_bos, cutlass.Int32(0)), q_head)" in kernel_text
     assert "cute.domain_offset((cutlass.Int32(0), sequence_bos), k_head)" in kernel_text
-    assert "needs_tail_tensormap = sequence_idx < cutlass.Int32(self.num_sequences - 1)" in epilogue_text
+    assert "needs_tail_tensormap = sequence_idx < num_sequences - cutlass.Int32(1)" in epilogue_text
     assert "self.create_tail_tensormap(" in epilogue_text
     assert "use_tail_tensormap = needs_tail_tensormap and valid_tokens != cutlass.Int32(64)" in epilogue_text
     assert "local_epilogue_tid" not in epilogue_text
     assert "if token < valid_tokens:" not in epilogue_text
     assert "cu_seqlens.dtype != torch.int32" in validation_text
-    assert "initial_state_indices.dtype != torch.int32" in validation_text
+    assert "initial_state_indices.dtype not in (" in validation_text
     assert "state_pool.shape[1:] != (HV, VALUE_DIM, HEAD_DIM)" in validation_text
     assert "torch.arange(N, dtype=torch.int32, device=Q.device)" in wrapper_text
-    assert "state_pool, state_pool" in wrapper_text
+    assert "state_pool_view, state_pool_view" in wrapper_text
     assert "get_device_sm_count(Q.device)" in wrapper_text
     assert "work_units = N * HV" in wrapper_text
     assert "persistent_ctas = min(work_units, sm_count)" in wrapper_text
     assert "workspace_slots = persistent_ctas" in wrapper_text
     assert "workspace_slots = work_units" in wrapper_text
-    assert "_get_cache_buf('lightning_sm90_prefill_tensormaps', workspace_slots * TENSORMAP_BYTES, Q.device)" in wrapper_text
+    assert "_get_cache_buf('lightning_sm90_prefill_tensormaps', tensormaps_bytes, Q.device)[:tensormaps_bytes]" in wrapper_text
     assert "kernel = self.kernel_varlen_persistent(*kernel_args)" in call_text
-    assert "grid = (self.persistent_ctas, 1, 1)" in call_text
+    assert "grid = (launch_ctas, 1, 1)" in call_text
     assert "self.run_persistent_scheduler" in persistent_text
     assert "work_idx = cutlass.Int32(cta_idx)" in persistent_scheduler_text
     assert "work_idx = work_idx + work_stride" in persistent_scheduler_text
@@ -351,7 +357,7 @@ def test_packed_mapping_tail_store_and_state_pool_contract() -> None:
     assert "self.run_tma_load_producer" in persistent_work_text
     assert "self.run_math" in persistent_work_text
     assert "self.run_epilogue_store" in persistent_work_text
-    assert "sequence_idx, tensormap_workspace_slot, g_tensormaps" in persistent_work_text
+    assert "tensormap_workspace_slot, g_tensormaps" in persistent_work_text
     assert "workspace_slot * cutlass.Int32(TENSORMAP_BYTES)" in tail_gmem_text
     assert "workspace_slot * cutlass.Int32(TENSORMAP_BYTES)" in tail_generic_text
     assert "%smid" not in source
@@ -502,3 +508,453 @@ def test_zero_state_semantics_cover_all_length_boundaries(sequence_length: int) 
     assert tokenwise_state is None
     assert chunkwise_state is None
     torch.testing.assert_close(chunkwise, tokenwise, atol=2.0e-6, rtol=2.0e-5)
+
+
+@pytest.mark.cula_fast
+@pytest.mark.sm90_only
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_sm90_prefill_reuses_compiled_kernel_across_fixed_and_varlen_shapes() -> None:
+    from cula.ops.lightning import prefill_sm90 as p90
+    from cula.utils import get_device_sm_count
+
+    torch.manual_seed(7)
+    H, HV, D = 4, 8, 128
+    decay = torch.linspace(0.02, 0.2, HV, device="cuda", dtype=torch.float32)
+
+    def _assert_close_nontrivial(actual: torch.Tensor, ref: torch.Tensor, *, atol: float, rtol: float, rel_tol: float) -> None:
+        ref_f = ref.float()
+        act_f = actual.float()
+        assert ref_f.abs().max().item() > 10.0 * atol, (
+            f"reference signal too small ({ref_f.abs().max().item():.3e}) for atol={atol}"
+        )
+        torch.testing.assert_close(act_f, ref_f, atol=atol, rtol=rtol)
+        rel_l2 = (act_f - ref_f).norm().item() / ref_f.norm().item()
+        assert rel_l2 < rel_tol, f"relative L2 error {rel_l2:.4e} >= {rel_tol}"
+
+    # Fixed-length reuse across multiple (B, T) shapes including singleton-stride views.
+    p90._compiled_fixed_variants.clear()
+    for i, (B, T) in enumerate(((1, 1), (1, 64), (2, 129), (4, 256))):
+        q = (torch.randn(B, T, H, D, device="cuda") * 0.2).to(torch.bfloat16)
+        k = (torch.randn(B, T, H, D, device="cuda") * 0.2).to(torch.bfloat16)
+        v = (torch.randn(B, T, HV, D, device="cuda") * 0.2).to(torch.bfloat16)
+        s0 = torch.randn(B, HV, D, D, device="cuda", dtype=torch.float32) * 0.2
+        if i == 0:
+            q = torch.cat([q, q], dim=0)[::2]
+            k = torch.cat([k, k], dim=0)[::2]
+            v = torch.cat([v, v], dim=0)[::2]
+            s0 = torch.cat([s0, s0], dim=0)[::2]
+        out, sf = p90.lightning_attn_fwd(q, k, v, decay, scale=D**-0.5, initial_state=s0, output_final_state=True)
+        ref_o, ref_s = chunkwise_lightning_reference(
+            q.cpu(), k.cpu(), v.cpu(), decay.cpu(), scale=D**-0.5, initial_state=s0.cpu()
+        )
+        _assert_close_nontrivial(out.cpu(), ref_o, atol=5e-3, rtol=2e-2, rel_tol=1e-2)
+        _assert_close_nontrivial(sf.cpu(), ref_s, atol=5e-3, rtol=2e-2, rel_tol=1e-2)
+    assert len(p90._compiled_fixed_variants) == 1
+
+    # Packed varlen reuse across varying total_T, num_sequences, pool_size, and persistent CTAs,
+    # including a pack with more (sequence, HV) work units than device SMs to exercise work_stride.
+    sm_count = get_device_sm_count(decay.device)
+    multi_wave_n = max(4, sm_count // HV + 3)
+    multi_wave_lens = [17 + (j * 13) % 79 for j in range(multi_wave_n)]
+    assert multi_wave_n * HV > sm_count
+
+    for persistent in (True, False):
+        p90._compiled_varlen_variants.clear()
+        packs = (
+            ([1, 65], 4),
+            ([128, 73, 19, 256], 8),
+            (multi_wave_lens, multi_wave_n + 4),
+            ([33], 2),
+        )
+        for seq_lens, pool_size in packs:
+            total_t = sum(seq_lens)
+            n_seqs = len(seq_lens)
+            cu = torch.tensor([0] + [sum(seq_lens[: j + 1]) for j in range(n_seqs)], dtype=torch.int32, device="cuda")
+            q = (torch.randn(1, total_t, H, D, device="cuda") * 0.2).to(torch.bfloat16)
+            k = (torch.randn(1, total_t, H, D, device="cuda") * 0.2).to(torch.bfloat16)
+            v = (torch.randn(1, total_t, HV, D, device="cuda") * 0.2).to(torch.bfloat16)
+            pool = torch.randn(pool_size, HV, D, D, device="cuda", dtype=torch.float32) * 0.2
+            pool_orig = pool.clone()
+            idx = torch.arange(pool_size - n_seqs, pool_size, dtype=torch.int32, device="cuda")
+            out, out_pool = p90.lightning_attn_fwd_varlen(
+                q, k, v, decay, cu, scale=D**-0.5, state_pool=pool, initial_state_indices=idx, persistent=persistent
+            )
+            for s_i in range(n_seqs):
+                bos, eos = int(cu[s_i].item()), int(cu[s_i + 1].item())
+                slot = int(idx[s_i].item())
+                ref_o, ref_s = chunkwise_lightning_reference(
+                    q[:, bos:eos].cpu(),
+                    k[:, bos:eos].cpu(),
+                    v[:, bos:eos].cpu(),
+                    decay.cpu(),
+                    scale=D**-0.5,
+                    initial_state=pool_orig[slot : slot + 1].cpu(),
+                )
+                _assert_close_nontrivial(out[:, bos:eos].cpu(), ref_o, atol=5e-3, rtol=2e-2, rel_tol=1e-2)
+                _assert_close_nontrivial(out_pool[slot : slot + 1].cpu(), ref_s, atol=5e-3, rtol=2e-2, rel_tol=1e-2)
+        assert len(p90._compiled_varlen_variants) == 1
+
+
+@pytest.mark.cula_fast
+@pytest.mark.sm90_only
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_sm90_prefill_rejects_empty_batch() -> None:
+    from cula.ops.lightning import prefill_sm90 as p90
+
+    H, HV, D = 4, 8, 128
+    q = torch.empty((0, 64, H, D), dtype=torch.bfloat16, device="cuda")
+    k = torch.empty((0, 64, H, D), dtype=torch.bfloat16, device="cuda")
+    v = torch.empty((0, 64, HV, D), dtype=torch.bfloat16, device="cuda")
+    decay = torch.linspace(0.02, 0.2, HV, dtype=torch.float32, device="cuda")
+    with pytest.raises(ValueError, match="positive batch size"):
+        p90.lightning_attn_fwd(q, k, v, decay)
+
+
+@pytest.mark.cula_fast
+@pytest.mark.sm90_only
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is required")
+def test_sm90_varlen_cuda_graph_capture_survives_eager_workspace_growth() -> None:
+    from cula.ops.lightning import prefill_sm90 as p90
+    from cula.utils import _cache_buf
+
+    torch.manual_seed(17)
+    H, HV, D = 2, 4, 128
+    scale = D**-0.5
+    decay = torch.linspace(0.02, 0.2, HV, device="cuda", dtype=torch.float32)
+
+    # Small nonpersistent pack [1, 65] (2 * 4 = 8 TensorMap slots)
+    small_lens = [1, 65]
+    small_t = sum(small_lens)
+    cu_small = torch.tensor([0, 1, 66], dtype=torch.int32, device="cuda")
+    idx_small = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+    q_s = (torch.randn(1, small_t, H, D, device="cuda") * 0.2).to(torch.bfloat16)
+    k_s = (torch.randn(1, small_t, H, D, device="cuda") * 0.2).to(torch.bfloat16)
+    v_s = (torch.randn(1, small_t, HV, D, device="cuda") * 0.2).to(torch.bfloat16)
+    pool_s_init = torch.randn(2, HV, D, D, device="cuda", dtype=torch.float32) * 0.2
+    pool_s = pool_s_init.clone()
+
+    # Reference outputs/state on disjoint buffers
+    ref_o, ref_s = p90.lightning_attn_fwd_varlen(
+        q_s,
+        k_s,
+        v_s,
+        decay,
+        cu_small,
+        scale=scale,
+        state_pool=pool_s_init.clone(),
+        initial_state_indices=idx_small,
+        persistent=False,
+    )
+
+    stream = torch.cuda.Stream()
+    _cache_buf.clear()
+    with torch.cuda.stream(stream):
+        # Warmup on the capture stream
+        p90.lightning_attn_fwd_varlen(
+            q_s,
+            k_s,
+            v_s,
+            decay,
+            cu_small,
+            scale=scale,
+            state_pool=pool_s_init.clone(),
+            initial_state_indices=idx_small,
+            persistent=False,
+        )
+        stream.synchronize()
+
+        pool_s.copy_(pool_s_init)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            out_g, _ = p90.lightning_attn_fwd_varlen(
+                q_s,
+                k_s,
+                v_s,
+                decay,
+                cu_small,
+                scale=scale,
+                state_pool=pool_s,
+                initial_state_indices=idx_small,
+                persistent=False,
+            )
+
+        # Force eager _get_cache_buf growth on the same stream with a much larger pack (16 * 4 = 64 slots)
+        big_lens = [17] * 16
+        big_t = sum(big_lens)
+        cu_big = torch.arange(0, big_t + 1, 17, dtype=torch.int32, device="cuda")
+        q_b = (torch.randn(1, big_t, H, D, device="cuda") * 0.2).to(torch.bfloat16)
+        k_b = (torch.randn(1, big_t, H, D, device="cuda") * 0.2).to(torch.bfloat16)
+        v_b = (torch.randn(1, big_t, HV, D, device="cuda") * 0.2).to(torch.bfloat16)
+        p90.lightning_attn_fwd_varlen(q_b, k_b, v_b, decay, cu_big, scale=scale, persistent=False)
+
+        # Allocate sentinel tensors that could reclaim freed eager TensorMap storage
+        sentinels = [torch.full((1024,), 0x5A, dtype=torch.uint8, device="cuda") for _ in range(8)]
+
+        # Replay captured graph and verify sentinel integrity + exact numerical parity
+        pool_s.copy_(pool_s_init)
+        out_g.zero_()
+        graph.replay()
+        stream.synchronize()
+
+    for s_buf in sentinels:
+        assert (s_buf == 0x5A).all(), "CUDA graph replay corrupted sentinel allocation!"
+    torch.testing.assert_close(out_g.float(), ref_o.float(), atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(pool_s, ref_s, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.cula_fast
+@pytest.mark.sm90_only
+def test_sm90_varlen_cuda_graph_capture_cross_device_survives_eager_workspace_growth() -> None:
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is required")
+    sm90_indices = [i for i in range(torch.cuda.device_count()) if torch.cuda.get_device_capability(i)[0] == 9]
+    if len(sm90_indices) < 2:
+        pytest.skip("At least two SM90 GPUs are required")
+
+    from cula import utils as cula_utils
+    from cula.ops.lightning import prefill_sm90 as p90
+
+    dev_a = torch.device(f"cuda:{sm90_indices[0]}")
+    dev_b = torch.device(f"cuda:{sm90_indices[1]}")
+
+    torch.manual_seed(23)
+    H, HV, D = 2, 4, 128
+    scale = D**-0.5
+
+    with torch.cuda.device(dev_b):
+        decay = torch.linspace(0.02, 0.2, HV, device=dev_b, dtype=torch.float32)
+        small_lens = [1, 65]
+        small_t = sum(small_lens)
+        cu_small = torch.tensor([0, 1, 66], dtype=torch.int32, device=dev_b)
+        idx_small = torch.tensor([0, 1], dtype=torch.int32, device=dev_b)
+        q_s = (torch.randn(1, small_t, H, D, device=dev_b) * 0.2).to(torch.bfloat16)
+        k_s = (torch.randn(1, small_t, H, D, device=dev_b) * 0.2).to(torch.bfloat16)
+        v_s = (torch.randn(1, small_t, HV, D, device=dev_b) * 0.2).to(torch.bfloat16)
+        pool_s_init = torch.randn(2, HV, D, D, device=dev_b, dtype=torch.float32) * 0.2
+        pool_s = pool_s_init.clone()
+
+        # Reference on disjoint buffers on device B
+        ref_o, ref_s = p90.lightning_attn_fwd_varlen(
+            q_s,
+            k_s,
+            v_s,
+            decay,
+            cu_small,
+            scale=scale,
+            state_pool=pool_s_init.clone(),
+            initial_state_indices=idx_small,
+            persistent=False,
+        )
+        assert ref_o.device == dev_b and ref_o.abs().max().item() > 0
+
+        stream_b = torch.cuda.Stream(device=dev_b)
+        cula_utils._cache_buf.clear()
+        with torch.cuda.stream(stream_b):
+            # Warm small nonpersistent pack on device B to populate B's eager cache
+            p90.lightning_attn_fwd_varlen(
+                q_s,
+                k_s,
+                v_s,
+                decay,
+                cu_small,
+                scale=scale,
+                state_pool=pool_s_init.clone(),
+                initial_state_indices=idx_small,
+                persistent=False,
+            )
+            stream_b.synchronize()
+
+            stream_b_ptr = int(stream_b.cuda_stream)
+            b_keys_before = {k: v for k, v in cula_utils._cache_buf.items() if k[1] == dev_b and k[2] == stream_b_ptr}
+            assert b_keys_before, "expected warmed eager cache entries on device B"
+            eager_ptrs_before = {k: v.data_ptr() for k, v in b_keys_before.items()}
+
+            captured_bufs: list[torch.Tensor] = []
+            orig_get_cache_buf = cula_utils._get_cache_buf
+
+            def _spy_get_cache_buf(name: str, nbytes: int, device: torch.device) -> torch.Tensor:
+                buf = orig_get_cache_buf(name, nbytes, device)
+                captured_bufs.append(buf)
+                return buf
+
+            pool_s.copy_(pool_s_init)
+            graph = torch.cuda.CUDAGraph()
+            orig_p90_get_cache_buf = p90._get_cache_buf
+            p90._get_cache_buf = _spy_get_cache_buf
+            try:
+                # Switch current device to A around the call with B's tensors
+                with torch.cuda.graph(graph, stream=stream_b), torch.cuda.device(dev_a):
+                    out_g, _ = p90.lightning_attn_fwd_varlen(
+                        q_s,
+                        k_s,
+                        v_s,
+                        decay,
+                        cu_small,
+                        scale=scale,
+                        state_pool=pool_s,
+                        initial_state_indices=idx_small,
+                        persistent=False,
+                    )
+            finally:
+                p90._get_cache_buf = orig_p90_get_cache_buf
+
+            assert out_g.device == dev_b
+            assert captured_bufs, "expected TensorMap scratch allocation during capture"
+            for buf in captured_bufs:
+                assert buf.device == dev_b
+                assert buf.data_ptr() not in eager_ptrs_before.values(), (
+                    "captured scratch must be independent of device B eager cache"
+                )
+            for k, ptr in eager_ptrs_before.items():
+                assert cula_utils._cache_buf[k].data_ptr() == ptr
+
+            # Grow device B's eager cache on stream_b with a larger pack (16 * 4 = 64 slots)
+            big_lens = [17] * 16
+            big_t = sum(big_lens)
+            cu_big = torch.arange(0, big_t + 1, 17, dtype=torch.int32, device=dev_b)
+            q_b = (torch.randn(1, big_t, H, D, device=dev_b) * 0.2).to(torch.bfloat16)
+            k_b = (torch.randn(1, big_t, H, D, device=dev_b) * 0.2).to(torch.bfloat16)
+            v_b = (torch.randn(1, big_t, HV, D, device=dev_b) * 0.2).to(torch.bfloat16)
+            p90.lightning_attn_fwd_varlen(q_b, k_b, v_b, decay, cu_big, scale=scale, persistent=False)
+
+            # Allocate sentinel tensors on device B that could reclaim freed eager cache memory
+            sentinels = [torch.full((1024,), 0x5A, dtype=torch.uint8, device=dev_b) for _ in range(8)]
+
+            # Replay captured graph on device B and verify sentinel + numerical parity
+            pool_s.copy_(pool_s_init)
+            out_g.zero_()
+            graph.replay()
+            stream_b.synchronize()
+
+    for s_buf in sentinels:
+        assert (s_buf == 0x5A).all(), "cross-device CUDA graph replay corrupted sentinel allocation!"
+    torch.testing.assert_close(out_g.float(), ref_o.float(), atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(pool_s, ref_s, atol=1e-4, rtol=1e-4)
+
+
+def _sm90_varlen_case(seq_len: int, n_seq: int, pool_size: int, indices_list, seed: int = 0):
+    import cula.lightning as public
+
+    generator = torch.Generator(device="cuda").manual_seed(seed)
+    T = seq_len * n_seq
+    q = torch.randn(1, T, 2, 128, device="cuda", dtype=torch.bfloat16, generator=generator) * 0.05
+    k = torch.randn(1, T, 2, 128, device="cuda", dtype=torch.bfloat16, generator=generator) * 0.05
+    v = torch.randn(1, T, 4, 128, device="cuda", dtype=torch.bfloat16, generator=generator) * 0.05
+    decay = torch.full((4,), 0.1, device="cuda", dtype=torch.float32)
+    cu = torch.arange(0, T + 1, seq_len, device="cuda", dtype=torch.int32)
+    pool = torch.randn(pool_size, 4, 128, 128, device="cuda", dtype=torch.float32) * 0.01
+    indices = torch.tensor(indices_list, device="cuda", dtype=torch.int32)
+    return public, q, k, v, decay, cu, pool, indices
+
+
+@pytest.mark.parametrize("persistent", [True, False])
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+    reason="SM90 CUDA device required",
+)
+def test_sm90_packed_state_indices_skip_negative_oob_and_duplicate(persistent: bool):
+    public, q, k, v, decay, cu, pool, indices = _sm90_varlen_case(64, 4, 3, [0, 0, -1, 3], seed=17)
+    initial_pool = pool.clone()
+    out, updated = public.lightning_attn_fwd_varlen(
+        q, k, v, decay, cu, state_pool=pool, initial_state_indices=indices, persistent=persistent
+    )
+    ref_out, ref_state = tokenwise_lightning_reference(
+        q[:, :64], k[:, :64], v[:, :64], decay, scale=1.0, initial_state=initial_pool[:1], output_final_state=True
+    )
+    assert out.shape == (1, 256, 4, 128)
+    torch.testing.assert_close(out[:, :64].float(), ref_out.float(), atol=2e-2, rtol=2e-2)
+    assert torch.all(out[:, 64:] == 0)
+    torch.testing.assert_close(updated[0], ref_state[0], atol=2e-2, rtol=2e-2)
+    assert torch.equal(updated[1], initial_pool[1])
+    assert torch.equal(updated[2], initial_pool[2])
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+    reason="SM90 CUDA device required",
+)
+def test_sm90_persistent_skipped_work_resumes_valid_work_single_cta():
+    from cula.ops.lightning import prefill_sm90 as p90
+
+    public, q, k, v, decay, cu, pool, indices = _sm90_varlen_case(64, 3, 2, [0, 0, 1], seed=20)
+    initial_pool = pool.clone()
+    orig = p90.get_device_sm_count
+    p90.get_device_sm_count = lambda _device: 1
+    try:
+        out, updated = public.lightning_attn_fwd_varlen(
+            q, k, v, decay, cu, state_pool=pool, initial_state_indices=indices, persistent=True
+        )
+    finally:
+        p90.get_device_sm_count = orig
+    assert out.shape == (1, 192, 4, 128)
+    assert torch.all(out[:, 64:128] == 0)
+    ref0, ref_s0 = tokenwise_lightning_reference(
+        q[:, :64], k[:, :64], v[:, :64], decay, scale=1.0, initial_state=initial_pool[:1], output_final_state=True
+    )
+    ref2, ref_s2 = tokenwise_lightning_reference(
+        q[:, 128:192],
+        k[:, 128:192],
+        v[:, 128:192],
+        decay,
+        scale=1.0,
+        initial_state=initial_pool[1:2],
+        output_final_state=True,
+    )
+    torch.testing.assert_close(out[:, :64].float(), ref0.float(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(out[:, 128:192].float(), ref2.float(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(updated[0], ref_s0[0], atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(updated[1], ref_s2[0], atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+    reason="SM90 CUDA device required",
+)
+def test_sm90_explicit_state_slots_capture_replay_matches_eager():
+    public, q, k, v, decay, cu, initial_pool, indices = _sm90_varlen_case(64, 2, 2, [1, 0], seed=18)
+    eager_pool = initial_pool.clone()
+    eager_out, _ = public.lightning_attn_fwd_varlen(q, k, v, decay, cu, state_pool=eager_pool, initial_state_indices=indices)
+    warm_pool = initial_pool.clone()
+    warm_indices = indices.clone()
+    public.lightning_attn_fwd_varlen(q, k, v, decay, cu, state_pool=warm_pool, initial_state_indices=warm_indices)
+    torch.cuda.synchronize()
+    pool_cap = initial_pool.clone()
+    indices_cap = indices.clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out_cap, pool_cap = public.lightning_attn_fwd_varlen(
+            q, k, v, decay, cu, state_pool=pool_cap, initial_state_indices=indices_cap
+        )
+    pool_cap.copy_(initial_pool)
+    out_cap.zero_()
+    graph.replay()
+    torch.cuda.synchronize()
+    torch.testing.assert_close(out_cap.float(), eager_out.float(), atol=0.0, rtol=0.0)
+    torch.testing.assert_close(pool_cap, eager_pool, atol=0.0, rtol=0.0)
+    # Replay with a duplicate slot must not race on the shared slot.
+    indices_cap.copy_(torch.tensor([0, 0], dtype=torch.int32, device="cuda"))
+    pool_cap.copy_(initial_pool)
+    graph.replay()
+    torch.cuda.synchronize()
+    ref_pool = initial_pool.clone()
+    ref_out, _ = public.lightning_attn_fwd_varlen(q, k, v, decay, cu, state_pool=ref_pool, initial_state_indices=indices_cap)
+    assert torch.equal(pool_cap[1], initial_pool[1])
+    assert torch.all(out_cap[:, 64:] == 0)
+    torch.testing.assert_close(out_cap.float(), ref_out.float(), atol=0.0, rtol=0.0)
+    torch.testing.assert_close(pool_cap, ref_pool, atol=0.0, rtol=0.0)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() != (9, 0),
+    reason="SM90 CUDA device required",
+)
+def test_sm90_accepts_int64_state_indices():
+    public, q, k, v, decay, cu, pool, indices = _sm90_varlen_case(64, 2, 2, [1, 0], seed=19)
+    out32, pool32 = public.lightning_attn_fwd_varlen(
+        q, k, v, decay, cu, state_pool=pool.clone(), initial_state_indices=indices.to(torch.int32), persistent=False
+    )
+    out64, pool64 = public.lightning_attn_fwd_varlen(
+        q, k, v, decay, cu, state_pool=pool.clone(), initial_state_indices=indices.to(torch.int64), persistent=False
+    )
+    torch.testing.assert_close(out64.float(), out32.float(), atol=0.0, rtol=0.0)
+    torch.testing.assert_close(pool64, pool32, atol=0.0, rtol=0.0)

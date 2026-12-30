@@ -120,6 +120,7 @@ def _compile_variant(
     is_varlen: bool,
     num_sequences: int | None,
     state_pool_size: int | None,
+    generated_state_indices: bool,
 ):
     schedule = LightningSm80PrefillKernel(
         batch_size=batch_size,
@@ -132,6 +133,7 @@ def _compile_variant(
         is_varlen=is_varlen,
         num_sequences=num_sequences,
         state_pool_size=state_pool_size,
+        generated_state_indices=generated_state_indices,
     )
     B = batch_size
     T = sequence_length
@@ -198,7 +200,7 @@ def lightning_attn_fwd(
         torch.empty((B, HV, VALUE_DIM, HEAD_DIM), dtype=torch.float32, device=Q.device) if output_final_state else None
     )
     compiled = _get_compiled_variant(
-        B, T, H, HV, decay_heads, initial_state is not None, output_final_state, False, None, None
+        B, T, H, HV, decay_heads, initial_state is not None, output_final_state, False, None, None, False
     )
     initial_arg = initial_state if initial_state is not None else decay
     final_arg = final_state if final_state is not None else decay
@@ -225,11 +227,13 @@ def lightning_attn_fwd_varlen(
 
     Device-side guards require ``0 <= begin < end <= T`` and
     ``0 <= state_idx < state_pool.shape[0]`` before any token/state access.
-    ``initial_state_indices`` must be unique across sequences because the
-    state pool is updated in place; to keep that update race-free, a sequence
-    whose slot was already referenced by an earlier sequence index is skipped.
-    Sequences rejected by these guards do not write output and do not modify
-    the state pool.
+    A sequence whose range overlaps any earlier sequence's declared range is
+    also skipped, so malformed boundaries cannot make two CTAs write the same
+    output rows. ``initial_state_indices`` must be unique across sequences
+    because the state pool is updated in place; to keep that update race-free,
+    a sequence whose slot was already referenced by an earlier sequence index
+    is skipped. Skipped sequences have zero output rows and do not modify the
+    state pool.
     """
 
     _require_chunk_size(chunk_size)
@@ -266,10 +270,13 @@ def lightning_attn_fwd_varlen(
     _require_sm80_environment(Q.device)
     if state_pool is None:
         state_pool = torch.zeros((N, HV, VALUE_DIM, HEAD_DIM), dtype=torch.float32, device=Q.device)
+    generated_state_indices = initial_state_indices is None
     if initial_state_indices is None:
         initial_state_indices = torch.arange(N, dtype=torch.int32, device=Q.device)
-    output = torch.empty_like(V)
-    compiled = _get_compiled_variant(1, T, H, HV, decay_heads, True, True, True, N, state_pool.shape[0])
+    output = torch.zeros_like(V)
+    compiled = _get_compiled_variant(
+        1, T, H, HV, decay_heads, True, True, True, N, state_pool.shape[0], generated_state_indices
+    )
     compiled(
         Q,
         K,

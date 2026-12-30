@@ -22,7 +22,8 @@ def clear_sm_cache():
     [
         ((9, 0), True),
         ((10, 0), True),
-        ((8, 0), False),
+        ((8, 0), True),
+        ((8, 6), True),
         ((10, 3), False),
     ],
 )

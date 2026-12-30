@@ -1,17 +1,28 @@
 # Copyright 2025-2026 Ant Group Co., Ltd.
 # SPDX-License-Identifier: Apache-2.0
 
-"""SM90/SM100 KDA prefill wrapper for the two-kernel K1+K2 CuTeDSL path."""
+"""SM80/SM90/SM100 KDA prefill wrapper for the two-kernel K1+K2 CuTeDSL path."""
 
 from typing import Literal
 
 import torch
 from torch.amp import custom_bwd, custom_fwd
 
+from cula._device import get_device_sm
 from cula.kda._flashkda_arch import assert_flashkda_supported
 from cula.ops.kda.cp_mode import CPMode
 from cula.ops.kda.sm90.cp.plan import plan_prefill
-from cula.ops.kda.sm90.fwd import _seq_tiles_from_problem, _validate_inputs, _validate_launch_options, flash_kda_fwd
+
+
+def _fwd_for_device(device: torch.device):
+    """Return (is_sm80, fwd_module); keep the SM80 import lazy."""
+    if get_device_sm(device) // 10 == 8:
+        from cula.ops.kda.sm80 import fwd
+
+        return True, fwd
+    from cula.ops.kda.sm90 import fwd
+
+    return False, fwd
 
 
 def _beta_logits_bf16(beta: torch.Tensor) -> torch.Tensor:
@@ -63,6 +74,14 @@ def _guarded_forward(
         )
 
 
+def _validate_launch_options_for_backend(fwd, is_sm80, q, out, lower_bound, v) -> None:
+    # SM80 checks out/v aliasing via an optional fifth argument; SM90/SM100 keep four args.
+    if is_sm80:
+        fwd._validate_launch_options(q, out, lower_bound, True, v)
+    else:
+        fwd._validate_launch_options(v, out, lower_bound, True)
+
+
 class HopperChunkKDAFunction(torch.autograd.Function):
     @staticmethod
     @custom_fwd(device_type="cuda")
@@ -89,7 +108,12 @@ class HopperChunkKDAFunction(torch.autograd.Function):
         out,
         final_state,
     ):
-        batch_size, seq_len, num_heads, head_dim = q.shape
+        batch_size, seq_len, num_qk_heads, head_dim = q.shape
+        num_value_heads = v.shape[2]
+        if torch.cuda.is_current_stream_capturing() and torch.cuda.get_device_capability(q.device)[0] == 8:
+            raise RuntimeError(
+                "SM80 KDA prefill does not support CUDA graph capture: eager workspace scratch can be replaced between capture and replay"
+            )
 
         if out is None:
             out = torch.empty_like(v)
@@ -103,7 +127,7 @@ class HopperChunkKDAFunction(torch.autograd.Function):
         elif final_state is None:
             final_state = torch.empty(
                 n_seqs,
-                num_heads,
+                num_value_heads,
                 head_dim,
                 head_dim,
                 dtype=torch.float32,
@@ -115,11 +139,23 @@ class HopperChunkKDAFunction(torch.autograd.Function):
         else:
             beta = _beta_logits_bf16(beta)
 
-        problem = _validate_inputs(q, k, v, g, beta, A_log, dt_bias, initial_state, final_state, cu_seqlens, cu_seqlens_cpu)
-        _validate_launch_options(q, out, lower_bound, True)
+        is_sm80, fwd = _fwd_for_device(q.device)
+        problem = fwd._validate_inputs(
+            q, k, v, g, beta, A_log, dt_bias, initial_state, final_state, cu_seqlens, cu_seqlens_cpu
+        )
+        _validate_launch_options_for_backend(fwd, is_sm80, q, out, lower_bound, v)
+        if is_sm80:
+            fwd._validate_state_aliases(v, out, initial_state, final_state)
+            if use_intracard_cp is CPMode.FORCE:
+                raise NotImplementedError("SM80 FlashKDA prefill does not support intracard CP.")
+            use_intracard_cp = CPMode.OFF
+        elif num_value_heads != num_qk_heads:
+            if use_intracard_cp is CPMode.FORCE:
+                raise NotImplementedError("SM90 KDA GVA prefill does not support forced intracard context parallelism")
+            use_intracard_cp = CPMode.OFF
         plan = plan_prefill(
-            _seq_tiles_from_problem(problem),
-            num_heads,
+            fwd._seq_tiles_from_problem(problem),
+            num_value_heads,
             q.device,
             use_intracard_cp,
         )
@@ -145,7 +181,7 @@ class HopperChunkKDAFunction(torch.autograd.Function):
                 _problem=problem,
             )
         else:
-            flash_kda_fwd(
+            fwd.flash_kda_fwd(
                 q,
                 k,
                 v,
@@ -196,8 +232,8 @@ def cula_kda_prefill(
     **kwargs,
 ):
     r"""
-    SM90/SM100 KDA forward prefill using the SM90-derived CuTeDSL two-kernel
-    pipeline.
+    SM80/SM90/SM100 KDA forward prefill using the SM80 K1+K2 or SM90-derived
+    CuTeDSL two-kernel pipeline.
 
     Gate preprocessing (A_log, dt_bias, lower_bound) and L2-norm are handled
     internally by the K1 kernel. This CuTeDSL path supports only the safe
@@ -214,19 +250,20 @@ def cula_kda_prefill(
         k (torch.Tensor):
             keys of shape `[B, T, H, K]`.
         v (torch.Tensor):
-            values of shape `[B, T, H, V]`.
+            values of shape `[B, T, HV, V]`, where `HV` is a positive
+            multiple of the Q/K head count `H`.
         g (torch.Tensor):
-            (forget) gating tensor (in log space!) of shape `[B, T, H, K]`.
+            (forget) gating tensor (in log space!) of shape `[B, T, HV, K]`.
         beta (torch.Tensor):
-            betas of shape `[B, T, H]`.
+            betas of shape `[B, T, HV]`.
         scale (Optional[float]):
             Scale factor for the KDA attention scores.
             If not provided, it will default to `1 / sqrt(K)`. Default: `None`.
         initial_state (Optional[torch.Tensor]):
-            Initial state of shape `[N, H, V, K]` for `N` input sequences.
+            Initial state of shape `[N, HV, V, K]` for `N` input sequences.
             Default: `None`.
         output_final_state (Optional[bool]):
-            Whether to output the final state of shape `[N, H, V, K]`. Default: `False`.
+            Whether to output the final state of shape `[N, HV, V, K]`. Default: `False`.
         use_qk_l2norm_in_kernel (bool):
             Accepted for API compatibility; CuTeDSL always applies L2-norm
             internally. Default: `False`.
@@ -257,21 +294,22 @@ def cula_kda_prefill(
         use_intracard_cp (Literal["auto"] | bool):
             Whether to use the FlashKDA intracard-CP path when profitable. ``True``
             requires CP support and raises on rejection, ``"auto"`` falls back
-            to the serial K1+K2 path, and ``False`` disables CP.
+            to the serial K1+K2 path, and ``False`` disables CP. GVA always
+            uses the serial path; forcing CP raises.
         out (Optional[torch.Tensor]):
             Preallocated output buffer, bf16, same shape as ``v``, written in
             place (also returned). ``None`` allocates per call. Default: `None`.
         final_state (Optional[torch.Tensor]):
-            Preallocated final-state buffer, fp32, shape `[N, H, V, K]`,
+            Preallocated final-state buffer, fp32, shape `[N, HV, V, K]`,
             written in place (also returned). Requires
             ``output_final_state=True``. ``None`` allocates per call.
             Default: `None`.
 
     Returns:
         o (torch.Tensor):
-            Outputs of shape `[B, T, H, V]`.
+            Outputs of shape `[B, T, HV, V]`.
         final_state (torch.Tensor):
-            Final state of shape `[N, H, V, K]` if `output_final_state=True` else `None`.
+            Final state of shape `[N, HV, V, K]` if `output_final_state=True` else `None`.
     """
     assert_flashkda_supported(q.device)
     if not use_gate_in_kernel:
@@ -281,8 +319,8 @@ def cula_kda_prefill(
         )
     if not safe_gate:
         raise NotImplementedError("FlashKDA CuTeDSL prefill only supports safe_gate=True.")
-    num_qk_heads, head_dim = q.shape[2], q.shape[3]
-    num_kv_heads = v.shape[2]
+    head_dim = q.shape[3]
+    num_value_heads = v.shape[2]
     A_log = kwargs.pop("A_log", None)
     dt_bias = kwargs.pop("dt_bias", None)
     cu_seqlens_cpu = kwargs.pop("cu_seqlens_cpu", None)
@@ -290,16 +328,10 @@ def cula_kda_prefill(
     if kwargs:
         raise TypeError(f"cula_kda_prefill got unexpected keyword arguments: {set(kwargs)}")
     if dt_bias is not None and dt_bias.ndim == 1:
-        dt_bias = dt_bias.view(num_kv_heads, head_dim)
+        dt_bias = dt_bias.view(num_value_heads, head_dim)
 
     if beta.dtype not in (torch.bfloat16, torch.float32):
         raise TypeError("beta must be in bfloat16 or float32.")
-    if num_kv_heads != num_qk_heads:
-        raise NotImplementedError(
-            "FlashKDA CuTeDSL prefill does not support grouped-value attention yet "
-            f"(num_kv_heads={num_kv_heads} != num_qk_heads={num_qk_heads}); native GVA is a follow-up change."
-        )
-
     if final_state is not None and not output_final_state:
         raise ValueError("final_state buffer requires output_final_state=True.")
 

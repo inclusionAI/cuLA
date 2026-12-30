@@ -14,7 +14,7 @@
 
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 
-"""SM90/SM100 modular chunk KDA backward orchestration."""
+"""SM80/SM90/SM100 modular chunk KDA backward orchestration."""
 
 import functools
 import importlib
@@ -66,7 +66,7 @@ def _sm90_triton_chunk_gated_delta_rule_fwd_h(
     _no_cp: bool = False,
     cu_seqlens_cpu: torch.Tensor | None = None,
 ):
-    """FLA Triton delta-H adapter for the SM90 backward path."""
+    """FLA Triton delta-H adapter shared by the SM80/SM90 backward paths."""
     del persistent, _no_cp
     return _triton_chunk_gated_delta_rule_fwd_h(
         k=k,
@@ -88,41 +88,39 @@ def _sm90_triton_chunk_gated_delta_rule_fwd_h(
 
 def _get_chunk_delta_h_fwd(device: torch.device):
     major, minor = get_device_sm_version(device)
-    if major == 9 and minor == 0:
+    if major == 8 or (major == 9 and minor == 0):
         return _sm90_triton_chunk_gated_delta_rule_fwd_h
     if major == 10 and minor in (0, 3):
         return chunk_gated_delta_rule_fwd_h
     raise RuntimeError(
         f"Unsupported CUDA compute capability sm_{major}{minor}. "
-        "Only sm90a (Hopper) and Blackwell (SM100/SM103) are supported."
+        "Only sm80 (Ampere), sm90a (Hopper) and Blackwell (SM100/SM103) are supported."
     )
 
 
 def _select_recompute_w_u_backend(device: torch.device):
     major, minor = get_device_sm_version(device)
-    if major == 9 and minor == 0:
+    if major == 8 or (major == 9 and minor == 0):
         return "triton"
     if major == 10 and minor in (0, 3):
         return "cutedsl"
     raise RuntimeError(
         f"Unsupported CUDA compute capability sm_{major}{minor}. "
-        "Only sm90a (Hopper) and Blackwell (SM100/SM103) are supported."
+        "Only sm80 (Ampere), sm90a (Hopper) and Blackwell (SM100/SM103) are supported."
     )
 
 
 def _select_chunk_kda_bwd_wy_dqkg_fused(q: torch.Tensor, v: torch.Tensor):
     major, minor = get_device_sm_version(q.device)
+    if major == 8:
+        return importlib.import_module("cula.ops.kda.sm80.bwd_wy_dqkg").chunk_kda_bwd_wy_dqkg_fused
     if major == 9 and minor == 0:
-        if q.shape[2] == v.shape[2]:
-            return importlib.import_module("cula.ops.kda.sm90.bwd_wy_dqkg").chunk_kda_bwd_wy_dqkg_fused
-        # The SM90 CuTe DSL kernel currently supports MHA only. Keep FLA/Triton
-        # behavior for grouped-value attention until the kernel gains GVA.
-        return chunk_kda_bwd_wy_dqkg_fused
+        return importlib.import_module("cula.ops.kda.sm90.bwd_wy_dqkg").chunk_kda_bwd_wy_dqkg_fused
     if major == 10 and minor in (0, 3):
         return chunk_kda_bwd_wy_dqkg_fused_cutedsl
     raise RuntimeError(
         f"Unsupported CUDA compute capability sm_{major}{minor}. "
-        "Only sm90a (Hopper) and Blackwell (SM100/SM103) are supported."
+        "Only sm80 (Ampere), sm90a (Hopper) and Blackwell (SM100/SM103) are supported."
     )
 
 
@@ -379,6 +377,10 @@ def chunk_kda_bwd_kernel_wy_dqkg_fused(
     tl.store(p_db, b_db.to(p_db.dtype.element_ty), boundary_check=(0,))
 
 
+def _align16(t: torch.Tensor) -> torch.Tensor:
+    return t if t.data_ptr() % 16 == 0 else t.clone()
+
+
 def chunk_kda_bwd_dAv(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -538,6 +540,8 @@ def chunk_kda_bwd(
     **kwargs,
 ):
     assert transpose_state_layout is False, "transpose_state_layout=True is not supported for training."
+    if q.is_cuda and get_device_sm_version(q.device)[0] == 8 and cp_context is not None:
+        raise NotImplementedError("SM80 chunk KDA backward does not support FLA context parallelism (cp_context).")
 
     H, HV = q.shape[2], v.shape[2]
     G = HV // H
@@ -655,6 +659,8 @@ def chunk_kda_bwd(
     del w, u, qg, kg
 
     chunk_kda_bwd_wy_dqkg_fused_impl = _select_chunk_kda_bwd_wy_dqkg_fused(q, v)
+    if q.is_cuda and get_device_sm_version(q.device)[0] == 8:
+        q, k, v, v_new, g, beta, Akk, do, dv, h, dh = (_align16(t) for t in (q, k, v, v_new, g, beta, Akk, do, dv, h, dh))
     dq, dk, dv, db, dg, dAkk = chunk_kda_bwd_wy_dqkg_fused_impl(
         q=q,
         k=k,

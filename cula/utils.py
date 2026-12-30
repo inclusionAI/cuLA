@@ -23,7 +23,22 @@ USE_FAST_MATH: bool = os.getenv("CULA_USE_FAST_MATH", "1") == "1"
 # ---------------------------------------------------------------------------
 
 
+def _resolve_device_key(device: torch.device | str | int | None) -> torch.device:
+    """Resolve an indexless CUDA device before using it as a cache key."""
+    if device is None:
+        return torch.device("cuda", torch.cuda.current_device())
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        return torch.device("cuda", torch.cuda.current_device())
+    return device
+
+
 @functools.cache
+def _get_device_sm_version(device: torch.device) -> tuple[int, int]:
+    prop = torch.cuda.get_device_properties(device)
+    return prop.major, prop.minor
+
+
 def get_device_sm_version(device: torch.device | str | int | None = None) -> tuple[int, int]:
     """Return the CUDA compute capability (major, minor) for *device*.
 
@@ -43,10 +58,7 @@ def get_device_sm_version(device: torch.device | str | int | None = None) -> tup
         elif major == 9:  # Hopper
             ...
     """
-    if device is None:
-        device = torch.cuda.current_device()
-    prop = torch.cuda.get_device_properties(device)
-    return prop.major, prop.minor
+    return _get_device_sm_version(_resolve_device_key(device))
 
 
 def is_blackwell(device: torch.device | str | int | None = None) -> bool:
@@ -222,6 +234,10 @@ _CACHE_BUF_MAXSIZE = 64
 
 
 def _get_cache_buf(name: str, nbytes: int, device: torch.device) -> torch.Tensor:
+    with torch.cuda.device(device):
+        capturing = torch.cuda.is_current_stream_capturing()
+    if capturing:
+        return torch.empty(nbytes, dtype=torch.uint8, device=device)
     stream_ptr = int(torch.cuda.current_stream(device).cuda_stream)
     key = (name, device, stream_ptr)
     buf = _cache_buf.get(key)
