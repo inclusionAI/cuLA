@@ -88,6 +88,62 @@ def test_packed_training_against_recurrence(value_heads, disable_recompute, cp_g
         assert error < 0.05, (rank, name, error.item())
 
 
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or int(os.environ.get("WORLD_SIZE", "1")) < 2, reason="requires multiple GPUs"
+)
+@pytest.mark.distributed
+@pytest.mark.kda_fast_norecomp
+@pytest.mark.parametrize("disable_recompute", [False, True])
+@pytest.mark.parametrize("split", ["even", "uneven", "fallback"])
+def test_cp_head_exchange_matches_all_gather(cp_group, split, disable_recompute):
+    from unittest.mock import patch
+
+    from cula.kda import chunk_kda
+    from cula.kda.cp import build_cp_context
+
+    size = dist.get_world_size(cp_group)
+    heads = {"even": size, "uneven": size + size // 2, "fallback": size - 1}[split]
+    torch.manual_seed(2026 + dist.get_rank(cp_group))
+    local = 256
+    # Two crossing documents meet inside a rank. For four or more ranks
+    # the first rank owns heads even though its document is entirely local.
+    offsets = [0, local] if size >= 4 else [0]
+    offsets.extend([size * local // 2 + 17, size * local])
+    cpu = torch.tensor(offsets, dtype=torch.int32)
+    cu = cpu.cuda()
+    shape = (1, local, heads, 128)
+    # Grouped Q/K heads must not determine the exchange split.
+    qk_heads = 1 if split == "uneven" else heads
+    q, k = (torch.randn(1, local, qk_heads, 128, dtype=torch.bfloat16, device="cuda") for _ in range(2))
+    v, dout = (torch.randn(shape, dtype=torch.bfloat16, device="cuda") for _ in range(2))
+    g = torch.rand(shape, device="cuda") * -0.04
+    beta = torch.randn(shape[:-1], device="cuda")
+    inputs = [t.requires_grad_() for t in (q, k, v, g, beta)]
+
+    def step(exchange):
+        ctx = build_cp_context(cu, cp_group, cu_seqlens_cpu=cpu, head_exchange=exchange)
+        out, _ = chunk_kda(
+            *inputs,
+            cp_context=ctx,
+            use_qk_l2norm_in_kernel=True,
+            safe_gate=True,
+            use_beta_sigmoid_in_kernel=True,
+            disable_recompute=disable_recompute,
+        )
+        return out, *torch.autograd.grad(out, inputs, dout)
+
+    expected = step(False)
+    with (
+        patch.object(dist, "all_to_all_single", wraps=dist.all_to_all_single) as exchange,
+        patch.object(dist, "all_gather_into_tensor", wraps=dist.all_gather_into_tensor) as gather,
+    ):
+        actual = step(True)
+    assert (exchange.call_count, gather.call_count) == ((0, 2) if heads < size else (4, 0))
+    for name, a, b in zip(("out", "dq", "dk", "dv", "dg", "dbeta"), actual, expected, strict=True):
+        assert torch.isfinite(a).all(), name
+        assert torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8)), name
+
+
 def test_public_helpers_without_external_fla():
     import subprocess
     import sys

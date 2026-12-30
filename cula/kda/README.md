@@ -73,3 +73,20 @@ token ranges across the process group. Build the context on each rank with
 Use the same global int32 offsets on CUDA and CPU. Pass local inputs and
 `cp_context=context` to `chunk_kda`. The group exchanges boundary states internally.
 See [the distributed recurrence test](../../tests/test_kda_standalone.py) for a complete example.
+
+To shard the boundary merge by value head, set `head_exchange=True` on
+**every rank** in the group when building the context.
+
+```python
+from cula.kda.cp import build_cp_context
+
+context = build_cp_context(global_cu_seqlens, group, cu_seqlens_cpu=cpu_offsets, head_exchange=True)
+```
+
+Each rank receives summaries for its heads, folds them in document order
+and returns the boundary states to the ranks that own the tokens. Q, K and V
+stay local. Both forward and backward use two all-to-all calls each. With
+96 value heads and 64 ranks, ranks alternate between owning one and two
+heads without padding. AllGather remains the default and is also used when
+there are fewer value heads than ranks. For small groups, benchmark the
+extra collective against the reduction in traffic.

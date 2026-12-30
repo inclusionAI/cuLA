@@ -348,12 +348,13 @@ def merge_fwd_bwd_kernel(
     NUM_SEQ_ENTRIES,  # num_split_seqs for intracard
     HAS_H0: tl.constexpr,  # Heuristic: whether h0 is provided
     TRANSPOSE_STATE: tl.constexpr = False,  # When True, h0/h use [V, K] layout; ag_hm always [K, V+K]
+    HEAD_EXCHANGE: tl.constexpr = False,
 ):
     """
     Unified merge kernel for both CP and Intra-card modes.
 
     CP mode (INTRACARD_MODE=False):
-        Grid: (V/BV, HV)
+        Grid: (V/BV, HV) or (V/BV, owned heads, CP) for head exchange
         Merges across ranks for context parallel.
 
     Intra-card mode (INTRACARD_MODE=True):
@@ -432,7 +433,14 @@ def merge_fwd_bwd_kernel(
     else:
         # CP mode
         i_h = tl.program_id(1)
-        num_ranks = pre_or_post_num_ranks.to(tl.int32)
+        if HEAD_EXCHANGE:
+            # Each destination gets its own ordered fold, including zero-length
+            # chains at document boundaries.
+            rank = tl.program_id(2)
+            num_ranks = tl.load(pre_or_post_num_ranks + rank)
+            h += rank.to(tl.int64) * HV * K * V
+        else:
+            num_ranks = pre_or_post_num_ranks.to(tl.int32)
         h += i_h * K * V
         ag_hm += i_h * K * (K + V)
         stride = HV * K * (K + V)
@@ -775,6 +783,67 @@ def pre_process_bwd_kernel_merged(
         tl.store(p_m, b_m.to(p_m.dtype.element_ty), boundary_check=(0, 1))
 
 
+def _merge_cp_states(
+    summary: torch.Tensor, state: torch.Tensor, context: FLACPContext, *, forward: bool, transpose_state_layout: bool
+) -> None:
+    """Merge in token-rank order and write the requested boundary state."""
+    heads, k, width = summary.shape
+    v = width - k
+    rank = dist.get_rank(context.group)
+    counts = getattr(context, "head_exchange_counts", None)
+    size = counts.shape[1] if counts is not None else 1
+    exchange = 1 < size <= heads
+    if exchange:
+        owned = heads // size
+        send = recv = None
+        if heads % size:
+            # Stagger the larger shards across ranks without padding any heads.
+            cuts = [r * heads // size for r in range(size + 1)]
+            send = [cuts[i + 1] - cuts[i] for i in range(size)]
+            owned = send[rank]
+            recv = [owned] * size
+
+        # Even a rank with no incoming state owns heads for other destinations.
+        rows = summary.new_empty((size * owned, k, width))
+        dist.all_to_all_single(rows, summary, output_split_sizes=recv, input_split_sizes=send, group=context.group)
+        merged = state.new_empty((size * owned, *state.shape[1:]))
+        lengths = counts[0 if forward else 1]
+    else:
+        rows, _ = all_gather_into_tensor(summary, group=context.group)
+        lengths = context.pre_num_ranks if forward else context.post_num_ranks
+        if not lengths:
+            return
+        owned = heads
+        merged = state
+
+    grid = (triton.cdiv(v, 32), owned, size if exchange else 1)
+    merge_fwd_bwd_kernel[grid](
+        h=merged,
+        ag_hm=rows,
+        pre_or_post_num_ranks=lengths,
+        rank=rank,
+        seq_offsets=None,
+        init_offsets=None,
+        h0_seq_ids=None,
+        h0=None,
+        HV=owned,
+        K=k,
+        V=v,
+        BK=triton.next_power_of_2(k),
+        FORWARD=forward,
+        INTRACARD_MODE=False,
+        NUM_SEQ_ENTRIES=0,
+        TRANSPOSE_STATE=transpose_state_layout,
+        HEAD_EXCHANGE=exchange,
+        BV=32,
+        num_warps=4,
+        num_stages=2,
+    )
+    if exchange:
+        # Invert the summary splits to restore the original head order.
+        dist.all_to_all_single(state, merged, output_split_sizes=send, input_split_sizes=recv, group=context.group)
+
+
 def chunk_gated_delta_rule_fwd_h_pre_process(
     k: torch.Tensor,
     w: torch.Tensor,
@@ -793,7 +862,6 @@ def chunk_gated_delta_rule_fwd_h_pre_process(
     if context is None or context.group is None:
         return initial_state
     assert initial_state is None, "When enable CP, the provided initial_state must be None."
-    rank = dist.get_rank(group=context.group)
 
     B, T, H, K, V, HV = *k.shape, u.shape[-1], u.shape[2]
     BT = chunk_size
@@ -844,33 +912,7 @@ def chunk_gated_delta_rule_fwd_h_pre_process(
             num_warps=4,
             num_stages=num_stages,
         )
-    ag_hm, _ = all_gather_into_tensor(hm, group=context.group)
-    if not context.is_first_rank:
-
-        def grid(meta):
-            return (triton.cdiv(V, meta["BV"]), HV)
-
-        merge_fwd_bwd_kernel[grid](
-            h=initial_state[0],
-            ag_hm=ag_hm,
-            pre_or_post_num_ranks=context.pre_num_ranks,
-            rank=rank,
-            seq_offsets=None,
-            init_offsets=None,
-            h0_seq_ids=None,
-            h0=None,
-            HV=HV,
-            K=K,
-            V=V,
-            BK=BK,
-            FORWARD=True,
-            INTRACARD_MODE=False,
-            NUM_SEQ_ENTRIES=0,
-            TRANSPOSE_STATE=transpose_state_layout,
-            BV=32,
-            num_warps=4,
-            num_stages=2,
-        )
+    _merge_cp_states(hm, initial_state[0], context, forward=True, transpose_state_layout=transpose_state_layout)
     return initial_state
 
 
@@ -894,7 +936,6 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process(
     if context is None or context.group is None:
         return dht, initial_state
     assert dht is None, "When enable CP, the provided dht must be None."
-    rank = dist.get_rank(context.group)
 
     B, T, H, K, V, HV = *q.shape, do.shape[-1], do.shape[2]
     # N: the actual number of sequences in the batch with either equal or variable lengths
@@ -948,34 +989,7 @@ def chunk_gated_delta_rule_bwd_dhu_pre_process(
             num_stages=num_stages,
         )
 
-    ag_dhm, _ = all_gather_into_tensor(dhm, group=context.group)
-
-    if not context.is_last_rank:
-
-        def grid(meta):
-            return (triton.cdiv(V, meta["BV"]), HV)
-
-        merge_fwd_bwd_kernel[grid](
-            h=dht[-1],
-            ag_hm=ag_dhm,
-            pre_or_post_num_ranks=context.post_num_ranks,
-            rank=rank,
-            seq_offsets=None,
-            init_offsets=None,
-            h0_seq_ids=None,
-            h0=None,
-            HV=HV,
-            K=K,
-            V=V,
-            BK=BK,
-            FORWARD=False,
-            INTRACARD_MODE=False,
-            NUM_SEQ_ENTRIES=0,
-            TRANSPOSE_STATE=transpose_state_layout,
-            BV=32,
-            num_warps=4,
-            num_stages=2,
-        )
+    _merge_cp_states(dhm, dht[-1], context, forward=False, transpose_state_layout=transpose_state_layout)
 
     # initial_state is None in the CP mode
     # We only need to compute dht of current rank and pass it to the backward kernel
