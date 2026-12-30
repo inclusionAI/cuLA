@@ -17,6 +17,8 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SM90_PATH = REPO_ROOT / "cula/ops/lightning/prefill_sm90.py"
 DISPATCH_PATH = REPO_ROOT / "cula/ops/lightning/prefill.py"
 PUBLIC_INIT_PATH = REPO_ROOT / "cula/lightning/__init__.py"
+SM80_PATH = REPO_ROOT / "cula/ops/lightning/prefill_sm80.py"
+SM80_KERNEL_PATH = REPO_ROOT / "cula/ops/lightning/sm80/prefill_kernel.py"
 
 
 def _parse(path: Path) -> tuple[str, ast.Module]:
@@ -277,6 +279,32 @@ def test_sm90_public_wrapper_has_direct_tvm_ffi_and_exact_cache_keys() -> None:
     assert "key = (qk_heads, value_heads, decay_heads, persistent)" in packed_cache
     assert "cute.sym_int()" in fixed_compile
     assert "cute.sym_int()" in packed_compile
+
+
+def test_sm80_generated_state_indices_specialization_is_wired() -> None:
+    _, wrapper_tree = _parse(SM80_PATH)
+    kernel_source, _ = _parse(SM80_KERNEL_PATH)
+    compile_variant = ast.unparse(_function(wrapper_tree, "_compile_variant"))
+    varlen = ast.unparse(_function(wrapper_tree, "lightning_attn_fwd_varlen"))
+    fixed = ast.unparse(_function(wrapper_tree, "lightning_attn_fwd"))
+
+    assert "generated_state_indices: bool" in compile_variant
+    assert "generated_state_indices=generated_state_indices" in compile_variant
+    assert "generated_state_indices = initial_state_indices is None" in varlen
+    assert varlen.index("generated_state_indices = initial_state_indices is None") < varlen.index(
+        "if initial_state_indices is None:"
+    )
+    assert "state_pool.shape[0], generated_state_indices" in varlen
+    assert "output_final_state, False, None, None, False" in fixed
+    assert "generated_state_indices: bool = False" in kernel_source
+    assert "if generated_state_indices and not is_varlen:" in kernel_source
+    assert "if cutlass.const_expr(not self.generated_state_indices):" in kernel_source
+    assert kernel_source.index("if cutlass.const_expr(not self.generated_state_indices):") < kernel_source.index(
+        "initial_state_indices[prev] == raw_state_idx"
+    )
+    assert "prev_bos = cu_seqlens[prev]" in kernel_source
+    assert "prev_eos = cu_seqlens[prev + cutlass.Int32(1)]" in kernel_source
+    assert "if overlap == cutlass.Int32(0):" in kernel_source
 
 
 def test_sm90_public_metadata_validation_precedes_compile_and_launch() -> None:

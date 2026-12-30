@@ -55,11 +55,14 @@ class LightningSm80PrefillKernel:
         is_varlen: bool = False,
         num_sequences: int | None = None,
         state_pool_size: int | None = None,
+        generated_state_indices: bool = False,
     ):
         if value_heads < qk_heads or value_heads % qk_heads:
             raise ValueError("value_heads must be >= qk_heads with an integral GVA group")
         if decay_heads not in {qk_heads, value_heads}:
             raise ValueError("decay_heads must equal qk_heads or value_heads")
+        if generated_state_indices and not is_varlen:
+            raise ValueError("generated state indices require packed varlen mode")
         if is_varlen:
             if batch_size != 1:
                 raise ValueError("packed varlen requires physical batch size one")
@@ -78,6 +81,7 @@ class LightningSm80PrefillKernel:
         self.is_varlen = is_varlen
         self.num_sequences = num_sequences
         self.state_pool_size = state_pool_size
+        self.generated_state_indices = generated_state_indices
 
     @cute.jit
     def __call__(
@@ -267,9 +271,16 @@ class LightningSm80PrefillKernel:
             raw_eos = cu_seqlens[batch_idx + cutlass.Int32(1)]
             raw_state_idx = initial_state_indices[batch_idx]
             duplicate = cutlass.Int32(0)
+            overlap = cutlass.Int32(0)
             for prev in cutlass.range(batch_idx, unroll=1):
-                if initial_state_indices[prev] == raw_state_idx:
-                    duplicate = cutlass.Int32(1)
+                prev_bos = cu_seqlens[prev]
+                prev_eos = cu_seqlens[prev + cutlass.Int32(1)]
+                if raw_bos < prev_eos:
+                    if prev_bos < raw_eos:
+                        overlap = cutlass.Int32(1)
+                if cutlass.const_expr(not self.generated_state_indices):
+                    if initial_state_indices[prev] == raw_state_idx:
+                        duplicate = cutlass.Int32(1)
             valid_i = cutlass.Int32(0)
             if raw_bos >= cutlass.Int32(0):
                 if raw_eos > raw_bos:
@@ -277,7 +288,8 @@ class LightningSm80PrefillKernel:
                         if raw_state_idx >= cutlass.Int32(0):
                             if raw_state_idx < cutlass.Int32(self.state_pool_size):
                                 if duplicate == cutlass.Int32(0):
-                                    valid_i = cutlass.Int32(1)
+                                    if overlap == cutlass.Int32(0):
+                                        valid_i = cutlass.Int32(1)
             active_i = valid_i
             if valid_i != cutlass.Int32(0):
                 sequence_bos = raw_bos
