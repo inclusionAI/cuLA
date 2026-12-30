@@ -1,0 +1,97 @@
+README.md
+  s_643341e9dbe61d::t_bbf27f71543c45 164-169,173-174
+  s_643341e9dbe61d::t_e3333bdf9a7866 158-163,193
+BENCHMARK_KDA_DECODE_SM80.md
+  s_643341e9dbe61d::t_bbf27f71543c45 5
+  s_643341e9dbe61d::t_7a6aa2e13dc716 1,22,24,29,45,55
+docs/CSA_CP_1M_REUSE_RESULTS.md
+  s_643341e9dbe61d::t_bbf27f71543c45 1
+  s_643341e9dbe61d::t_7bdd161ff555fd 3,183
+cula/ops/kda/decode/mtp_kvbuffer.py
+  s_643341e9dbe61d::t_bbf27f71543c45 1360
+  s_643341e9dbe61d::t_1fc4d37c1afcdf 55,1359
+docs/CSA_CP_PLANNER_COST_RESULTS.md
+  s_643341e9dbe61d::t_bbf27f71543c45 1
+  s_643341e9dbe61d::t_5859b3bef6a8d0 3,192,218
+BENCHMARK_FLASHKDA_SM90.md
+  s_643341e9dbe61d::t_33b9a198b71e29 1,5,70-71
+BENCHMARK_KDA_DECODE_CUDA_130.md
+  s_643341e9dbe61d::t_76471c235d2f1a 1,3,5
+BENCHMARK_KDA_LA_2026_03.md
+  s_643341e9dbe61d::t_0e9f116dec2fcc 1,3-4,6
+BENCHMARK_KDA_LA_2026_04.md
+  s_643341e9dbe61d::t_2d8d838bad7cfb 1,3-4,6
+BENCHMARK_KDA_LA_2026_05.md
+  s_643341e9dbe61d::t_c9960df46a01ab 1,3-4,6
+BENCHMARK_KDA_SM80.md
+  s_643341e9dbe61d::t_6429cafa0fedc1 1,3,8,54,56,60,78,87,91,106,120,125
+benchmarks/profiles/README.md
+  s_643341e9dbe61d::t_de4e3361f5be46 9,11,19
+cula/lightning/la_decode_mtp.py
+  s_643341e9dbe61d::t_977df1d78a6f0b 98
+cula/lightning/la_verify_kvbuffer.py
+  s_643341e9dbe61d::t_3904e4c8f1f8e3 79-80
+cula/ops/kda/decode/mtp_conv.py
+  s_643341e9dbe61d::t_3325beeb048127 27,1270
+cula/ops/kda/sm100/cp/chunk_delta_h.py
+  s_643341e9dbe61d::t_aae19b1e9a2945 106
+cula/ops/kda/sm90/cp/plan.py
+  s_643341e9dbe61d::t_2050afb44ef1bd 8,26,29,99-100
+cula/ops/kda/sm90/k2.py
+  s_643341e9dbe61d::t_78bde241b3fde2 424-426
+cula/ops/lightning/decode.py
+  s_643341e9dbe61d::t_a65dbcf3acd89b 24-25
+docs/CSA_CP_PLAN_REUSE.md
+  s_643341e9dbe61d::t_e5c0cf827d2cf5 3,57,114-115,145
+docs/CSA_CP_SELECTION.md
+  s_643341e9dbe61d::t_65351b58d8e386 190
+docs/CSA_CP_THREE_WAY_RESULTS.md
+  s_643341e9dbe61d::t_f014fe631c03ea 7,23,313
+docs/CSA_CP_WINDOW_RESULTS.md
+  s_643341e9dbe61d::t_be451dfdd6a684 8,133
+docs/THD_SELECTION_RESULTS.md
+  s_643341e9dbe61d::t_43ae50a4b5295b 10-11,26,60,76,84-85,96,105,111-113,116,144,157-159
+docs/kda_sm100_cutedsl_fwd_status.md
+  s_643341e9dbe61d::t_41e5f2cea6f98c 75-76
+docs/results/csa_cp_1m_local_copy_20261117.json
+  s_643341e9dbe61d::t_3d6c7fa88c41eb 8
+docs/results/csa_cp_1m_reuse_20261117.json
+  s_643341e9dbe61d::t_cde6021cde3d8e 8
+docs/results/csa_cp_planner_diagnostics_20261117.json
+  s_643341e9dbe61d::t_1f370f953d123c 3
+docs/results/csa_cp_preparation_20261116.json
+  s_643341e9dbe61d::t_c392159cd53419 3
+docs/results/csa_cp_preparation_tail_20261117.json
+  s_643341e9dbe61d::t_89a9ed67e347b0 1
+docs/results/csa_cp_reuse_20261116.json
+  s_643341e9dbe61d::t_bc7cc6e5ff58e2 1508,1523
+docs/results/csa_cp_three_way_20261116.json
+  s_643341e9dbe61d::t_ea133ad9e0b4de 3
+docs/results/csa_cp_windows_20261116.json
+  s_643341e9dbe61d::t_79fb9bf7730501 4
+docs/results/thd_selection_20261115.json
+  s_643341e9dbe61d::t_309855add4e8f1 3270
+docs/results/thd_selection_review_20261115.json
+  s_643341e9dbe61d::t_b6beb93310a51d 46,613
+tests/test_kda_conv_mtp_kvbuffer.py
+  s_643341e9dbe61d::t_59dee20959a6d3 199
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.8.3",
+  "base_commit_sha": "7817828146825a00f74c4008f5b39428c81898ed",
+  "prompts": {},
+  "sessions": {
+    "s_643341e9dbe61d": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2c5ea-1ad0-7e53-89b0-8e93f49e2ced",
+        "model": "gpt-6.3-astra"
+      },
+      "human_author": "shuyan.ycf <shuyan.ycf@antgroup.com>"
+    }
+  },
+  "trace_turns": {
+    "t_bbf27f71543c45": 5
+  }
+}
