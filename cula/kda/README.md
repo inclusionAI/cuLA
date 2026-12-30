@@ -6,7 +6,7 @@ Public entry points for KDA. For full examples (varlen, intracard CP, per-backen
 
 | Symbol | Description | Arch | Direction |
 |--------|-------------|------|-----------|
-| `chunk_kda` | Chunked KDA with autograd and optional context parallelism | SM90/SM100/SM103 | Forward + backward |
+| `chunk_kda` | Chunked KDA with autograd and optional context parallelism (SM80: training orchestration, no CP) | SM80/SM90/SM100/SM103 | Forward + backward |
 | `chunk_kda_fwd_intra` | Atomic intra + W/U composition from cumulative gates | SM100 (Blackwell) | Forward primitives |
 | `flashkda_prefill` | KDA prefill (CuTeDSL K1+K2, intracard-CP capable) | SM90 (Hopper) | Forward only |
 | `kda_prefill` | Public FlashKDA prefill entry point | SM90/SM100 | Forward only |

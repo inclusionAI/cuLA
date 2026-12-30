@@ -14,7 +14,7 @@
 
 # Copyright (c) 2023-2025, Songlin Yang, Yu Zhang
 
-"""SM90/SM100 modular chunk KDA intra-chunk wrapper and helpers."""
+"""SM80/SM90/SM100 modular chunk KDA intra-chunk wrapper and helpers."""
 
 import os
 
@@ -382,7 +382,7 @@ def chunk_kda_fwd_intra(
     if not safe_gate:
         raise ValueError("chunk_kda training requires safe_gate=True")
     major, minor = get_device_sm_version(q.device)
-    if major == 9 and minor == 0:
+    if major == 8 or (major == 9 and minor == 0):
         return chunk_kda_fwd_intra_triton(
             q=q,
             k=k,
@@ -432,7 +432,7 @@ def _chunk_kda_bwd_intra_triton(
     safe_gate: bool = False,
 ):
     major, minor = get_device_sm_version(q.device)
-    if major == 9 and minor == 0:
+    if major == 8 or (major == 9 and minor == 0):
         return chunk_kda_bwd_intra_triton(
             q=q,
             k=k,
@@ -452,7 +452,7 @@ def _chunk_kda_bwd_intra_triton(
     if not (major == 10 and minor in (0, 3)):
         raise RuntimeError(
             f"Unsupported CUDA compute capability sm_{major}{minor}. "
-            "Only sm90a (Hopper) and Blackwell (SM100/SM103) are supported."
+            "Only sm80 (Ampere), sm90a (Hopper) and Blackwell (SM100/SM103) are supported."
         )
     B, T, H, K, HV = *k.shape, g.shape[2]
     BT = chunk_size
@@ -676,9 +676,13 @@ def chunk_kda_bwd_intra(
     chunk_size: int = 64,
     safe_gate: bool = False,
 ):
-    implementation = (
-        _chunk_kda_bwd_intra_cutedsl if _normalize_bwd_intra_backend() == "cutedsl" else _chunk_kda_bwd_intra_triton
-    )
+    major, _ = get_device_sm_version(q.device)
+    if major == 8:
+        implementation = _chunk_kda_bwd_intra_triton
+    else:
+        implementation = (
+            _chunk_kda_bwd_intra_cutedsl if _normalize_bwd_intra_backend() == "cutedsl" else _chunk_kda_bwd_intra_triton
+        )
     return implementation(
         q,
         k,
