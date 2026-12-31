@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 """Compare fixed-length dense prefill on SM90. Both paths return output and VK state."""
 
 import argparse

@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 """Dense SM90 VK state carry. Fixed head count and sequence depth per compiled kernel."""
 
 import functools

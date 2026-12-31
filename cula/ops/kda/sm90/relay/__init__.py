@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 """Experimental RelayKDA prefill. No automatic dispatch or change to existing APIs."""
 
 from typing import NamedTuple

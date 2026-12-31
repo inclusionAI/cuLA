@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 """Check the optional SM90 plan against the token recurrence, independently of CP."""
 
 import pytest

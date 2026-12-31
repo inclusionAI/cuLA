@@ -1,5 +1,5 @@
-# RelayKDA modification for dense single-sequence inference on Hopper.
-# Adapted for RelayKDA. See NOTICE.md.
+# SPDX-License-Identifier: Apache-2.0
+# RelayKDA changes are licensed under Apache-2.0. See NOTICE.md for attribution.
 # Copyright 2025-2026 Ant Group Co., Ltd.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");

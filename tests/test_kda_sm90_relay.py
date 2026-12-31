@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: Apache-2.0
+
 """Numerical, layout and storage lifetime contracts for the opt-in plan."""
 
 import pytest
