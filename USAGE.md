@@ -75,7 +75,7 @@ cuLA exposes several KDA entry points targeting different GPU architectures:
 |---|---|---|
 | Modular Intra/WU | Blackwell (SM100) | `from cula.kernels.kda import chunk_kda_fwd_intra` |
 | Two-Kernel Prefill | Hopper (SM90) | `from cula.kda import flashkda_prefill` |
-| Public Prefill | Hopper (SM90) / Blackwell (SM100) | `from cula.kda import kda_prefill` |
+| Public Prefill | Ampere (SM80) / Hopper (SM90) / Blackwell (SM100) | `from cula.kda import kda_prefill` |
 
 `chunk_kda_fwd_intra` and `flashkda_prefill` each call owned CuTeDSL implementations.
 `kda_prefill` is the public FlashKDA wrapper and has no native-extension fallback.
@@ -91,7 +91,7 @@ entry points.
 
 ---
 
-### FlashKDA Prefill (SM90 / SM100)
+### FlashKDA Prefill (SM80 / SM90 / SM100)
 
 `kda_prefill` only runs forward (use it under `torch.inference_mode()` / `no_grad`).
 It calls the CuTeDSL FlashKDA implementation directly. Pass both `A_log` and
@@ -127,6 +127,7 @@ with torch.inference_mode():
 For GVA, use `q/k: [B,T,H,D]` and `v/g: [B,T,HV,D]`, with
 `beta: [B,T,HV]`, `A_log: [HV]`, and `dt_bias: [HV,D]`. Pass
 `use_intracard_cp=False` or `"auto"`; `"auto"` falls back to the serial path.
+This layout is supported on SM80, SM90 and SM100.
 
 ### Modular Intra/WU primitives (SM100 — Blackwell)
 

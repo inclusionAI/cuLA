@@ -181,6 +181,7 @@ def k1_kernel(
     tile_starts: cute.Tensor,
     tile_actual_lens: cute.Tensor,
     H: cutlass.Constexpr[int],
+    HV: cutlass.Constexpr[int],
     total_tiles: cutlass.Int32,
     T_total: cutlass.Int32,
     dense_tail_len: cutlass.Int32,
@@ -192,6 +193,8 @@ def k1_kernel(
 ):
     tile_idx, head_idx, _ = cute.arch.block_idx()
     tidx, _, _ = cute.arch.thread_idx()
+    # Grid is over HV value heads; each value head reuses qk head head_idx // (HV // H).
+    qk_head = head_idx // (HV // H)
 
     smem = cutlass.utils.SmemAllocator()
     qk_layout = cute.make_layout((CHUNK, D), stride=(D, 1))
@@ -243,11 +246,13 @@ def k1_kernel(
     )
     thr_cp = copy_tile.get_slice(tidx)
     if actual_len == cutlass.Int32(CHUNK):
-        tile_layout = cute.make_layout((CHUNK, D), stride=(H * D, 1))
-        base_off = token_start * (H * D) + head_idx * D
-        q_tile = cute.make_tensor(q.iterator + base_off, tile_layout)
-        k_tile = cute.make_tensor(k.iterator + base_off, tile_layout)
-        g_tile = cute.make_tensor(g.iterator + base_off, tile_layout)
+        qk_tile_layout = cute.make_layout((CHUNK, D), stride=(H * D, 1))
+        v_tile_layout = cute.make_layout((CHUNK, D), stride=(HV * D, 1))
+        qk_base_off = token_start * (H * D) + qk_head * D
+        g_base_off = token_start * (HV * D) + head_idx * D
+        q_tile = cute.make_tensor(q.iterator + qk_base_off, qk_tile_layout)
+        k_tile = cute.make_tensor(k.iterator + qk_base_off, qk_tile_layout)
+        g_tile = cute.make_tensor(g.iterator + g_base_off, v_tile_layout)
         tQg = thr_cp.partition_S(q_tile)
         tQs = thr_cp.partition_D(sQ)
         tKg = thr_cp.partition_S(k_tile)
@@ -271,8 +276,8 @@ def k1_kernel(
         if tidx < 128:
             for r in cutlass.range_constexpr(CHUNK):
                 if actual_len > cutlass.Int32(r):
-                    sQ[r, tidx] = q[token_start + r, tidx, head_idx]
-                    sK[r, tidx] = k[token_start + r, tidx, head_idx]
+                    sQ[r, tidx] = q[token_start + r, tidx, qk_head]
+                    sK[r, tidx] = k[token_start + r, tidx, qk_head]
                     sG_raw[r, tidx] = g[token_start + r, tidx, head_idx]
     cute.arch.barrier()
 
@@ -330,12 +335,12 @@ def k1_kernel(
         s_g_total[col_c] = cute.exp(s, fastmath=True)
     cute.arch.barrier()
 
-    # Pre-compute per-row sigmoid(beta). beta is the original packed [T, H]
+    # Pre-compute per-row sigmoid(beta). beta is the original packed [T, HV]
     # layout, so no host-side transpose is needed.
     if tidx < CHUNK:
         bv = cutlass.Float32(-80.0)
         if actual_len > tidx:
-            bv = cutlass.Float32(beta[(token_start + tidx) * H + head_idx])
+            bv = cutlass.Float32(beta[(token_start + tidx) * HV + head_idx])
         sBetaSig[tidx] = cutlass.Float32(0.5) * (cute.tanh(bv * cutlass.Float32(0.5), fastmath=True) + cutlass.Float32(1.0))
         # Emit raw beta into the compact wt_l workspace (tail rows = -80 -> sigmoid~0).
         ws_beta[(head_idx * total_tiles + tile_idx) * CHUNK + tidx] = cutlass.BFloat16(bv)
@@ -533,6 +538,7 @@ def run_k1(
     tile_starts: cute.Tensor,
     tile_actual_lens: cute.Tensor,
     H: cutlass.Constexpr[int],
+    HV: cutlass.Constexpr[int],
     total_tiles: cutlass.Int32,
     T_total: cutlass.Int32,
     dense_tail_len: cutlass.Int32,
@@ -545,7 +551,7 @@ def run_k1(
 ):
     q_view = cute.make_tensor(q.iterator, cute.make_layout((T_total, D, H), stride=(H * D, 1, D)))
     k_view = cute.make_tensor(k.iterator, cute.make_layout((T_total, D, H), stride=(H * D, 1, D)))
-    g_view = cute.make_tensor(g.iterator, cute.make_layout((T_total, D, H), stride=(H * D, 1, D)))
+    g_view = cute.make_tensor(g.iterator, cute.make_layout((T_total, D, HV), stride=(HV * D, 1, D)))
     smem_bytes = 24 * 1024
 
     k1_kernel(
@@ -565,6 +571,7 @@ def run_k1(
         tile_starts,
         tile_actual_lens,
         H,
+        HV,
         total_tiles,
         T_total,
         dense_tail_len,
@@ -574,7 +581,7 @@ def run_k1(
         is_varlen,
         has_dense_tail,
     ).launch(
-        grid=(total_tiles, H, 1),
+        grid=(total_tiles, HV, 1),
         block=[THREADS_PER_CTA, 1, 1],
         smem=smem_bytes,
         stream=stream,
@@ -592,22 +599,22 @@ _CU_STREAM_CACHE_MAXSIZE = 64
 _DUMMY_INT32_CACHE_MAXSIZE = 64
 
 
-def _compile_k1(H, scale, gate_scale, is_varlen, has_dense_tail=False):
+def _compile_k1(H, HV, scale, gate_scale, is_varlen, has_dense_tail=False):
     sym_t = cute.sym_int()  # T_total (q/k/g token extent)
     sym_al = cute.sym_int()  # a_log
-    sym_bt = cute.sym_int()  # beta, original packed [T_total, H] flattened (T_total*H)
-    sym_qk = cute.sym_int()  # ws_qd/kd/kr  (total_tiles*H*CHUNK*D)
-    sym_gt = cute.sym_int()  # ws_gt        (total_tiles*H*D)
-    sym_cc = cute.sym_int()  # ws_inv/mqk   (total_tiles*H*CHUNK*CHUNK)
-    sym_wb = cute.sym_int()  # ws_beta      (total_tiles*CHUNK*H)
+    sym_bt = cute.sym_int()  # beta, original packed [T_total, HV] flattened (T_total*HV)
+    sym_qk = cute.sym_int()  # ws_qd/kd/kr  (total_tiles*HV*CHUNK*D)
+    sym_gt = cute.sym_int()  # ws_gt        (total_tiles*HV*D)
+    sym_cc = cute.sym_int()  # ws_inv/mqk   (total_tiles*HV*CHUNK*CHUNK)
+    sym_wb = cute.sym_int()  # ws_beta      (total_tiles*CHUNK*HV)
     sym_ts = cute.sym_int()  # tile_starts
     sym_tal = cute.sym_int()  # tile_actual_lens
 
     q_fake = make_fake_compact_tensor(cutlass.BFloat16, (sym_t, H, D), stride_order=(2, 1, 0), assumed_align=16)
     k_fake = make_fake_compact_tensor(cutlass.BFloat16, (sym_t, H, D), stride_order=(2, 1, 0), assumed_align=16)
-    g_fake = make_fake_compact_tensor(cutlass.BFloat16, (sym_t, H, D), stride_order=(2, 1, 0), assumed_align=16)
+    g_fake = make_fake_compact_tensor(cutlass.BFloat16, (sym_t, HV, D), stride_order=(2, 1, 0), assumed_align=16)
     alog_fake = make_fake_compact_tensor(cutlass.Float32, (sym_al,), assumed_align=16)
-    dt_fake = make_fake_compact_tensor(cutlass.Float32, (H, D), stride_order=(1, 0), assumed_align=16)
+    dt_fake = make_fake_compact_tensor(cutlass.Float32, (HV, D), stride_order=(1, 0), assumed_align=16)
     beta_fake = make_fake_compact_tensor(cutlass.BFloat16, (sym_bt,), assumed_align=16)
     ws_qd_fake = make_fake_compact_tensor(cutlass.BFloat16, (sym_qk,), assumed_align=16)
     ws_kd_fake = make_fake_compact_tensor(cutlass.BFloat16, (sym_qk,), assumed_align=16)
@@ -638,6 +645,7 @@ def _compile_k1(H, scale, gate_scale, is_varlen, has_dense_tail=False):
         ts_fake,
         tal_fake,
         H,  # Constexpr -> baked
+        HV,  # Constexpr -> baked
         cutlass.Int32(1),  # total_tiles -> runtime (placeholder)
         cutlass.Int32(1),  # T_total -> runtime
         cutlass.Int32(1),  # dense_tail_len -> runtime
@@ -651,15 +659,15 @@ def _compile_k1(H, scale, gate_scale, is_varlen, has_dense_tail=False):
     )
 
 
-def _get_compiled_k1(H, scale, gate_scale, is_varlen, device, has_dense_tail=False):
+def _get_compiled_k1(H, HV, scale, gate_scale, is_varlen, device, has_dense_tail=False):
     arch = torch.cuda.get_device_capability(device)
-    key = (H, scale, gate_scale, is_varlen, has_dense_tail, arch)
+    key = (H, HV, scale, gate_scale, is_varlen, has_dense_tail, arch)
     cached = _k1_kernel_cache.get(key)
     if cached is None:
         if len(_k1_kernel_cache) >= _K1_KERNEL_CACHE_MAXSIZE:
             _k1_kernel_cache.pop(next(iter(_k1_kernel_cache)))
         with torch.cuda.device(device):
-            cached = _compile_k1(H, scale, gate_scale, is_varlen, has_dense_tail)
+            cached = _compile_k1(H, HV, scale, gate_scale, is_varlen, has_dense_tail)
         _k1_kernel_cache[key] = cached
     return cached
 
@@ -713,6 +721,7 @@ def launch_k1(
 ) -> None:
     """Run K1 pipeline; produces all 6 K2-ready workspace tensors."""
     B, T, H, _ = q.shape
+    HV = g.shape[2]
     T_total = B * T
     has_dense_tail = False
     dense_tail_len = 1
@@ -727,14 +736,14 @@ def launch_k1(
             dense_tail_len = dense_seq_len - (dense_tiles_per_seq - 1) * CHUNK
             has_dense_tail = True
 
-    compiled_fn = _get_compiled_k1(H, scale, gate_scale, is_varlen, q.device, has_dense_tail)
+    compiled_fn = _get_compiled_k1(H, HV, scale, gate_scale, is_varlen, q.device, has_dense_tail)
     stream = _get_current_custream()
     # TMA descriptors are (re)built inside run_k1 from the dynamic Int32 dims
     # every launch, so one compiled kernel serves all shapes.
     compiled_fn(
         q.view(T_total, H, D),
         k.view(T_total, H, D),
-        g.view(T_total, H, D),
+        g.view(T_total, HV, D),
         A_log,
         dt_bias,
         beta,

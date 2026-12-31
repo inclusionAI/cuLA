@@ -14,11 +14,11 @@
 # limitations under the License.
 
 """
-bench_kda_sm90_prefill.py — Benchmark: SM90/SM100 CuTeDSL KDA prefill vs FLA Triton baseline
+bench_kda_sm90_prefill.py — Benchmark: SM80/SM90/SM100 CuTeDSL KDA prefill vs FLA Triton baseline
 
 Calls cula.kda.flashkda (cula_kda_prefill, the K1+K2 two-kernel prefill)
-directly on supported SM90 and SM100 devices. The filename is retained because
-the implementation originated as the SM90 FlashKDA pipeline.
+directly on supported SM80, SM90 and SM100 devices. The filename is retained
+because the implementation originated as the SM90 FlashKDA pipeline.
 
 Compares:
   - Accuracy: relative_rms_error, rel_max, mean_diff of the output o vs FLA Triton
@@ -58,7 +58,7 @@ from benchmarks.utils import (
 from cula.kda import flashkda_prefill as cula_kda_prefill
 from cula.kda._flashkda_arch import assert_flashkda_supported
 
-_SM_TAG = "sm90/sm100"
+_SM_TAG = "sm80/sm90/sm100"
 
 H, D = 64, 128
 HV = H

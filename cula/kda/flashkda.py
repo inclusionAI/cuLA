@@ -259,6 +259,10 @@ def cula_kda_prefill(
         scale (Optional[float]):
             Scale factor for the KDA attention scores.
             If not provided, it will default to `1 / sqrt(K)`. Default: `None`.
+        A_log (torch.Tensor):
+            Required log gate parameter of shape `[HV]`, fp32.
+        dt_bias (torch.Tensor):
+            Required gate bias of shape `[HV, K]` (or flattened `[HV * K]`), fp32.
         initial_state (Optional[torch.Tensor]):
             Initial state of shape `[N, HV, V, K]` for `N` input sequences.
             Default: `None`.
@@ -316,6 +320,7 @@ def cula_kda_prefill(
         )
     if not safe_gate:
         raise NotImplementedError("FlashKDA CuTeDSL prefill only supports safe_gate=True.")
+    num_qk_heads = q.shape[2]
     head_dim = q.shape[3]
     num_value_heads = v.shape[2]
     A_log = kwargs.pop("A_log", None)
@@ -325,10 +330,23 @@ def cula_kda_prefill(
     if kwargs:
         raise TypeError(f"cula_kda_prefill got unexpected keyword arguments: {set(kwargs)}")
     if dt_bias is not None and dt_bias.ndim == 1:
+        expected_numel = num_value_heads * head_dim
+        if dt_bias.numel() != expected_numel:
+            raise ValueError(
+                f"flattened dt_bias must have {expected_numel} elements for "
+                f"num_value_heads={num_value_heads}, head_dim={head_dim}; got {dt_bias.numel()}"
+            )
         dt_bias = dt_bias.view(num_value_heads, head_dim)
 
     if beta.dtype not in (torch.bfloat16, torch.float32):
         raise TypeError("beta must be in bfloat16 or float32.")
+    if num_qk_heads <= 0 or num_value_heads <= 0:
+        raise ValueError(f"Q/K head count ({num_qk_heads}) and value head count ({num_value_heads}) must be positive")
+    if num_value_heads % num_qk_heads:
+        raise ValueError(
+            "grouped-value attention requires the value head count to be a positive multiple of the "
+            f"Q/K head count, got H={num_qk_heads}, HV={num_value_heads}"
+        )
     if final_state is not None and not output_final_state:
         raise ValueError("final_state buffer requires output_final_state=True.")
 

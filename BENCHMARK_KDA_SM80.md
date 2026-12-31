@@ -4,7 +4,7 @@
 
 > FLA baseline: [flash-linear-attention v0.5.0](https://github.com/fla-org/flash-linear-attention/releases/tag/v0.5.0)
 
-These results use cuLA's SM80 CuTe DSL KDA prefill backend (K1+K2, cp.async, K2 V-tiled across 4 CTAs), commit `2e1a7d5` on branch `sm80-support`.
+These results use cuLA's SM80 CuTe DSL KDA prefill backend (K1+K2, cp.async, K2 V-tiled across 4 CTAs), commit `2e1a7d5` on branch `sm80-support` (merged into `main` via #150, `48a4666`).
 Inputs are BF16, `H=64`, `D=128`, `safe_gate=True`, no initial state; 25 warmup iterations and 100 measured iterations aggregated with the IQR mean (same protocol as `BENCHMARK_FLASHKDA_SM90.md`).
 
 ## FlashKDA Prefill vs FLA
@@ -76,7 +76,7 @@ CP (`cp_context` / forced intracard CP) is explicitly rejected.
 ### Validation
 
 - pytest: `tests/test_kda_chunk_sm80.py` + `tests/test_kda_chunk_api_compat.py` +
-  `tests/test_kda_bwd_wy_dqkg_sm80.py` `69 passed`.
+  `tests/test_kda_bwd_wy_dqkg_sm80.py` `70 passed`.
 - Coverage: fixed-length `T=64/128`, packed varlen, GVA (`H=1,HV=2`), recompute on/off,
   SM80->Triton dispatch even when `CULA_KDA_BWD_INTRA_BACKEND=cutedsl`, and SM80 CP rejection.
 

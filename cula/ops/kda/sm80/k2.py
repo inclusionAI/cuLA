@@ -80,14 +80,14 @@ def k2_kernel(
     ws_inv: cute.Tensor,
     ws_mqk: cute.Tensor,
     out: cute.Tensor,
-    H: cutlass.Constexpr[int],
+    HV: cutlass.Constexpr[int],
     total_tiles: cutlass.Int32,
     cu_seqlens_tiles: cute.Tensor,
     seq_order: cute.Tensor,  # int32 [N]: launch-slot -> sequence/segment index
     v_tile_starts: cute.Tensor,
     v_tile_actual_lens: cute.Tensor,
-    initial_state_g: cute.Tensor,  # flat fp32 [N*H*D*D] gmem (layout per state_transposed)
-    final_state_g: cute.Tensor,  # flat fp32 [N*H*D*D] gmem (layout per state_transposed)
+    initial_state_g: cute.Tensor,  # flat fp32 [N*HV*D*D] gmem (layout per state_transposed)
+    final_state_g: cute.Tensor,  # flat fp32 [N*HV*D*D] gmem (layout per state_transposed)
     has_initial_state: cutlass.Constexpr[bool],
     has_final_state: cutlass.Constexpr[bool],
     state_transposed: cutlass.Constexpr[bool],
@@ -123,9 +123,9 @@ def k2_kernel(
 
     # Load initial_state -> sState_acc[K_in, V_local]
     if has_initial_state:
-        # Promote before multiplying: N*H*D*D exceeds signed 32-bit around
-        # 2,049 one-token sequences at H=64, D=128 (~8 GiB FP32 state).
-        state_base = cutlass.Int64(seq_idx) * cutlass.Int64(H * D * D) + cutlass.Int64(head_idx) * cutlass.Int64(D * D)
+        # Promote before multiplying: N*HV*D*D exceeds signed 32-bit around
+        # 2,049 one-token sequences at HV=64, D=128 (~8 GiB FP32 state).
+        state_base = cutlass.Int64(seq_idx) * cutlass.Int64(HV * D * D) + cutlass.Int64(head_idx) * cutlass.Int64(D * D)
         v0_i64 = cutlass.Int64(v0)
         if state_transposed:
             if tidx < V_TILE:
@@ -251,7 +251,7 @@ def k2_kernel(
                 row_v = tidx // THR_PER_ROW
                 c_off = v0 + (tidx % THR_PER_ROW) * 8
                 v_src = cute.make_tensor(
-                    (v.iterator + (ts + row_v) * cutlass.Int32(H * D) + head_idx * cutlass.Int32(D) + c_off).align(16),
+                    (v.iterator + (ts + row_v) * cutlass.Int32(HV * D) + head_idx * cutlass.Int32(D) + c_off).align(16),
                     vec8_layout,
                 )
                 v_dst = cute.make_tensor(
@@ -394,7 +394,7 @@ def k2_kernel(
         cute.arch.barrier()
 
     if has_final_state:
-        state_base_f = cutlass.Int64(seq_idx) * cutlass.Int64(H * D * D) + cutlass.Int64(head_idx) * cutlass.Int64(D * D)
+        state_base_f = cutlass.Int64(seq_idx) * cutlass.Int64(HV * D * D) + cutlass.Int64(head_idx) * cutlass.Int64(D * D)
         v0_i64_f = cutlass.Int64(v0)
         if state_transposed:
             if tidx < V_TILE:
@@ -423,11 +423,11 @@ def run_k2(
     out: cute.Tensor,
     cu_seqlens_tiles: cute.Tensor,
     seq_order: cute.Tensor,
-    initial_state_g: cute.Tensor,  # flat fp32 [N*H*D*D] or dummy [1]
-    final_state_g: cute.Tensor,  # flat fp32 [N*H*D*D] or dummy [1]
+    initial_state_g: cute.Tensor,  # flat fp32 [N*HV*D*D] or dummy [1]
+    final_state_g: cute.Tensor,  # flat fp32 [N*HV*D*D] or dummy [1]
     v_tile_starts: cute.Tensor,
     v_tile_actual_lens: cute.Tensor,
-    H: cutlass.Constexpr[int],
+    HV: cutlass.Constexpr[int],
     total_tiles: cutlass.Int32,
     O_T_total: cutlass.Int32,
     V_T_total: cutlass.Int32,
@@ -459,7 +459,7 @@ def run_k2(
         ws_inv,
         ws_mqk,
         out,
-        H,
+        HV,
         total_tiles,
         cu_seqlens_tiles,
         seq_order,
@@ -472,7 +472,7 @@ def run_k2(
         state_transposed,
         v_is_varlen,
     ).launch(
-        grid=(N, H, V_TILES),
+        grid=(N, HV, V_TILES),
         block=[THREADS_PER_CTA, 1, 1],
         smem=smem_bytes,
         stream=stream,
@@ -494,24 +494,24 @@ _IDENTITY_ORDER_CACHE: dict[tuple, torch.Tensor] = {}
 _IDENTITY_ORDER_CACHE_MAXSIZE = 64
 
 
-def _compile_k2(H, has_initial_state, has_final_state, state_transposed, v_is_varlen):
+def _compile_k2(HV, has_initial_state, has_final_state, state_transposed, v_is_varlen):
     # One sym_int per dynamic tensor extent; shape scalars are runtime Int32.
     sym_vt = cute.sym_int()  # V_T_total (v token extent)
     sym_ot = cute.sym_int()  # O_T_total (out token extent; differs from V in varlen)
-    sym_qk = cute.sym_int()  # ws_qd/kd/kr  (total_tiles*H*CHUNK*D)
-    sym_cc = cute.sym_int()  # ws_inv/mqk   (total_tiles*H*CHUNK*CHUNK)
-    sym_gt = cute.sym_int()  # ws_gt        (total_tiles*H*D)
-    sym_bt = cute.sym_int()  # beta/ws_beta (total_tiles*CHUNK*H)
+    sym_qk = cute.sym_int()  # ws_qd/kd/kr  (total_tiles*HV*CHUNK*D)
+    sym_cc = cute.sym_int()  # ws_inv/mqk   (total_tiles*HV*CHUNK*CHUNK)
+    sym_gt = cute.sym_int()  # ws_gt        (total_tiles*HV*D)
+    sym_bt = cute.sym_int()  # beta/ws_beta (total_tiles*CHUNK*HV)
     sym_cu = cute.sym_int()  # cu_seqlens_tiles (N+1)
     sym_so = cute.sym_int()  # seq_order (N) — own sym: length differs from cu_seqlens_tiles
     # init/final need separate syms: their runtime sizes differ when one is
     # the 1-element dummy, and tvm-ffi binds each sym to one value.
-    sym_sti = cute.sym_int64()  # initial state flat (N*H*D*D or 1)
-    sym_stf = cute.sym_int64()  # final state flat (N*H*D*D or 1)
+    sym_sti = cute.sym_int64()  # initial state flat (N*HV*D*D or 1)
+    sym_stf = cute.sym_int64()  # final state flat (N*HV*D*D or 1)
     sym_vs = cute.sym_int()  # v_tile_starts (total_tiles or 1)
     sym_va = cute.sym_int()  # v_tile_actual_lens (total_tiles or 1)
 
-    v_fake = make_fake_compact_tensor(cutlass.BFloat16, (sym_vt, H, D), stride_order=(2, 1, 0), assumed_align=16)
+    v_fake = make_fake_compact_tensor(cutlass.BFloat16, (sym_vt, HV, D), stride_order=(2, 1, 0), assumed_align=16)
     beta_fake = make_fake_compact_tensor(cutlass.BFloat16, (sym_bt,), assumed_align=16)
     ws_qd_fake = make_fake_compact_tensor(cutlass.BFloat16, (sym_qk,), assumed_align=16)
     ws_kd_fake = make_fake_compact_tensor(cutlass.BFloat16, (sym_qk,), assumed_align=16)
@@ -519,7 +519,7 @@ def _compile_k2(H, has_initial_state, has_final_state, state_transposed, v_is_va
     ws_gt_fake = make_fake_compact_tensor(cutlass.Float32, (sym_gt,), assumed_align=16)
     ws_inv_fake = make_fake_compact_tensor(cutlass.BFloat16, (sym_cc,), assumed_align=16)
     ws_mqk_fake = make_fake_compact_tensor(cutlass.BFloat16, (sym_cc,), assumed_align=16)
-    out_fake = make_fake_compact_tensor(cutlass.BFloat16, (sym_ot, H, D), stride_order=(2, 1, 0), assumed_align=16)
+    out_fake = make_fake_compact_tensor(cutlass.BFloat16, (sym_ot, HV, D), stride_order=(2, 1, 0), assumed_align=16)
     cu_fake = make_fake_compact_tensor(cutlass.Int32, (sym_cu,), assumed_align=4)
     so_fake = make_fake_compact_tensor(cutlass.Int32, (sym_so,), assumed_align=4)
     init_fake = make_fake_compact_tensor(cutlass.Float32, (sym_sti,), assumed_align=16)
@@ -545,7 +545,7 @@ def _compile_k2(H, has_initial_state, has_final_state, state_transposed, v_is_va
         final_fake,
         vts_fake,
         vtal_fake,
-        H,  # Constexpr -> baked
+        HV,  # Constexpr -> baked
         cutlass.Int32(1),  # total_tiles -> runtime (placeholder)
         cutlass.Int32(1),  # O_T_total
         cutlass.Int32(1),  # V_T_total
@@ -559,13 +559,13 @@ def _compile_k2(H, has_initial_state, has_final_state, state_transposed, v_is_va
     )
 
 
-def _get_compiled_k2(H, has_initial_state, has_final_state, state_transposed, v_is_varlen, device):
+def _get_compiled_k2(HV, has_initial_state, has_final_state, state_transposed, v_is_varlen, device):
     arch = torch.cuda.get_device_capability(device)
-    key = (H, has_initial_state, has_final_state, state_transposed, v_is_varlen, arch)
+    key = (HV, has_initial_state, has_final_state, state_transposed, v_is_varlen, arch)
     cached = _k2_kernel_cache.get(key)
     if cached is None:
         with torch.cuda.device(device):
-            cached = _compile_k2(H, has_initial_state, has_final_state, state_transposed, v_is_varlen)
+            cached = _compile_k2(HV, has_initial_state, has_final_state, state_transposed, v_is_varlen)
         _k2_kernel_cache[key] = cached
     return cached
 
@@ -649,8 +649,8 @@ def launch_k2(
     ws_mqk: torch.Tensor,
     out: torch.Tensor,
     cu_seqlens_tiles: torch.Tensor | None = None,
-    initial_state: torch.Tensor | None = None,  # [N, H, V, K] fp32 bhvk
-    final_state: torch.Tensor | None = None,  # [N, H, V, K] fp32 bhvk (written in-place)
+    initial_state: torch.Tensor | None = None,  # [N, HV, V, K] fp32 bhvk
+    final_state: torch.Tensor | None = None,  # [N, HV, V, K] fp32 bhvk (written in-place)
     state_transposed: bool = False,
     v_tile_starts: torch.Tensor | None = None,
     v_tile_actual_lens: torch.Tensor | None = None,
@@ -658,11 +658,11 @@ def launch_k2(
 ) -> None:
     """Run K2 recurrence. Supports fixed-len and varlen inputs.
 
-    state_transposed: False=[N,H,V,K] (default), True=[N,H,K,V].
+    state_transposed: False=[N,HV,V,K] (default), True=[N,HV,K,V].
     seq_order: optional int32 [N] launch-slot -> sequence index permutation
         (longest-first for ragged CP batches); None = identity.
     """
-    B, T, H, _ = v.shape
+    B, T, HV, _ = v.shape
     V_T_total = B * T
     O_T_total = out.shape[0] * out.shape[1]
     v_is_varlen = v_tile_starts is not None
@@ -698,7 +698,7 @@ def launch_k2(
         seq_order = _get_identity_order(N_seqs, v.device)
 
     compiled_fn = _get_compiled_k2(
-        H,
+        HV,
         has_initial_state_flag,
         has_final_state_flag,
         state_transposed,
@@ -707,7 +707,7 @@ def launch_k2(
     )
     stream = _get_current_custream()
     compiled_fn(
-        v.view(V_T_total, H, D),
+        v.view(V_T_total, HV, D),
         beta,
         ws_qd,
         ws_kd,
@@ -715,7 +715,7 @@ def launch_k2(
         ws_gt,
         ws_inv,
         ws_mqk,
-        out.view(O_T_total, H, D),
+        out.view(O_T_total, HV, D),
         cu_seqlens_tiles,
         seq_order,
         initial_state_fp32,
