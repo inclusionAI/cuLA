@@ -5,6 +5,7 @@
 import pytest
 import torch
 
+from cula.kda import kda_prefill
 from cula.kda.flashkda import cula_kda_prefill
 from cula.ops.kda.sm90.relay import RelayPrefill
 
@@ -119,3 +120,57 @@ def test_relay_nontrivial_map(heads):
         for _ in range(32):
             carry(s, m, b, entries)
         assert torch.equal(entries, saved)
+
+
+@pytest.mark.parametrize(
+    ("batch", "value_heads", "packed"),
+    [
+        pytest.param(2, 8, False, id="batch"),
+        pytest.param(1, 8, True, id="varlen"),
+        pytest.param(1, 16, False, id="gva2"),
+        pytest.param(1, 32, True, id="varlen-gva4"),
+    ],
+)
+@torch.inference_mode()
+def test_relay_dispatch_boundary(batch, value_heads, packed):
+    """An explicit plan must fail before writing anything. Omitting it keeps FlashKDA available."""
+    torch.manual_seed(347)
+    q = torch.randn((batch, 37, 8, 128), device="cuda", dtype=torch.bfloat16)
+    k = torch.randn_like(q)
+    v = q.new_empty((batch, 37, value_heads, 128)).normal_()
+    g = torch.randn_like(v)
+    beta = torch.randn(v.shape[:-1], device=q.device)
+    n = 3 if packed else batch
+    state = torch.randn((n, value_heads, 128, 128), device=q.device) * 0.01
+    before = state.clone()
+    out = torch.full_like(v, float("nan"))
+    end = torch.full_like(state, float("nan"))
+    args = dict(
+        A_log=torch.zeros(value_heads, device=q.device),
+        dt_bias=torch.zeros(value_heads, 128, device=q.device),
+        initial_state=state,
+        output_final_state=True,
+        use_beta_sigmoid_in_kernel=True,
+        out=out,
+        final_state=end,
+    )
+    if packed:
+        offsets = torch.tensor([0, 1, 18, 37], dtype=torch.int32)
+        args.update(cu_seqlens=offsets.to(q.device), cu_seqlens_cpu=offsets)
+
+    plan = RelayPrefill(8, q.device)
+    with pytest.raises(NotImplementedError, match="dense"):
+        kda_prefill(q, k, v, g, beta, relay_plan=plan, **args)
+    assert out.isnan().all() and end.isnan().all()
+    assert torch.equal(state, before)
+
+    y, ht = kda_prefill(q, k, v, g, beta, **args)
+    assert y is out and ht is end
+    assert y.isfinite().all() and ht.isfinite().all()
+    assert torch.equal(state, before)
+
+
+@pytest.mark.parametrize("heads", [4, 12])
+def test_relay_rejects_unsupported_head_counts(heads):
+    with pytest.raises(NotImplementedError, match="heads"):
+        RelayPrefill(heads, torch.device("cuda"))
