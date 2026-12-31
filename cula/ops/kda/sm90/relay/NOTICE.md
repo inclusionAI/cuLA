@@ -2,7 +2,7 @@
 
 The SM90 modules are modified versions of Ant Group's [cuLA](https://github.com/inclusionAI/cuLA/tree/main/cula/ops/kda/sm90) KDA implementation. Copyright 2025–2026 Ant Group Co., Ltd. See LICENSE-Apache-2.0.txt. The K1 and K2 sources also acknowledge [FlashKDA](https://github.com/MoonshotAI/FlashKDA) under MIT. Upstream file headers are retained.
 
-This dense inference variant separates local and recurrent rounding, computes affine maps in parallel, propagates the state with a compensated product and reads out the segments independently. The RelayKDA contributions are licensed under the Apache License, Version 2.0. See LICENSE-Apache-2.0.txt for the full license. The original FlashKDA portions retain the MIT notice and terms below.
+This dense inference variant uses BF16 matrix operands and FP32 state accumulation. It computes affine maps in parallel, propagates the state with a compensated product and reads out the segments independently. The RelayKDA contributions are licensed under the Apache License, Version 2.0. See LICENSE-Apache-2.0.txt for the full license. The original FlashKDA portions retain the MIT notice and terms below.
 
 ## MIT License
 

@@ -133,7 +133,7 @@ def test_relay_zero_readout_large_state():
 @pytest.mark.kda_slow
 @torch.inference_mode()
 def test_relay_large_values_graph_fp64():
-    """Recompute scales on replay, including negative writes and a nonzero handoff."""
+    """Change the range on replay, including negative writes and a nonzero handoff."""
     with torch.cuda.stream(torch.cuda.Stream()):
         inputs = _inputs(8, seed=1821)
         q, k, v, g, beta, a_log, dt_bias, initial = inputs
@@ -152,8 +152,8 @@ def test_relay_large_values_graph_fp64():
             elif case == "write":
                 for tensor in inputs:
                     tensor.zero_()
-                # The last token of each segment writes a different head.
-                # Only one value lane is large, so a missed max is observable.
+                # At 8 heads a segment spans 512 tokens. Write at the end
+                # of every other segment and read across the next boundary.
                 for head in range(8):
                     t = (head + 1) * 1024 - 1
                     k[0, t, head, 0] = 1
@@ -166,3 +166,169 @@ def test_relay_large_values_graph_fp64():
             expected, final = _reference(*inputs)
             assert _relative_l2(out, expected) < 5e-3, case
             assert _relative_l2(state, final) < 1.5e-3, case
+
+
+@pytest.mark.kda_slow
+@pytest.mark.parametrize(
+    ("token", "write", "logit", "outlier", "column"),
+    [
+        (8190, 2.0**-12, 0.0, -(2.0**24), 0),
+        (8190, 2.0**-12, 0.0, -(2.0**24), 127),
+        (7168, 2.0**-12, 0.0, 2.0**24, 0),
+        (8190, 2.0**-4, -10.0, 2.0**16, 0),
+        (8190, 1.0, -24.0, -(2.0**32), 127),
+    ],
+)
+@torch.inference_mode()
+def test_relay_future_value_does_not_change_prefix(token, write, logit, outlier, column):
+    """Check a weak coordinate independently of the large norm of the whole state."""
+    args = _inputs(8, seed=407)
+    for x in args:
+        x.zero_()
+    q, k, v, gate, beta, *_ = args
+    gate.fill_(-10)
+    beta.fill_(logit)
+    q[0, token, 0, 1] = 1
+    k[0, token, 0, 1] = 1
+    k[0, -1, 0, 0] = 1
+    v[0, token, 0, 127] = write
+
+    plan = RelayPrefill(8, q.device)
+    before, _ = plan(*args, lower_bound=LOWER_BOUND)
+    v[0, -1, 0, column] = outlier
+    after, state = plan(*args, lower_bound=LOWER_BOUND)
+    ref, final = _reference(*args)
+
+    assert torch.equal(before[:, :-1], after[:, :-1])
+    assert torch.isfinite(after).all() and torch.isfinite(state).all()
+    assert ref[0, token, 0, 127] > 0 and final[0, 0, 127, 1] > 0
+    torch.testing.assert_close(after[0, token, 0, 127].double(), ref[0, token, 0, 127], rtol=0.01, atol=0)
+    torch.testing.assert_close(state[0, 0, 127, 1].double(), final[0, 0, 127, 1], rtol=0.01, atol=0)
+
+
+@pytest.mark.kda_slow
+@pytest.mark.parametrize("heads", [8, 16, 32])
+@torch.inference_mode()
+def test_relay_score_switch(heads):
+    """The score can change the next entry, never a read in the current segment."""
+    args = _inputs(heads, seed=4781)
+    q, _, _, gate, beta, a_log, bias, _ = args
+    gate.fill_(-10.0)
+    a_log.zero_()
+    bias.zero_()
+    beta.zero_()
+    adaptive = RelayPrefill(heads, q.device)
+    full = RelayPrefill(heads, q.device, full_compensation=True)
+    reference = full(*args, lower_bound=LOWER_BOUND)
+    original = adaptive(*args, lower_bound=LOWER_BOUND)
+    for got, expected in zip(original, reference, strict=True):
+        assert torch.equal(got, expected)
+
+    end = TOKENS // adaptive.order.numel()
+    # Make the first 64 tokens strong for both runs. Changing only the
+    # final 64 tokens must switch the decision without changing the prefix.
+    gate[:, :64].fill_(-3)
+    original = adaptive(*args, lower_bound=LOWER_BOUND)
+    assert (adaptive.work.decay[-256:-128][:heads] <= 2).all()
+    gate[:, end - 64 : end].fill_(-3)
+    # Any read from a skipped low-key tile would now propagate a NaN.
+    adaptive.work.k_restored.chunk(2)[1].fill_(torch.nan)
+    y, state = adaptive(*args, lower_bound=LOWER_BOUND)
+    assert (adaptive.work.decay[-256:-128][:heads] > 2).all()
+    assert torch.equal(y[:, : end - 64], original[0][:, : end - 64])
+    assert torch.isfinite(y).all() and torch.isfinite(state).all()
+    # A single persistent channel should keep both residuals on every tile.
+    gate[..., 0].fill_(-10)
+    expected = full(*args, lower_bound=LOWER_BOUND)
+    replayed = adaptive(*args, lower_bound=LOWER_BOUND)
+    for got, ref in zip(replayed, expected, strict=True):
+        assert torch.equal(got, ref)
+
+
+@pytest.mark.kda_slow
+@torch.inference_mode()
+def test_relay_transposed_carry():
+    """A transposed FP32 transition must produce the same boundary states."""
+    from cula.ops.kda.sm90.relay.carry import carry
+
+    torch.manual_seed(384)
+    m = torch.eye(128, device="cuda") + torch.randn(8, 16, 128, 128, device="cuda") * 0.01
+    bias = torch.randn_like(m) * 0.02
+    initial = torch.randn_like(bias[:1])
+    a = torch.empty(9, 16, 128, 128, device="cuda")
+    b = torch.empty_like(a)
+    carry(initial, m, bias, a)
+    carry(initial, m.mT.contiguous(), bias, b, transposed=True)
+    assert torch.equal(a, b)
+
+
+@pytest.mark.kda_slow
+@torch.inference_mode()
+def test_relay_precision_and_inverse():
+    """Check an entire tile, including the cross-block part of the inverse."""
+    args = _inputs(8, seed=8401)
+    for x in args:
+        x.zero_()
+    q, k, _, gate, *_ = args
+    gate.fill_(-60)
+    idx = torch.arange(16, device=q.device)
+    k[0, :16, :, 0] = 1
+    k[0, :16, :, 1] = (idx % 3)[:, None] * 0.25
+    k[0, :16, :, 2] = (idx % 5)[:, None] * 0.125
+    plan = RelayPrefill(8, q.device)
+    y, state = plan(*args, lower_bound=LOWER_BOUND)
+    w = plan.work
+    for tensor in (w.q_decayed, w.k_decayed, w.k_restored, w.local_qk, w.inverse, y):
+        assert tensor.dtype == torch.bfloat16
+    for tensor in (w.decay, w.beta, plan.bias, plan.transition, plan.entries, state):
+        assert tensor.dtype == torch.float32
+    # Gate -60 gives unit decay in FP32, and raw beta=0 gives strength 0.5.
+    normalized = _normalize(k[0, :16, 0])
+    key = normalized.bfloat16().double()
+    # Only the inverse-scaled key has a local residual plane.
+    restored = key + (normalized - key).bfloat16().double()
+    lower = (0.5 * (key @ restored.T)).tril(-1)
+    eye = torch.eye(16, device=q.device, dtype=torch.float64)
+    ref = torch.linalg.solve_triangular(eye + lower, eye, upper=False)
+    tile = w.inverse[:256].reshape(16, 16)
+    assert torch.equal(tile, ref.bfloat16())
+    assert torch.equal(tile.diagonal(), torch.ones_like(tile.diagonal()))
+
+
+@pytest.mark.kda_slow
+@torch.inference_mode()
+def test_relay_safe_gate_limit():
+    """Exercise log decay -80 in a 16-token tile and a high-magnitude entry."""
+    args = _inputs(8, seed=1729)
+    args[3].fill_(40)
+    args[5].zero_()
+    args[6].zero_()
+    args[-1].mul_(2.0**22)
+    plan = RelayPrefill(8, args[0].device)
+    y, state = plan(*args, lower_bound=LOWER_BOUND)
+    expected, final = _reference(*args)
+    assert _relative_l2(y, expected) < 5e-3
+    assert _relative_l2(state, final) < 1.5e-3
+    w = plan.work
+    for x in (w.k_decayed, w.q_decayed, w.inverse, w.local_qk, plan.bias, plan.transition, plan.entries):
+        assert torch.isfinite(x).all()
+
+
+@pytest.mark.kda_slow
+@torch.inference_mode()
+def test_relay_quiet_segment_tail():
+    """When only the tail decays rapidly, preserve the earlier writes."""
+    args = _inputs(8, seed=25401)
+    q, _, v, gate, beta, a_log, bias, state = args
+    for t in (a_log, bias, state, beta):
+        t.zero_()
+    gate.fill_(-10)
+    gate.view(-1, 512, 8, DIM)[:, -64:].fill_(-4)
+    v.view(-1, 512, 8, DIM)[:, -64:].zero_()
+    plan = RelayPrefill(8, q.device)
+    full = RelayPrefill(8, q.device, full_compensation=True)
+    y, last = plan(*args, lower_bound=LOWER_BOUND)
+    ref, final = full(*args, lower_bound=LOWER_BOUND)
+    assert torch.equal(y, ref)
+    assert torch.equal(last, final)
+    assert (plan.work.decay[-256:-128] <= 2).all()

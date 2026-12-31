@@ -6,10 +6,12 @@ FlashKDA API and its automatic intracard CP policy unchanged.
 
 ## Calling the plan
 
-Use one plan per active CUDA stream. Prepare it and run a warmup call before
-graph capture. Keep the inputs and plan alive during graph replay. The two
-returned tensors have their own storage. When continuing a sequence, pass
-the returned state to the next call in the same stream.
+Use one plan per active CUDA stream and warm it up before graph capture.
+In eager mode, each call returns tensors with their own storage. To continue
+a sequence, pass the returned state to the next call on the same stream.
+CUDA Graph replays reuse the captured buffers. Keep the plan and inputs
+alive, copy the returned state into the captured state input before continuing,
+and clone outputs you need to retain across replays.
 
 ```python
 import torch
@@ -41,61 +43,111 @@ other gate conventions.
 
 ## Computation
 
-1. K1 prepares 16-token tiles. The local triangular products round normalized
-   Q/K to BF16 before decay. The recurrence workspace retains the unrounded
-   normalized values until conversion to FP16. The decay gate uses the
-   tanh form for inputs at least −6 and a reciprocal exponential form on
-   the negative tail to avoid cancellation near −1.
-2. The scan partitions the request into eight segments. Two blocks per head
-   and segment compute the affine terms B and M independently. Only B reads V.
-3. The carry applies `S[i+1] = S[i] @ M[i] + B[i]` in VK order. It accumulates
-   three BF16 products in FP32, using the high part and residual of each input.
-   The low-by-low product is omitted. The last entry supplies the returned state.
-4. K2 starts from each segment's entry and writes the outputs in parallel.
-   It keeps its state in FP32 across tiles. Matrix operands still use lower
-   precision, so the returned state is an approximation to a serial recurrence.
+1. K1 normalizes Q and K in FP32, then computes the decay factors. A
+   single BF16 copy of each decayed operand serves both the local products
+   and the recurrence. The local Gram matrix and the whole 16-by-16
+   triangular solve stay in FP32. Only the finished inverse goes to BF16.
+2. The request has 16, 8 or 4 segments for 8, 16 or 32 heads respectively.
+   K1 sorts the 128 (segment, head) pairs by the amount of compensation
+   needed. The two blocks for a map have adjacent indices in the grid.
+   Only the bias block reads V. The two blocks write B and transposed M
+   in FP32 at their original indices.
+3. The carry applies S[i+1] = S[i] @ M[i] + B[i] in sequence order. Each
+   product uses the two BF16 cross terms and the main product with FP32
+   accumulation. Only low times low is omitted. All entries stay in FP32.
+4. K2 reads each incoming state in parallel, maintains its own FP32
+   accumulator and writes BF16 outputs. The final state comes from the
+   last FP32 carry, which can differ from the output path after rounding.
 
-### Keeping FP16 operands in range
+### Precision by stage
 
-K2 and the bias scan accumulate in FP32, but Tensor Core operands narrow to
-FP16. For example, an incoming state of 65536 used to become infinity before
-a multiply by a zero key. A large V could also overflow the scan residual.
+| Quantity | Computation | Stored value or MMA operand |
+| --- | --- | --- |
+| Q, K, V and raw gates | BF16 inputs | BF16 |
+| Normalization, gate and beta activation, log prefix and exponential | FP32 | FP32 |
+| Decayed Q and K, inverse-scaled K, restored K | FP32 | BF16, local residual for inverse-scaled K and optional scan residual for restored K |
+| Local Gram L and triangular solve | BF16 dot with FP32 accumulation, then FP32 substitution | L in FP32, finished inverse in BF16 |
+| Local attention A and output O | FP32 accumulation | BF16 |
+| Prediction, subtraction from V and beta weighting | FP32 accumulation and subtraction | BF16 for the dot, FP32 diagonal correction |
+| Corrected write U | FP32 accumulation | BF16 with optional scan residual |
+| B, M, initial state, tile states, entries and final state | FP32 | FP32, only MMA copies use BF16 |
 
-K1 records four partial maxima of |V| per tile while loading the gate.
-Each compute warp reduces the peaks of the 64 tiles in its segment. K2
-also includes the maximum absolute entry of its own state fragment. For
-a peak p below 512 the scale is one. Otherwise we divide by a power of two
-that brings p into [256, 512). We apply the same divisor to V and the
-incoming state. Both the residual and the update are linear in these two
-inputs for fixed K, decay and beta. The scan restores B to its original
-units before the carry. K2 restores its output before the BF16 store.
-M is independent of both inputs and needs no scaling.
+For each local Gram product, K1 also uses a BF16 copy of the difference
+between the inverse-scaled key and its rounded value. This plane reuses
+the log-prefix scratch space and is never written to global memory.
+The two products share one FP32 accumulator. Highly correlated keys under
+strong updates can still amplify local rounding, even with both corrections.
 
-For a normalized key and a write strength in [0, 1], one exact token update
-increases the squared norm of a state row by at most the squared value for
-that row. With at most 128 initial entries and 1024 writes, bounding each
-scaled input by 512 leaves room for the state and residual in FP16.
-This estimate guides the choice of scale. It does not bound rounding error.
-Very small updates in a segment with large outliers can still underflow.
-The inputs, FP32 intermediates, BF16 carry operands and returned output
-must be representable in their respective formats. The scale is computed
-on device on every replay, without a host read or an extra kernel launch.
+The input exponent to the inverse key scale cannot exceed 80 with the
+specified gate and tile size. The restored key uses the difference of
+two log prefixes directly, avoiding a tiny-times-large intermediate.
+The scan and K2 form the subtraction in FP32 before rounding the write.
+No FP16 operand is used. The CuTe atom named MmaF16BF16Op is instantiated
+with BF16 inputs and an FP32 accumulator.
+
+### Why an outlier cannot rescale an earlier write
+
+With a single FP16 scale derived from a segment's largest value, a late
+outlier could round an earlier write to zero. Neither the scan nor K2
+computes a scale from V. Within a segment, K2 reads the incoming state
+and uses the same high key plane regardless of the compensation policy.
+That policy only changes the map used to advance to the next segment.
+
+### When to compensate a write
+
+The scan always computes the high-by-high product with FP32 accumulation.
+A compensated tile also adds low-key times high-update and high-key times
+low-update, in that order, before the main product. K2 uses only the high
+key plane. The unit diagonal of the inverse lets both kernels add the input
+rounding residual directly to the triangular product. Off-diagonal products
+still use rounded inputs.
+
+For each segment and head, K1 first estimates the total negative log decay
+over both the first and last 64 tokens, separately for each channel.
+It uses the minimum across both windows and all channels.
+
+```text
+score = min_d min_{w in {start,end}} sum_{t in w} 5 * sigmoid(exp(A_log) * (g[t,d] + dt_bias[d]))
+```
+
+When the score exceeds 2, the estimated direct decay factor in both windows
+is below exp(−2) for every channel. Only the last four tiles then use both cross terms.
+K1 skips the other low-key stores and the scan skips their loads and products.
+All tiles still contribute to the FP32 state. Otherwise the scan compensates
+every tile, including when even one channel has a small score.
+
+Checking both ends protects earlier writes when only the tail decays fast.
+This heuristic does not bound the full transition when key updates mix
+channels or large terms cancel. Use
+`RelayPrefill(heads, q.device, full_compensation=True)` to force both
+scan corrections on every tile. This keeps the same segmentation and
+bypasses the score kernel. K2 still uses the high key plane.
+
+The extra key plane costs two bytes per token, head and key coordinate.
+Ordinary BF16 rounding, loss of a small increment in an FP32 addition and
+values outside the range of the intermediate formats remain possible.
+The prefix tests perturb a single future value, compare the entire preceding
+output exactly and check the weak coordinate against FP64 with zero absolute
+tolerance. A global norm alone could hide the disappearance of that coordinate.
 
 ## Validation
 
-Existing serial/CP compatibility tests keep their own criteria. The separate
-reference tests compare this numerical mode to a token-by-token FP64 recurrence.
+The standard serial and CP paths keep their existing equality tests.
+Relay carries the state in FP32 across tiles and composes segment maps.
+Both the rounding points and the order of arithmetic differ from serial
+BF16, so bitwise agreement with that path is not expected. The separate
+reference tests compare Relay to a token-by-token FP64 recurrence.
 The reference uses KV layout internally, updates its own state, and checks each
 8192-token window in the two 64K cases. Relative L2 limits are 0.005 for output,
 0.0015 for ordinary final states, and 0.0035 for the slow-decay states. These
-are regression budgets for the included synthetic distributions, not accuracy
-guarantees for arbitrary inputs. Differences from the serial BF16 result can
-exceed its usual peak tolerance.
+are regression budgets for the included synthetic distributions. Highly
+correlated keys can exceed them. The prefix checks require exact equality
+of all earlier outputs when only later inputs change.
 
 ```bash
 python -m pytest -q -m cula_full tests/test_kda_sm90_relay.py tests/test_kda_sm90_relay_fp64.py
 python -m pytest -q -m cula_full tests/test_kda_sm90_intracard_cp.py tests/test_kda_sm90_prefill_vs_fla.py tests/test_kda_sm90_prefill_gva.py tests/test_kda_sm90_prescan.py
-python benchmarks/bench_sm90_relay.py --seeds 1911 1912 1913 1991 1992 1993
+PYTHONPATH=. python benchmarks/bench_sm90_relay.py --seeds 1911 1912 1913 1991 1992 1993 3017 3018 3019
 ```
 
 The benchmark compares CUDA Graph replays of both complete paths, including

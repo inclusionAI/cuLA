@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-# RelayKDA changes are licensed under Apache-2.0. See NOTICE.md for attribution.
+
+# RelayKDA modification for dense single-sequence inference on Hopper.
+# Adapted for RelayKDA. See NOTICE.md.
 # Copyright 2025-2026 Ant Group Co., Ltd.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -35,7 +37,6 @@ from cutlass.cute.nvgpu.warpgroup import SmemLayoutAtomKind, make_smem_layout_at
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 
 from .._common import _stream_key, movm_t_b16
-from . import _PEAKS_PER_TILE, _TILES_PER_SEGMENT
 
 CHUNK: int = 16
 D: int = 128
@@ -51,8 +52,8 @@ def _make_state_smem_layout():
 
 
 def _make_out_kinter_one_stage():
-    """K_INTER swizzled (CHUNK, D) FP16 SMEM layout."""
-    atom = make_smem_layout_atom(SmemLayoutAtomKind.K_INTER, cutlass.Float16)
+    """K_INTER swizzled (CHUNK, D) BF16 SMEM layout."""
+    atom = make_smem_layout_atom(SmemLayoutAtomKind.K_INTER, cutlass.BFloat16)
     return cute.tile_to_shape(atom, (CHUNK, D), order=(0, 1))
 
 
@@ -60,25 +61,6 @@ THREADS_PER_CTA = 192  # 128 compute (4 MMA warps) + 32 load + 32 store
 N_WARPS = 4
 LOAD_WARP_IDX = 4
 STORE_WARP_IDX = 5
-
-
-@cute.jit
-def segment_scale(value_peaks: cute.Tensor, first_tile, tidx, peak):
-    """Each warp owns independent value columns. Keep its largest input below 512."""
-    # All lanes in one MMA warp must use the same exponent. The scan
-    # starts from zero, while K2 also includes its incoming state fragment.
-    for i in cutlass.range_constexpr(_TILES_PER_SEGMENT * _PEAKS_PER_TILE // 32):
-        idx = first_tile * _PEAKS_PER_TILE + i * 32 + tidx % 32
-        peak = cute.arch.fmax(peak, value_peaks[idx])
-    peak = cute.arch.warp_reduction_max(peak)
-    # Drop the 23 mantissa bits and remove the FP32 exponent bias (127).
-    # Target exponent 8 to leave room for 1024 writes and a 128-wide
-    # state row. Smaller inputs stay at scale one, preserving weak writes.
-    exponent = cute.arch.fmax(peak, cutlass.Float32(256.0)).bitcast(cutlass.Int32) >> 23
-    shift = exponent - (127 + 8)
-    shrink = ((cutlass.Int32(127) - shift) << 23).bitcast(cutlass.Float32)
-    expand = ((cutlass.Int32(127) + shift) << 23).bitcast(cutlass.Float32)
-    return shrink, expand
 
 
 @cute.kernel
@@ -105,7 +87,6 @@ def relay_readout_kernel(
     tma_tensor_gt: cute.Tensor,
     tma_atom_beta: cute.CopyAtom,
     tma_tensor_beta: cute.Tensor,
-    value_peaks: cute.Tensor,
     H: cutlass.Constexpr[int],
     total_tiles: cutlass.Int32,
     cu_seqlens_tiles: cute.Tensor,
@@ -138,15 +119,15 @@ def relay_readout_kernel(
     qd_stage_layout = cute.tile_to_shape(v_kinter_atom, (CHUNK, D, STAGES), order=(0, 1, 2))
     kr_stage_layout = cute.tile_to_shape(v_kinter_atom, (CHUNK, D, STAGES), order=(0, 1, 2))
     # MN_INTER transposed view of sKr for state update (same bytes, transposed swizzle).
-    kr_mninter_atom = make_smem_layout_atom(SmemLayoutAtomKind.MN_INTER, cutlass.Float16)
+    kr_mninter_atom = make_smem_layout_atom(SmemLayoutAtomKind.MN_INTER, cutlass.BFloat16)
     kr_t_stage_layout = cute.tile_to_shape(kr_mninter_atom, (D, CHUNK, STAGES), order=(1, 0, 2))
 
     sV = smem.allocate_tensor(cutlass.BFloat16, v_stage_layout, 128)
-    sKd = smem.allocate_tensor(cutlass.Float16, kd_stage_layout, 128)
-    sQd = smem.allocate_tensor(cutlass.Float16, qd_stage_layout, 128)
-    sKr = smem.allocate_tensor(cutlass.Float16, kr_stage_layout, 128)
-    sINV = smem.allocate_tensor(cutlass.Float16, cc_stage_layout, 128)
-    sMqk = smem.allocate_tensor(cutlass.Float16, cc_stage_layout, 128)
+    sKd = smem.allocate_tensor(cutlass.BFloat16, kd_stage_layout, 128)
+    sQd = smem.allocate_tensor(cutlass.BFloat16, qd_stage_layout, 128)
+    sKr = smem.allocate_tensor(cutlass.BFloat16, kr_stage_layout, 128)
+    sINV = smem.allocate_tensor(cutlass.BFloat16, cc_stage_layout, 128)
+    sMqk = smem.allocate_tensor(cutlass.BFloat16, cc_stage_layout, 128)
     sOut = smem.allocate_tensor(cutlass.BFloat16, out_stage_layout, 128)
     sGt = smem.allocate_tensor(cutlass.Float32, cute.make_layout((D, 1, STAGES), stride=(1, D, D)), 128)
     sBeta = smem.allocate_tensor(cutlass.Float32, cute.make_layout((CHUNK, 1, STAGES), stride=(1, 64, 64)), 128)
@@ -242,7 +223,7 @@ def relay_readout_kernel(
         cute.group_modes(gSrc_beta, 0, 2),
     )
     cute.arch.barrier()
-    mma_atom = warp.MmaF16BF16Op(cutlass.Float16, cutlass.Float32, (16, 8, 16))
+    mma_atom = warp.MmaF16BF16Op(cutlass.BFloat16, cutlass.Float32, (16, 8, 16))
     tiled_mma = cute.make_tiled_mma(
         mma_atom,
         atom_layout_mnk=(1, 4, 1),
@@ -252,13 +233,13 @@ def relay_readout_kernel(
 
     copy_atom_AB = cute.make_copy_atom(
         warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4),
-        cutlass.Float16,
+        cutlass.BFloat16,
     )
     smem_tiled_copy_A = cute.make_tiled_copy_A(copy_atom_AB, tiled_mma)
     smem_thr_copy_A = smem_tiled_copy_A.get_slice(tidx)
     copy_atom_B_T = cute.make_copy_atom(
         warp.LdMatrix8x8x16bOp(transpose=True, num_matrices=4),
-        cutlass.Float16,
+        cutlass.BFloat16,
     )
 
     copy_atom_stsm = cute.make_copy_atom(
@@ -308,12 +289,7 @@ def relay_readout_kernel(
     tLoc = thr_mma_state.partition_C(cute.make_identity_tensor((D, 128)))
     tKrA = thr_mma_state.make_fragment_A(thr_mma_state.partition_A(sKr_T_view_s0))
     tKrA_cv = smem_thr_copy_A_state.retile(tKrA)
-    shrink = cutlass.Float32(1.0)
-    expand = cutlass.Float32(1.0)
     if tidx < 128:
-        # Four independent reductions avoid a serial chain across 128 registers.
-        peaks = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Float32)
-        peaks.fill(cutlass.Float32(0.0))
         for i in cutlass.range_constexpr(cute.size(tAcc)):
             ii: cutlass.Constexpr[int] = i
             row, col = tLoc[ii]
@@ -325,14 +301,7 @@ def relay_readout_kernel(
                 else:
                     z = initial_state_g[base_i + cutlass.Int32((v_base + col) * D + row)]
             tAcc[ii] = z
-            peaks[ii % 4] = cute.arch.fmax(peaks[ii % 4], cute.abs(z))
-        peak = cute.arch.fmax(cute.arch.fmax(peaks[0], peaks[1]), cute.arch.fmax(peaks[2], peaks[3]))
-        first_tile = head_idx * total_tiles + cu_seqlens_tiles[seq_idx]
-        shrink, expand = segment_scale(value_peaks, first_tile, tidx, peak)
-        for i in cutlass.range_constexpr(cute.size(tAcc)):
-            tAcc[i] = tAcc[i] * shrink
-    # Only the owning warp reads tAcc. The load warp can prefetch the
-    # first tile while the compute warps finish scaling their fragments.
+    cute.arch.barrier()
 
     tCrU_T = thr_mma.make_fragment_B(thr_mma.partition_B(sKr_T_ref))
     tCrState = cute.make_fragment_like(tCrU_T)
@@ -344,8 +313,8 @@ def relay_readout_kernel(
     tCrInv_cv = smem_thr_copy_A.retile(tCrInv)
     tCrU_post = thr_mma.make_fragment_C(tiled_mma.partition_shape_C((CHUNK, 128)))
     tCrU_T_post = cute.make_fragment_like(tCrU_T)
-    tCrU_post_f16 = cute.make_fragment_like(tCrU_post, cutlass.Float16)
-    tCrU_pre_f16 = cute.make_fragment_like(tCrU, cutlass.Float16)
+    tCrU_post_bf16 = cute.make_fragment_like(tCrU_post, cutlass.BFloat16)
+    tCrU_pre_bf16 = cute.make_fragment_like(tCrU, cutlass.BFloat16)
 
     tile_base = cu_seqlens_tiles[seq_idx]
     t_tiles = cu_seqlens_tiles[seq_idx + 1] - tile_base  # dynamic tile count for this sequence
@@ -500,12 +469,12 @@ def relay_readout_kernel(
                 sKd_k = sKd_tile[None, None, 0, k]
                 sQd_k = sQd_tile[None, None, 0, k]
                 # 4 fragments per thread, each has two 8x8 subtiles.
-                rk_half = cute.make_fragment_like(tCrU, cutlass.Float16)
+                state_bf16 = cute.make_fragment_like(tCrU, cutlass.BFloat16)
                 for ui in cutlass.range_constexpr(16):
                     rid: cutlass.Constexpr[int] = (ui // 4) * 32 + k * 4 + (ui % 4)
-                    rk_half[ui] = cutlass.Float16(tAcc[rid])
+                    state_bf16[ui] = cutlass.BFloat16(tAcc[rid])
                     tAcc[rid] = tAcc[rid] * sGt_s[tLoc[rid][0]]
-                rk_words = cute.recast_tensor(rk_half, dtype=cutlass.Int32)
+                rk_words = cute.recast_tensor(state_bf16, dtype=cutlass.Int32)
                 rk_b = cute.recast_tensor(tCrState, dtype=cutlass.Int32)
                 for wi in cutlass.range_constexpr(8):
                     rk_b[wi] = movm_t_b16(cutlass.Int32(rk_words[wi]))
@@ -527,9 +496,11 @@ def relay_readout_kernel(
                 ii: cutlass.Constexpr[int] = i
                 sub_i: cutlass.Constexpr[int] = (ii % 4) // 2
                 sig = sig0 if sub_i == 0 else sig1
-                diff = cutlass.Float32(tCsV[ii]) * shrink - tCrU[ii]
-                tCrU_pre_f16[ii] = cutlass.Float16(diff * sig)
-            tCrU_pre_u32 = cute.recast_tensor(tCrU_pre_f16, dtype=cutlass.Int32)
+                diff = cutlass.Float32(tCsV[ii]) - tCrU[ii]
+                tCrU_pre_bf16[ii] = cutlass.BFloat16(diff * sig)
+                # Keep the contribution through the unit diagonal in FP32.
+                tCrU_post[ii] = diff * sig - cutlass.Float32(tCrU_pre_bf16[ii])
+            tCrU_pre_u32 = cute.recast_tensor(tCrU_pre_bf16, dtype=cutlass.Int32)
             tCrU_T_u32 = cute.recast_tensor(tCrU_T, dtype=cutlass.Int32)
             for i in cutlass.range_constexpr(cute.size(tCrU_pre_u32)):
                 ii: cutlass.Constexpr[int] = i
@@ -537,12 +508,11 @@ def relay_readout_kernel(
 
             # U_post = INV @ U_pre
             cute.copy(smem_tiled_copy_A, smem_thr_copy_A.partition_S(sINV_ref_s), tCrInv_cv)
-            tCrU_post.fill(0.0)
             cute.gemm(tiled_mma, tCrU_post, tCrInv, tCrU_T, tCrU_post)
             for i in cutlass.range_constexpr(cute.size(tCrU_post)):
                 ii: cutlass.Constexpr[int] = i
-                tCrU_post_f16[ii] = cutlass.Float16(tCrU_post[ii])
-            tCrU_post_u32 = cute.recast_tensor(tCrU_post_f16, dtype=cutlass.Int32)
+                tCrU_post_bf16[ii] = cutlass.BFloat16(tCrU_post[ii])
+            tCrU_post_u32 = cute.recast_tensor(tCrU_post_bf16, dtype=cutlass.Int32)
             tCrU_T_post_u32 = cute.recast_tensor(tCrU_T_post, dtype=cutlass.Int32)
             for i in cutlass.range_constexpr(cute.size(tCrU_post_u32)):
                 ii: cutlass.Constexpr[int] = i
@@ -556,7 +526,7 @@ def relay_readout_kernel(
             sOut_s = sOut[(None, None, s_out)]
             tCrOut_bf16 = cute.make_fragment_like(tCrOut, cutlass.BFloat16)
             for i in cutlass.range_constexpr(cute.size(tCrOut)):
-                tCrOut_bf16[i] = cutlass.BFloat16(tCrOut[i] * expand)
+                tCrOut_bf16[i] = cutlass.BFloat16(tCrOut[i])
             cute.copy(
                 smem_tiled_store_C,
                 smem_thr_store_C.retile(tCrOut_bf16),
@@ -587,16 +557,15 @@ def relay_readout_kernel(
                 ii: cutlass.Constexpr[int] = i
                 row, col = tLoc[ii]
                 if state_transposed:
-                    final_state_g[state_base_f + cutlass.Int32(row * D + v_base + col)] = tAcc[ii] * expand
+                    final_state_g[state_base_f + cutlass.Int32(row * D + v_base + col)] = tAcc[ii]
                 else:
-                    final_state_g[state_base_f + cutlass.Int32((v_base + col) * D + row)] = tAcc[ii] * expand
+                    final_state_g[state_base_f + cutlass.Int32((v_base + col) * D + row)] = tAcc[ii]
 
 
 @cute.jit
 def run_k2(
     v: cute.Tensor,
     beta: cute.Tensor,
-    value_peaks: cute.Tensor,
     ws_qd: cute.Tensor,
     ws_kd: cute.Tensor,
     ws_kr: cute.Tensor,
@@ -721,7 +690,6 @@ def run_k2(
         tma_tensor_gt,
         tma_atom_beta,
         tma_tensor_beta,
-        value_peaks,
         H,
         total_tiles,
         cu_seqlens_tiles,
@@ -776,12 +744,12 @@ def _compile_k2(H, has_initial_state, has_final_state, state_transposed, v_is_va
 
     v_fake = make_fake_compact_tensor(cutlass.BFloat16, (cute.sym_int(),), assumed_align=16)
     beta_fake = make_fake_compact_tensor(cutlass.Float32, (sym_bt,), assumed_align=16)
-    ws_qd_fake = make_fake_compact_tensor(cutlass.Float16, (sym_qk,), assumed_align=16)
-    ws_kd_fake = make_fake_compact_tensor(cutlass.Float16, (sym_qk,), assumed_align=16)
-    ws_kr_fake = make_fake_compact_tensor(cutlass.Float16, (sym_qk,), assumed_align=16)
+    ws_qd_fake = make_fake_compact_tensor(cutlass.BFloat16, (sym_qk,), assumed_align=16)
+    ws_kd_fake = make_fake_compact_tensor(cutlass.BFloat16, (sym_qk,), assumed_align=16)
+    ws_kr_fake = make_fake_compact_tensor(cutlass.BFloat16, (cute.sym_int(),), assumed_align=16)
     ws_gt_fake = make_fake_compact_tensor(cutlass.Float32, (sym_gt,), assumed_align=16)
-    ws_inv_fake = make_fake_compact_tensor(cutlass.Float16, (sym_cc,), assumed_align=16)
-    ws_mqk_fake = make_fake_compact_tensor(cutlass.Float16, (sym_cc,), assumed_align=16)
+    ws_inv_fake = make_fake_compact_tensor(cutlass.BFloat16, (sym_cc,), assumed_align=16)
+    ws_mqk_fake = make_fake_compact_tensor(cutlass.BFloat16, (sym_cc,), assumed_align=16)
     out_fake = make_fake_compact_tensor(cutlass.BFloat16, (sym_ot, H, D), stride_order=(2, 1, 0), assumed_align=16)
     cu_fake = make_fake_compact_tensor(cutlass.Int32, (sym_cu,), assumed_align=4)
     so_fake = make_fake_compact_tensor(cutlass.Int32, (sym_so,), assumed_align=4)
@@ -795,7 +763,6 @@ def _compile_k2(H, has_initial_state, has_final_state, state_transposed, v_is_va
         run_k2,
         v_fake,
         beta_fake,
-        make_fake_compact_tensor(cutlass.Float32, (cute.sym_int(),), assumed_align=16),
         ws_qd_fake,
         ws_kd_fake,
         ws_kr_fake,
@@ -903,7 +870,6 @@ def _get_fixed_cu_seqlens_tiles(B: int, t_tiles_per_seq: int, device: torch.devi
 def launch_k2(
     v: torch.Tensor,
     beta: torch.Tensor,
-    value_peaks: torch.Tensor,
     ws_qd: torch.Tensor,
     ws_kd: torch.Tensor,
     ws_kr: torch.Tensor,
@@ -981,7 +947,6 @@ def launch_k2(
         compiled_fn(
             _span(v),
             beta,
-            value_peaks,
             ws_qd,
             ws_kd,
             ws_kr,

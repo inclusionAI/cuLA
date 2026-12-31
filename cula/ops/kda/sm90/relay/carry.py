@@ -25,7 +25,8 @@ class Carry:
     update, split the FP32 result again to avoid persistent BF16 rounding.
     """
 
-    def __init__(self, h, n):
+    def __init__(self, h, n, transposed):
+        self.transposed = transposed
         self.h = h
         self.n = n
         self.warps = 8
@@ -62,17 +63,17 @@ class Carry:
         aL = cute.make_fragment_like(ca, BF)
         bH = cute.make_fragment_like(cb, BF)
         bL = cute.make_fragment_like(cb, BF)
+        gb0 = cute.local_tile(b[0, h, None, None], tiler=(self.rows, 128), coord=(block, 0))
+        cute.copy(tiled, tx.partition_S(gb0), tx.partition_D(sb[None, None, 0]))
+        cute.copy(tiled, tx.partition_S(m[0, h, None, None]), tx.partition_D(sm[None, None, 0]))
+        cute.arch.cp_async_commit_group()
         for i in cutlass.range_constexpr(cute.size(tC)):
             row, col = cc[i]
             z = s[0, h, self.rows * block + row, col]
             tmp[row, col] = BF(z)
             residual[row, col] = BF(z - F(BF(z)))
             out[0, h, self.rows * block + row, col] = z
-        gb0 = cute.local_tile(b[0, h, None, None], tiler=(self.rows, 128), coord=(block, 0))
-        cute.copy(tiled, tx.partition_S(gb0), tx.partition_D(sb[None, None, 0]))
-        cute.copy(tiled, tx.partition_S(m[0, h, None, None]), tx.partition_D(sm[None, None, 0]))
-        cute.arch.cp_async_commit_group()
-        for step in cutlass.range(self.n, unroll=1):
+        for step in cutlass.range(self.n, unroll=2):
             curr = step % 2
             nxt = 1 - curr
             if step + 1 < self.n:
@@ -85,7 +86,7 @@ class Carry:
             cute.arch.barrier()
             for i in cutlass.range_constexpr(cute.size(bH)):
                 n, k = cb[i]
-                val = sm[k, n, curr]
+                val = sm[n, k, curr] if cutlass.const_expr(self.transposed) else sm[k, n, curr]
                 hi = BF(val)
                 bH[i] = hi
                 bL[i] = BF(val - F(hi))
@@ -108,15 +109,21 @@ class Carry:
 
 
 @functools.lru_cache(maxsize=64)
-def _compile_carry(device, h, n):
+def _compile_carry(device, h, n, transposed):
     def fake(z):
         return make_fake_compact_tensor(F, (z, h, 128, 128), stride_order=(3, 2, 1, 0), assumed_align=16)
 
-    return cute.compile(Carry(h, n), fake(1), fake(n), fake(n), fake(n + 1), make_fake_stream(), options="--enable-tvm-ffi")
+    return cute.compile(
+        Carry(h, n, transposed), fake(1), fake(n), fake(n), fake(n + 1), make_fake_stream(), options="--enable-tvm-ffi"
+    )
 
 
-def carry(initial, transition, bias, entries):
-    """Write the initial state, each segment boundary and the final state in VK order."""
+def carry(initial, transition, bias, entries, *, transposed=False):
+    """Write all segment boundaries, including the input and final state.
+
+    Both map layouts hold FP32 values. The pre-scan supplies M transposed.
+    The standalone entry point accepts ordinary M by default.
+    """
     n, h = entries.size(0) - 1, entries.size(1)
     assert n >= 1 and h > 0
     assert (
@@ -131,6 +138,6 @@ def carry(initial, transition, bias, entries):
         for t in (initial, transition, bias, entries)
     )
     with torch.cuda.device(initial.device):
-        fn = _compile_carry(initial.device.index, h, n)
+        fn = _compile_carry(initial.device.index, h, n, transposed)
         fn(initial, transition[:n], bias[:n], entries, _get_current_custream(initial.device))
     return entries

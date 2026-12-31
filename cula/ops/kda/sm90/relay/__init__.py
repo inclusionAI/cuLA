@@ -9,10 +9,13 @@ import torch
 _TOKENS = 8192
 _DIM = 128
 _TILE = 16
-_SEGMENTS = 8
 _TILES = _TOKENS // _TILE
-_TILES_PER_SEGMENT = _TILES // _SEGMENTS
-_PEAKS_PER_TILE = 4  # One partial maximum from each of four K1 warps.
+
+# One map per (segment, head). Keep the grid size stable across head counts.
+MAP_COUNT = 128
+TILES_PER_HEAD_GROUP = _TILES // MAP_COUNT
+TAIL_TILES = 4
+MIN_LOG_DECAY = 2.0
 
 
 class _TileBuffers(NamedTuple):
@@ -25,7 +28,6 @@ class _TileBuffers(NamedTuple):
     inverse: torch.Tensor
     local_qk: torch.Tensor
     beta: torch.Tensor
-    value_peaks: torch.Tensor
 
 
 class RelayPrefill:
@@ -36,9 +38,12 @@ class RelayPrefill:
     The returned state is the FP32 affine carry in VK order. It can differ
     numerically from a serial BF16 recurrence. Keep this plan and its stream
     alive throughout CUDA graph replay. Never share the workspace concurrently.
+
+    By default, the scan adapts the number of fully compensated tiles to
+    the gates. Pass full_compensation=True to compensate every tile.
     """
 
-    def __init__(self, heads: int, device: torch.device):
+    def __init__(self, heads: int, device: torch.device, *, full_compensation: bool = False):
         device = torch.device(device)
         if heads not in (8, 16, 32) or device.type != "cuda":
             raise NotImplementedError("requires 8, 16 or 32 local heads on SM90")
@@ -51,30 +56,38 @@ class RelayPrefill:
         self.device = device
         self.stream = torch.cuda.current_stream(device)
         self.heads = heads
-        self.cuts = torch.arange(0, _TILES + 1, _TILES_PER_SEGMENT, dtype=torch.int32, device=device)
-        self.order = torch.arange(_SEGMENTS, dtype=torch.int32, device=device)
+        self._full_compensation = full_compensation
+        segments = MAP_COUNT // heads
+        self.cuts = torch.arange(0, _TILES + 1, _TILES // segments, dtype=torch.int32, device=device)
+        self.order = torch.arange(segments, dtype=torch.int32, device=device)
         self.warmed = False
 
-        def buffer(width, dtype=torch.float16):
+        def buffer(width, dtype=torch.bfloat16):
             return torch.empty(_TOKENS * heads * width, device=device, dtype=dtype)
 
         self.work = _TileBuffers(
             q_decayed=buffer(_DIM),
             k_decayed=buffer(_DIM),
-            k_restored=buffer(_DIM),
-            decay=buffer(_DIM // _TILE, torch.float32),
+            # Two equal planes store the high part and residual for the scan.
+            k_restored=buffer(2 * _DIM),
+            # Append decay scores and a stable launch order.
+            decay=torch.empty(_TILES * heads * _DIM + 2 * MAP_COUNT, dtype=torch.float32, device=device),
             inverse=buffer(_TILE),
             local_qk=buffer(_TILE),
             beta=buffer(1, torch.float32),
-            value_peaks=torch.empty(heads * _TILES * _PEAKS_PER_TILE, device=device, dtype=torch.float32),
         )
+
+        if full_compensation:
+            # K1 skips the score kernel in this mode. A zero score always
+            # selects all tiles. The TMA stores only address the tile data.
+            self.work.decay[-2 * MAP_COUNT : -MAP_COUNT].zero_()
 
         def states(count):
             return torch.empty((count, heads, _DIM, _DIM), device=device, dtype=torch.float32)
 
-        self.bias = states(_SEGMENTS)
-        self.transition = states(_SEGMENTS)
-        self.entries = states(_SEGMENTS + 1)
+        self.bias = states(segments)
+        self.transition = states(segments)
+        self.entries = states(segments + 1)
 
     def _check(self, name, tensor, shape, dtype):
         if (
@@ -123,13 +136,14 @@ class RelayPrefill:
 
         work = self.work
         out = torch.empty_like(v)
-        launch_k1(q, k, g, A_log, dt_bias, beta.flatten(), _DIM**-0.5, lower_bound, *work, v)
+        launch_k1(
+            q, k, g, A_log, dt_bias, beta.flatten(), _DIM**-0.5, lower_bound, *work, full_compensation=self._full_compensation
+        )
 
-        # Each segment contributes one affine map S -> S @ transition + bias.
+        # The scan stores M transposed. The carry applies S -> S @ M + B.
         launch_pre_scan(
             v,
             work.beta,
-            work.value_peaks,
             work.k_decayed,
             work.k_restored,
             work.decay,
@@ -140,14 +154,13 @@ class RelayPrefill:
             total_tiles=_TILES,
             seg_order=self.order,
         )
-        carry(initial_state, self.transition, self.bias, self.entries)
+        carry(initial_state, self.transition, self.bias, self.entries, transposed=True)
 
         # K2 reads a different entry for each segment. The carry already owns
         # the terminal state. Copy it out so the next call cannot overwrite it.
         launch_k2(
             v,
             work.beta,
-            work.value_peaks,
             work.q_decayed,
             work.k_decayed,
             work.k_restored,
