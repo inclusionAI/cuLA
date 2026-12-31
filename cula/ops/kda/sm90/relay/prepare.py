@@ -35,6 +35,7 @@ from cutlass.cute.nvgpu.warpgroup import SmemLayoutAtomKind, make_smem_layout_at
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 
 from .._common import _stream_key, movm_t_b16
+from . import _PEAKS_PER_TILE
 
 CHUNK: int = 16
 D: int = 128
@@ -192,6 +193,8 @@ def relay_prepare_kernel(
     ws_inv: cute.Tensor,
     ws_mqk: cute.Tensor,
     ws_beta: cute.Tensor,
+    value_peaks: cute.Tensor,
+    v: cute.Tensor,
     tile_starts: cute.Tensor,
     tile_actual_lens: cute.Tensor,
     H: cutlass.Constexpr[int],
@@ -329,6 +332,25 @@ def relay_prepare_kernel(
         ws_beta[(head_idx * total_tiles + tile_idx) * CHUNK + tidx] = beta_value
 
     a_log_exp = cute.exp(cutlass.Float32(a_log[head_idx]), fastmath=True)
+
+    if tidx >= 128:
+        # Overlap the V reduction with the gate load. Read V in
+        # 16-byte vectors and save one peak per warp for the segment scale.
+        worker = tidx - 128
+        peak = cutlass.Float32(0.0)
+        vector = cute.make_rmem_tensor(cute.make_layout((8,)), cutlass.BFloat16)
+        vectors = cute.flat_divide(v, (1, 1, 8))
+        for part in cutlass.range_constexpr(2):
+            token = token_start + worker // 16 + part * 8
+            chunk = vectors[0, 0, None, token, head_idx, worker % 16]
+            cute.autovec_copy(chunk, vector)
+            # fmax(abs=True) uses XOR signs, so take the magnitude first.
+            for j in cutlass.range_constexpr(8):
+                peak = cute.arch.fmax(peak, cute.abs(cutlass.Float32(vector[j])))
+        peak = cute.arch.warp_reduction_max(peak)
+        if worker % 32 == 0:
+            value_peaks[ws_slot * _PEAKS_PER_TILE + worker // 32] = peak
+
     dt = cutlass.Float32(dt_bias[head_idx, tidx % 128])
     cute.arch.mbarrier_wait(sMbar_ptr, cutlass.Int32(0))
 
@@ -425,8 +447,8 @@ def relay_prepare_kernel(
             tile_idx_d: cutlass.Constexpr[int] = (m_blk // 8) * N_N + (n_blk // 64)
             row = m_blk + ((warp_id + group) % 8)
             col = n_blk + group * 8 + t_in_group * 2
-            for v in cutlass.range_constexpr(2):
-                vv: cutlass.Constexpr[int] = v
+            for slot in cutlass.range_constexpr(2):
+                vv: cutlass.Constexpr[int] = slot
                 gv = reg_g[tile_idx_d, vv]
                 qv = cutlass.Float32(reg_q[tile_idx_d, vv]) * sN[row, 0]
                 kv = cutlass.Float32(reg_k[tile_idx_d, vv]) * sN[row, 1]
@@ -587,6 +609,8 @@ def run_k1(
     ws_inv: cute.Tensor,
     ws_mqk: cute.Tensor,
     ws_beta: cute.Tensor,
+    value_peaks: cute.Tensor,
+    v: cute.Tensor,
     tile_starts: cute.Tensor,
     tile_actual_lens: cute.Tensor,
     H: cutlass.Constexpr[int],
@@ -658,6 +682,8 @@ def run_k1(
         ws_inv,
         ws_mqk,
         ws_beta,
+        value_peaks,
+        v,
         tile_starts,
         tile_actual_lens,
         H,
@@ -728,6 +754,8 @@ def _compile_k1(H, scale, gate_scale, is_varlen):
         ws_inv_fake,
         ws_mqk_fake,
         ws_beta_fake,
+        make_fake_compact_tensor(cutlass.Float32, (cute.sym_int(),), assumed_align=16),
+        make_fake_compact_tensor(cutlass.BFloat16, (sym_t, H, D), stride_order=(2, 1, 0), assumed_align=16),
         ts_fake,
         tal_fake,
         H,  # Constexpr -> baked
@@ -792,20 +820,23 @@ def launch_k1(
     ws_inv: torch.Tensor,
     ws_mqk: torch.Tensor,
     ws_beta: torch.Tensor,
+    value_peaks: torch.Tensor,
+    v: torch.Tensor,
     *,
     tile_starts: torch.Tensor | None = None,
     tile_actual_lens: torch.Tensor | None = None,
     total_tiles: int | None = None,
     is_varlen: bool = False,
 ) -> None:
-    """Fill the seven buffers shared by the segment scan and readout."""
+    """Fill the buffers shared by the segment scan and readout."""
     B, T, H, _ = q.shape
     T_total = B * T
-    if not is_varlen:
-        total_tiles = (B * T) // CHUNK
-        dummy = _get_dummy_int32(q.device)
-        tile_starts = dummy
-        tile_actual_lens = dummy
+    if is_varlen or T % CHUNK:
+        raise ValueError("value peak reduction requires complete dense tiles")
+    total_tiles = T_total // CHUNK
+    dummy = _get_dummy_int32(q.device)
+    tile_starts = dummy
+    tile_actual_lens = dummy
 
     device = q.device
     device_index = device.index if device.index is not None else 0
@@ -828,6 +859,8 @@ def launch_k1(
             ws_inv,
             ws_mqk,
             ws_beta,
+            value_peaks,
+            v.view(T_total, H, D),
             tile_starts,
             tile_actual_lens,
             total_tiles,

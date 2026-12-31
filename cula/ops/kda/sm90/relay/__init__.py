@@ -12,6 +12,7 @@ _TILE = 16
 _SEGMENTS = 8
 _TILES = _TOKENS // _TILE
 _TILES_PER_SEGMENT = _TILES // _SEGMENTS
+_PEAKS_PER_TILE = 4  # One partial maximum from each of four K1 warps.
 
 
 class _TileBuffers(NamedTuple):
@@ -24,6 +25,7 @@ class _TileBuffers(NamedTuple):
     inverse: torch.Tensor
     local_qk: torch.Tensor
     beta: torch.Tensor
+    value_peaks: torch.Tensor
 
 
 class RelayPrefill:
@@ -64,6 +66,7 @@ class RelayPrefill:
             inverse=buffer(_TILE),
             local_qk=buffer(_TILE),
             beta=buffer(1, torch.float32),
+            value_peaks=torch.empty(heads * _TILES * _PEAKS_PER_TILE, device=device, dtype=torch.float32),
         )
 
         def states(count):
@@ -120,12 +123,13 @@ class RelayPrefill:
 
         work = self.work
         out = torch.empty_like(v)
-        launch_k1(q, k, g, A_log, dt_bias, beta.flatten(), _DIM**-0.5, lower_bound, *work)
+        launch_k1(q, k, g, A_log, dt_bias, beta.flatten(), _DIM**-0.5, lower_bound, *work, v)
 
         # Each segment contributes one affine map S -> S @ transition + bias.
         launch_pre_scan(
             v,
             work.beta,
+            work.value_peaks,
             work.k_decayed,
             work.k_restored,
             work.decay,
@@ -143,6 +147,7 @@ class RelayPrefill:
         launch_k2(
             v,
             work.beta,
+            work.value_peaks,
             work.q_decayed,
             work.k_decayed,
             work.k_restored,

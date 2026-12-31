@@ -39,6 +39,7 @@ from .readout import (
     _get_current_custream,
     _get_dummy_int32,
     _make_out_kinter_one_stage,
+    segment_scale,
 )
 
 THREADS_PER_CTA = 160  # 4 MMA warps + 1 LOAD warp
@@ -59,6 +60,7 @@ def relay_prescan_kernel(
     tma_tensor_gt: cute.Tensor,
     tma_atom_beta: cute.CopyAtom,
     tma_tensor_beta: cute.Tensor,
+    value_peaks: cute.Tensor,
     ws_kd: cute.Tensor,
     ws_kr: cute.Tensor,
     H: cutlass.Constexpr[int],
@@ -237,6 +239,10 @@ def relay_prescan_kernel(
     t_tiles = seg_cu_tiles[seg_idx + 1] - tile_base
     TMA_BYTES: cutlass.Constexpr[int] = 3 * CHUNK * D * 2 + CHUNK * CHUNK * 2 + D * 4 + CHUNK * 4
 
+    shrink = cutlass.Float32(1.0)
+    expand = cutlass.Float32(1.0)
+    if kind == 0 and warp_idx < LOAD_WARP_IDX:
+        shrink, expand = segment_scale(value_peaks, head_idx * total_tiles + tile_base, tidx, cutlass.Float32(0.0))
     if warp_idx == LOAD_WARP_IDX:
         s_dyn_l = cutlass.Int32(0)
         phase_emp = cutlass.Int32(1)
@@ -318,7 +324,7 @@ def relay_prescan_kernel(
                     ii: cutlass.Constexpr[int] = i
                     sub_i: cutlass.Constexpr[int] = (ii % 4) // 2
                     sig = sig0 if sub_i == 0 else sig1
-                    rhs = cutlass.Float32(tCsV[ii])
+                    rhs = cutlass.Float32(tCsV[ii]) * shrink
                     diff = rhs - tCrU[ii]
                     tCrU_pre_f16[ii] = cutlass.Float16(diff * sig)
                 tCrU_pre_u32 = cute.recast_tensor(tCrU_pre_f16, dtype=cutlass.Int32)
@@ -404,7 +410,7 @@ def relay_prescan_kernel(
                     ii: cutlass.Constexpr[int] = i
                     sub_i: cutlass.Constexpr[int] = (ii % 4) // 2
                     sig = sig0 if sub_i == 0 else sig1
-                    rhs = cutlass.Float32(tCsV[ii])
+                    rhs = cutlass.Float32(tCsV[ii]) * shrink
                     diff = rhs - tCrU[ii]
                     tCrU_pre_f16[ii] = cutlass.Float16(diff * sig)
                 tCrU_pre_u32 = cute.recast_tensor(tCrU_pre_f16, dtype=cutlass.Int32)
@@ -615,7 +621,7 @@ def relay_prescan_kernel(
             for i in cutlass.range_constexpr(cute.size(tCrMAcc)):
                 ii: cutlass.Constexpr[int] = i
                 row, col = tCcM[ii]
-                b_state_g[state_base_f + cutlass.Int32(col * D + row)] = tCrMAcc[ii]
+                b_state_g[state_base_f + cutlass.Int32(col * D + row)] = tCrMAcc[ii] * expand
         else:
             for i in cutlass.range_constexpr(cute.size(tCrMAcc)):
                 ii: cutlass.Constexpr[int] = i
@@ -627,6 +633,7 @@ def relay_prescan_kernel(
 def run_pre_scan(
     v: cute.Tensor,
     beta: cute.Tensor,
+    value_peaks: cute.Tensor,
     ws_kd: cute.Tensor,
     ws_kr: cute.Tensor,
     ws_gt: cute.Tensor,
@@ -729,6 +736,7 @@ def run_pre_scan(
         tma_tensor_gt,
         tma_atom_beta,
         tma_tensor_beta,
+        value_peaks,
         ws_kd,
         ws_kr,
         H,
@@ -785,6 +793,7 @@ def _compile_pre_scan(H, v_is_varlen):
         run_pre_scan,
         v_fake,
         beta_fake,
+        make_fake_compact_tensor(cutlass.Float32, (cute.sym_int(),), assumed_align=16),
         ws_kd_fake,
         ws_kr_fake,
         ws_gt_fake,
@@ -817,6 +826,7 @@ def _get_compiled_pre_scan(device_index, H, v_is_varlen):
 def launch_pre_scan(
     v: torch.Tensor,
     beta: torch.Tensor,
+    value_peaks: torch.Tensor,
     ws_kd: torch.Tensor,
     ws_kr: torch.Tensor,
     ws_gt: torch.Tensor,
@@ -848,6 +858,7 @@ def launch_pre_scan(
         compiled_fn(
             _span(v),
             beta,
+            value_peaks,
             ws_kd,
             ws_kr,
             ws_gt,

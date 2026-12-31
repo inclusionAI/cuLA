@@ -35,6 +35,7 @@ from cutlass.cute.nvgpu.warpgroup import SmemLayoutAtomKind, make_smem_layout_at
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 
 from .._common import _stream_key, movm_t_b16
+from . import _PEAKS_PER_TILE, _TILES_PER_SEGMENT
 
 CHUNK: int = 16
 D: int = 128
@@ -61,6 +62,25 @@ LOAD_WARP_IDX = 4
 STORE_WARP_IDX = 5
 
 
+@cute.jit
+def segment_scale(value_peaks: cute.Tensor, first_tile, tidx, peak):
+    """Each warp owns independent value columns. Keep its largest input below 512."""
+    # All lanes in one MMA warp must use the same exponent. The scan
+    # starts from zero, while K2 also includes its incoming state fragment.
+    for i in cutlass.range_constexpr(_TILES_PER_SEGMENT * _PEAKS_PER_TILE // 32):
+        idx = first_tile * _PEAKS_PER_TILE + i * 32 + tidx % 32
+        peak = cute.arch.fmax(peak, value_peaks[idx])
+    peak = cute.arch.warp_reduction_max(peak)
+    # Drop the 23 mantissa bits and remove the FP32 exponent bias (127).
+    # Target exponent 8 to leave room for 1024 writes and a 128-wide
+    # state row. Smaller inputs stay at scale one, preserving weak writes.
+    exponent = cute.arch.fmax(peak, cutlass.Float32(256.0)).bitcast(cutlass.Int32) >> 23
+    shift = exponent - (127 + 8)
+    shrink = ((cutlass.Int32(127) - shift) << 23).bitcast(cutlass.Float32)
+    expand = ((cutlass.Int32(127) + shift) << 23).bitcast(cutlass.Float32)
+    return shrink, expand
+
+
 @cute.kernel
 def relay_readout_kernel(
     tma_atom_v: cute.CopyAtom,
@@ -85,6 +105,7 @@ def relay_readout_kernel(
     tma_tensor_gt: cute.Tensor,
     tma_atom_beta: cute.CopyAtom,
     tma_tensor_beta: cute.Tensor,
+    value_peaks: cute.Tensor,
     H: cutlass.Constexpr[int],
     total_tiles: cutlass.Int32,
     cu_seqlens_tiles: cute.Tensor,
@@ -287,7 +308,12 @@ def relay_readout_kernel(
     tLoc = thr_mma_state.partition_C(cute.make_identity_tensor((D, 128)))
     tKrA = thr_mma_state.make_fragment_A(thr_mma_state.partition_A(sKr_T_view_s0))
     tKrA_cv = smem_thr_copy_A_state.retile(tKrA)
+    shrink = cutlass.Float32(1.0)
+    expand = cutlass.Float32(1.0)
     if tidx < 128:
+        # Four independent reductions avoid a serial chain across 128 registers.
+        peaks = cute.make_rmem_tensor(cute.make_layout((4,)), cutlass.Float32)
+        peaks.fill(cutlass.Float32(0.0))
         for i in cutlass.range_constexpr(cute.size(tAcc)):
             ii: cutlass.Constexpr[int] = i
             row, col = tLoc[ii]
@@ -299,7 +325,14 @@ def relay_readout_kernel(
                 else:
                     z = initial_state_g[base_i + cutlass.Int32((v_base + col) * D + row)]
             tAcc[ii] = z
-    cute.arch.barrier()
+            peaks[ii % 4] = cute.arch.fmax(peaks[ii % 4], cute.abs(z))
+        peak = cute.arch.fmax(cute.arch.fmax(peaks[0], peaks[1]), cute.arch.fmax(peaks[2], peaks[3]))
+        first_tile = head_idx * total_tiles + cu_seqlens_tiles[seq_idx]
+        shrink, expand = segment_scale(value_peaks, first_tile, tidx, peak)
+        for i in cutlass.range_constexpr(cute.size(tAcc)):
+            tAcc[i] = tAcc[i] * shrink
+    # Only the owning warp reads tAcc. The load warp can prefetch the
+    # first tile while the compute warps finish scaling their fragments.
 
     tCrU_T = thr_mma.make_fragment_B(thr_mma.partition_B(sKr_T_ref))
     tCrState = cute.make_fragment_like(tCrU_T)
@@ -494,7 +527,7 @@ def relay_readout_kernel(
                 ii: cutlass.Constexpr[int] = i
                 sub_i: cutlass.Constexpr[int] = (ii % 4) // 2
                 sig = sig0 if sub_i == 0 else sig1
-                diff = cutlass.Float32(tCsV[ii]) - tCrU[ii]
+                diff = cutlass.Float32(tCsV[ii]) * shrink - tCrU[ii]
                 tCrU_pre_f16[ii] = cutlass.Float16(diff * sig)
             tCrU_pre_u32 = cute.recast_tensor(tCrU_pre_f16, dtype=cutlass.Int32)
             tCrU_T_u32 = cute.recast_tensor(tCrU_T, dtype=cutlass.Int32)
@@ -523,7 +556,7 @@ def relay_readout_kernel(
             sOut_s = sOut[(None, None, s_out)]
             tCrOut_bf16 = cute.make_fragment_like(tCrOut, cutlass.BFloat16)
             for i in cutlass.range_constexpr(cute.size(tCrOut)):
-                tCrOut_bf16[i] = cutlass.BFloat16(tCrOut[i])
+                tCrOut_bf16[i] = cutlass.BFloat16(tCrOut[i] * expand)
             cute.copy(
                 smem_tiled_store_C,
                 smem_thr_store_C.retile(tCrOut_bf16),
@@ -554,15 +587,16 @@ def relay_readout_kernel(
                 ii: cutlass.Constexpr[int] = i
                 row, col = tLoc[ii]
                 if state_transposed:
-                    final_state_g[state_base_f + cutlass.Int32(row * D + v_base + col)] = tAcc[ii]
+                    final_state_g[state_base_f + cutlass.Int32(row * D + v_base + col)] = tAcc[ii] * expand
                 else:
-                    final_state_g[state_base_f + cutlass.Int32((v_base + col) * D + row)] = tAcc[ii]
+                    final_state_g[state_base_f + cutlass.Int32((v_base + col) * D + row)] = tAcc[ii] * expand
 
 
 @cute.jit
 def run_k2(
     v: cute.Tensor,
     beta: cute.Tensor,
+    value_peaks: cute.Tensor,
     ws_qd: cute.Tensor,
     ws_kd: cute.Tensor,
     ws_kr: cute.Tensor,
@@ -687,6 +721,7 @@ def run_k2(
         tma_tensor_gt,
         tma_atom_beta,
         tma_tensor_beta,
+        value_peaks,
         H,
         total_tiles,
         cu_seqlens_tiles,
@@ -760,6 +795,7 @@ def _compile_k2(H, has_initial_state, has_final_state, state_transposed, v_is_va
         run_k2,
         v_fake,
         beta_fake,
+        make_fake_compact_tensor(cutlass.Float32, (cute.sym_int(),), assumed_align=16),
         ws_qd_fake,
         ws_kd_fake,
         ws_kr_fake,
@@ -867,6 +903,7 @@ def _get_fixed_cu_seqlens_tiles(B: int, t_tiles_per_seq: int, device: torch.devi
 def launch_k2(
     v: torch.Tensor,
     beta: torch.Tensor,
+    value_peaks: torch.Tensor,
     ws_qd: torch.Tensor,
     ws_kd: torch.Tensor,
     ws_kr: torch.Tensor,
@@ -944,6 +981,7 @@ def launch_k2(
         compiled_fn(
             _span(v),
             beta,
+            value_peaks,
             ws_qd,
             ws_kd,
             ws_kr,

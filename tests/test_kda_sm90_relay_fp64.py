@@ -113,3 +113,56 @@ def test_relay_slow_decay_64k_fp64(weak_write):
         state_error = _relative_l2(state, reference_state)
         assert out_error < 5e-3, (block, out_error)
         assert state_error < 3.5e-3, (block, state_error)
+
+
+@pytest.mark.kda_slow
+@torch.inference_mode()
+def test_relay_zero_readout_large_state():
+    """A finite entry of 2**16 used to become inf, followed by 0 * inf in K2."""
+    inputs = _inputs(8, seed=1821)
+    for tensor in inputs:
+        tensor.zero_()
+    inputs[-1].fill_(65536)
+    plan = RelayPrefill(8, inputs[0].device)
+    out, state = plan(*inputs, lower_bound=LOWER_BOUND)
+    expected, final = _reference(*inputs)
+    assert torch.equal(out, expected.bfloat16())
+    assert torch.equal(state, final.float())
+
+
+@pytest.mark.kda_slow
+@torch.inference_mode()
+def test_relay_large_values_graph_fp64():
+    """Recompute scales on replay, including negative writes and a nonzero handoff."""
+    with torch.cuda.stream(torch.cuda.Stream()):
+        inputs = _inputs(8, seed=1821)
+        q, k, v, g, beta, a_log, dt_bias, initial = inputs
+        plan = RelayPrefill(8, q.device)
+        plan(*inputs, lower_bound=LOWER_BOUND)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+            out, state = plan(*inputs, lower_bound=LOWER_BOUND)
+
+        # A large state alone exercises K2. A large V alone must also
+        # survive the scan before K2 reads the next segment's entry.
+        for case in ("entry", "write", "ordinary"):
+            if case == "entry":
+                initial.zero_()
+                initial[0, 0, -1, -1] = -(2**17)
+            elif case == "write":
+                for tensor in inputs:
+                    tensor.zero_()
+                # The last token of each segment writes a different head.
+                # Only one value lane is large, so a missed max is observable.
+                for head in range(8):
+                    t = (head + 1) * 1024 - 1
+                    k[0, t, head, 0] = 1
+                    v[0, t, head, 127 - head] = -(2**18)
+                    q[0, t : t + 2, head, 0] = 1
+            else:
+                for dst, src in zip(inputs, _inputs(8, seed=1911), strict=True):
+                    dst.copy_(src)
+            graph.replay()
+            expected, final = _reference(*inputs)
+            assert _relative_l2(out, expected) < 5e-3, case
+            assert _relative_l2(state, final) < 1.5e-3, case

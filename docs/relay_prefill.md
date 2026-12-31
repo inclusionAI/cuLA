@@ -55,6 +55,32 @@ other gate conventions.
    It keeps its state in FP32 across tiles. Matrix operands still use lower
    precision, so the returned state is an approximation to a serial recurrence.
 
+### Keeping FP16 operands in range
+
+K2 and the bias scan accumulate in FP32, but Tensor Core operands narrow to
+FP16. For example, an incoming state of 65536 used to become infinity before
+a multiply by a zero key. A large V could also overflow the scan residual.
+
+K1 records four partial maxima of |V| per tile while loading the gate.
+Each compute warp reduces the peaks of the 64 tiles in its segment. K2
+also includes the maximum absolute entry of its own state fragment. For
+a peak p below 512 the scale is one. Otherwise we divide by a power of two
+that brings p into [256, 512). We apply the same divisor to V and the
+incoming state. Both the residual and the update are linear in these two
+inputs for fixed K, decay and beta. The scan restores B to its original
+units before the carry. K2 restores its output before the BF16 store.
+M is independent of both inputs and needs no scaling.
+
+For a normalized key and a write strength in [0, 1], one exact token update
+increases the squared norm of a state row by at most the squared value for
+that row. With at most 128 initial entries and 1024 writes, bounding each
+scaled input by 512 leaves room for the state and residual in FP16.
+This estimate guides the choice of scale. It does not bound rounding error.
+Very small updates in a segment with large outliers can still underflow.
+The inputs, FP32 intermediates, BF16 carry operands and returned output
+must be representable in their respective formats. The scale is computed
+on device on every replay, without a host read or an extra kernel launch.
+
 ## Validation
 
 Existing serial/CP compatibility tests keep their own criteria. The separate
