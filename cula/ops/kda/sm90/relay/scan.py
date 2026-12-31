@@ -42,6 +42,7 @@ from cula.ops.kda.sm90.relay._common import (
     partition_raw_workspace,
     token_atom,
     transpose_bf16,
+    transpose_residual,
     value_layout,
     vector_atom,
 )
@@ -59,17 +60,6 @@ from cula.ops.kda.sm90.relay.plan import (
 THREADS_PER_CTA = 160  # 4 MMA warps + 1 LOAD warp
 LOAD_WARP_IDX = 4
 STAGES = 4
-
-
-@cute.jit
-def _transpose_residual(update, high, transposed):
-    """Recover the low BF16 part in the same MMA layout as the high part."""
-    low = cute.make_fragment_like(high)
-    for i in cutlass.range_constexpr(cute.size(low)):
-        low[i] = cutlass.BFloat16(update[i] - cutlass.Float32(high[i]))
-    result = cute.make_fragment_like(transposed)
-    transpose_bf16(low, result)
-    return result
 
 
 @cute.kernel
@@ -358,7 +348,7 @@ def relay_prescan_kernel(
                 with cute.arch.elect_one():
                     cute.arch.mbarrier_arrive(sMbarE_ptr + s_dyn)
                 if cutlass.const_expr(phase == 1):
-                    low_update = _transpose_residual(tCrU_post, tCrU_post_bf16, tCrU_T_post)
+                    low_update = transpose_residual(tCrU_post, tCrU_post_bf16, tCrU_T_post)
                     cute.gemm(tiled_mma_state, tCrMAcc, tCrKrA_m, low_update, tCrMAcc)
                 cute.gemm(tiled_mma_state, tCrMAcc, tCrKrA_m, tCrU_T_post, tCrMAcc)
 

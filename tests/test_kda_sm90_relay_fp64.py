@@ -389,3 +389,23 @@ def test_relay_partial_tile_extreme_state():
     v[:, 17].fill_(2**24)
     full, _ = plan(*x, lower_bound=LOWER_BOUND)
     assert torch.equal(full[:, :17], y)
+
+
+@pytest.mark.kda_fast
+@torch.inference_mode()
+def test_relay_strong_correction():
+    """Check the residual when a write almost cancels a large nonzero read."""
+    x = _inputs(8, seed=223)
+    for item in x:
+        item.zero_()
+    q, k, _, g, beta, _, _, state = x
+    state[0, 0, 0, 0] = torch.finfo(torch.float32).max
+    q[0, 0, 0, 0] = k[0, 0, 0, 0] = 1
+    beta[0, 0, 0] = 4
+    g.fill_(-10)
+    args = tuple(a[:, :17] for a in x[:5]) + x[5:]
+    y, s = RelayPrefill(8, q.device)(*args, lower_bound=LOWER_BOUND)
+    y64, s64 = _reference(*args)
+    assert torch.isfinite(y).all() and torch.isfinite(s).all()
+    torch.testing.assert_close(y[0, 0, 0, 0].double(), y64[0, 0, 0, 0], atol=0, rtol=0.01)
+    torch.testing.assert_close(s[0, 0, 0, 0].double(), s64[0, 0, 0, 0], atol=0, rtol=0.02)

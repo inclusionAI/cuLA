@@ -44,6 +44,7 @@ from cula.ops.kda.sm90.relay._common import (
     partition_raw_workspace,
     token_atom,
     transpose_bf16,
+    transpose_residual,
     value_layout,
     vector_atom,
 )
@@ -379,6 +380,10 @@ def relay_readout_kernel(
             # out += Mqk @ U_post
             cute.copy(smem_tiled_copy_A, smem_thr_copy_A.partition_S(sMqk_ref_s), tCrMqk_cv)
             cute.gemm(tiled_mma, tCrOut, tCrMqk, tCrU_T_post, tCrOut)
+            # Strong corrections nearly cancel the state read. Recover the
+            # rounded part of U for this product only. Keep the carry unchanged.
+            low = transpose_residual(tCrU_post, tCrU_post_bf16, tCrU_T_post)
+            cute.gemm(tiled_mma, tCrOut, tCrMqk, low, tCrOut)
 
             cute.arch.mbarrier_wait(sMbarSE_ptr + s_out, phase_se)
             sOut_s = sOut[(None, None, s_out)]

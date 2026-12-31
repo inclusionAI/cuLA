@@ -95,7 +95,7 @@ different recurrence partway through a request.
 | Local Gram L and triangular solve | BF16 dot with FP32 accumulation, then FP32 substitution | L in FP32, finished inverse in BF16 |
 | Local attention A and output O | FP32 accumulation | BF16 |
 | Prediction, subtraction from V and beta weighting | FP32 accumulation and subtraction | BF16 for the dot, FP32 diagonal correction |
-| Corrected write U | FP32 accumulation | BF16 with optional scan residual |
+| Corrected write U | FP32 accumulation | BF16 with a residual for the local readout and selected scan tiles |
 | B, M, initial state, tile states, entries and final state | FP32 | FP32, only MMA copies use BF16 |
 
 For each local Gram product, K1 also uses a BF16 copy of the difference
@@ -103,6 +103,13 @@ between the inverse-scaled key and its rounded value. This plane reuses
 the log-prefix scratch space and is never written to global memory.
 The two products share one FP32 accumulator. Highly correlated keys under
 strong updates can still amplify local rounding, even with both corrections.
+
+When a write nearly cancels the incoming state, rounding the write before
+the local readout can dominate the small difference. K2 splits that write
+into its BF16 value and the BF16 residual using the same routine as the
+scan. It adds the residual product to the FP32 output accumulator. This
+can change output bits. It does not change the write used to advance K2's
+state, the segment maps or the returned state.
 
 The input exponent to the inverse key scale cannot exceed 80 with the
 specified gate and tile size. The restored key uses the difference of

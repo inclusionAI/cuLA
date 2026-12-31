@@ -107,6 +107,17 @@ def transpose_bf16(src: cute.Tensor, dst: cute.Tensor):
 
 
 @cute.jit
+def transpose_residual(update, high, transposed):
+    """Recover the low BF16 part in the same MMA layout as the high part."""
+    low = cute.make_fragment_like(high)
+    for i in cutlass.range_constexpr(cute.size(low)):
+        low[i] = cutlass.BFloat16(update[i] - cutlass.Float32(high[i]))
+    result = cute.make_fragment_like(transposed)
+    transpose_bf16(low, result)
+    return result
+
+
+@cute.jit
 def state_operand(value: cutlass.Float32):
     """Round a finite state to BF16 without rounding its high word to infinity."""
     limit = cutlass.Float32(3.3895313892515355e38)
