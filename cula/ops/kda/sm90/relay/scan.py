@@ -1,7 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
-# RelayKDA modification for dense single-sequence inference on Hopper.
-# Adapted for RelayKDA. See NOTICE.md.
+# Modified for dense Relay prefill on SM90. See NOTICE.md.
 # Copyright 2025-2026 Ant Group Co., Ltd.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
@@ -25,27 +24,41 @@ compute M. The carry applies S @ M + B in VK order. Each CTA has four
 compute warps and one load warp.
 """
 
+from functools import lru_cache
+
 import cuda.bindings.driver as cuda_drv
 import cutlass
 import cutlass.cute as cute
-import cutlass.cute.nvgpu.cpasync as cpasync
 import torch
-from cutlass.cute.nvgpu import warp
+from cutlass.cute.nvgpu import cpasync, warp
 from cutlass.cute.nvgpu.warpgroup import SmemLayoutAtomKind, make_smem_layout_atom
-from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
+from cutlass.cute.runtime import make_fake_stream
 
-from .._common import movm_t_b16
-from . import MAP_COUNT, MIN_LOG_DECAY, TAIL_TILES
-from .readout import (
+from cula.ops.kda.sm90.relay._common import (
+    current_stream,
+    flat_tensor,
+    load_and_decay_state,
+    matrix_atom,
+    partition_raw_workspace,
+    token_atom,
+    transpose_bf16,
+    value_layout,
+    vector_atom,
+)
+from cula.ops.kda.sm90.relay.plan import (
     CHUNK,
+    MAP_COUNT,
+    MIN_LOG_DECAY,
+    TAIL_TILES,
+    TOTAL_TILES,
     D,
-    _get_current_custream,
-    _get_dummy_int32,
-    _make_out_kinter_one_stage,
+    _TileBuffers,
+    tiles_per_segment,
 )
 
 THREADS_PER_CTA = 160  # 4 MMA warps + 1 LOAD warp
 LOAD_WARP_IDX = 4
+STAGES = 4
 
 
 @cute.jit
@@ -55,10 +68,7 @@ def _transpose_residual(update, high, transposed):
     for i in cutlass.range_constexpr(cute.size(low)):
         low[i] = cutlass.BFloat16(update[i] - cutlass.Float32(high[i]))
     result = cute.make_fragment_like(transposed)
-    source = cute.recast_tensor(low, dtype=cutlass.Int32)
-    dest = cute.recast_tensor(result, dtype=cutlass.Int32)
-    for i in cutlass.range_constexpr(cute.size(source)):
-        dest[i] = movm_t_b16(cutlass.Int32(source[i]))
+    transpose_bf16(low, result)
     return result
 
 
@@ -76,32 +86,24 @@ def relay_prescan_kernel(
     tma_tensor_gt: cute.Tensor,
     tma_atom_beta: cute.CopyAtom,
     tma_tensor_beta: cute.Tensor,
-    ws_kd: cute.Tensor,
-    ws_kr: cute.Tensor,
     decay: cute.Tensor,
     H: cutlass.Constexpr[int],
-    total_tiles: cutlass.Int32,
-    T_total: cutlass.Int32,
-    seg_cu_tiles: cute.Tensor,
-    seg_order: cute.Tensor,  # dense segment count, task order comes from K1
+    t_tiles: cutlass.Int32,  # Uniform loop bound supplied at launch.
     b_state_g: cute.Tensor,  # flat fp32 [S*H*D*D] gmem, bhvk
     m_state_g: cute.Tensor,  # FP32 transition
-    v_tile_starts: cute.Tensor,
-    v_tile_actual_lens: cute.Tensor,
-    v_is_varlen: cutlass.Constexpr[bool],
 ):
-    # Schedule both halves of each map together, longest scans first.
+    # Adjacent CTAs compute B and M for one (segment, head), longest scans first.
+    # Warp 4 feeds four MMA warps. Only the B block loads V.
     # The physical order has no effect on the index written to global memory.
     block, _, _ = cute.arch.block_idx()
     kind = block % 2
-    slot = cutlass.Int32(decay[total_tiles * H * D + MAP_COUNT + block // 2])
+    slot = cutlass.Int32(decay[TOTAL_TILES * H * D + MAP_COUNT + block // 2])
     seg_idx = slot // H
     head_idx = slot % H
     tidx, _, _ = cute.arch.thread_idx()
 
     smem = cutlass.utils.SmemAllocator()
 
-    STAGES: cutlass.Constexpr[int] = 4
     cc_stage_layout = cute.make_layout((CHUNK, CHUNK, STAGES), stride=(CHUNK, 1, CHUNK * CHUNK))
     v_kinter_atom = make_smem_layout_atom(SmemLayoutAtomKind.K_INTER, cutlass.BFloat16)
     v_stage_layout = cute.tile_to_shape(v_kinter_atom, (CHUNK, D, STAGES), order=(0, 1, 2))
@@ -149,16 +151,6 @@ def relay_prescan_kernel(
     sKD_raw = cute.make_tensor(sKd.iterator, raw_qk_stage_layout)
     sLow_raw = cute.make_tensor(sLow.iterator, raw_qk_stage_layout)
     sKR_raw = cute.make_tensor(sKr.iterator, raw_qk_stage_layout)
-
-    def partition_raw_workspace(atom, tensor, smem_tensor):
-        g_tile = cute.local_tile(tensor, (CHUNK, D), (None, None, None))
-        return cpasync.tma_partition(
-            atom,
-            0,
-            cute.make_layout(1),
-            cute.group_modes(smem_tensor, 0, 2),
-            cute.group_modes(g_tile, 0, 2),
-        )
 
     tKDs, tKDg = partition_raw_workspace(tma_atom_kd, tma_tensor_kd, sKD_raw)
     tLowS, tLowG = partition_raw_workspace(tma_atom_kr, tma_tensor_kr, sLow_raw)
@@ -262,45 +254,30 @@ def relay_prescan_kernel(
     tCrU_post_bf16 = cute.make_fragment_like(tCrU_post, cutlass.BFloat16)
     tCrU_pre_bf16 = cute.make_fragment_like(tCrU, cutlass.BFloat16)
 
-    tile_base = seg_cu_tiles[seg_idx]
-    t_tiles = seg_cu_tiles[seg_idx + 1] - tile_base
+    tile_base = seg_idx * t_tiles
     TMA_BYTES: cutlass.Constexpr[int] = 4 * CHUNK * D * 2 + CHUNK * CHUNK * 2 + D * 4 + CHUNK * 4
 
-    strength = decay[total_tiles * H * D + seg_idx * H + head_idx]
+    strength = decay[TOTAL_TILES * H * D + slot]
     # Both CTAs use the same split. The load warp transfers the low key
     # plane only when the MMA warps will consume it.
     first_compensated = t_tiles - cutlass.Int32(TAIL_TILES) if strength > cutlass.Float32(MIN_LOG_DECAY) else cutlass.Int32(0)
     if warp_idx == LOAD_WARP_IDX:
         s_dyn_l = cutlass.Int32(0)
         phase_emp = cutlass.Int32(1)
-        if cutlass.const_expr(v_is_varlen):
-            seq_v_start = v_tile_starts[tile_base]
-            tma_tensor_v_seq = cute.domain_offset((seq_v_start, 0, 0), tma_tensor_v)
-            gSrc_v_seq = cute.local_tile(tma_tensor_v_seq, (CHUNK, D), (None, None, None))
-            tVs_seq, tVg_seq = cpasync.tma_partition(
-                tma_atom_v,
-                0,
-                cute.make_layout(1),
-                cute.group_modes(sV, 0, 2),
-                cute.group_modes(gSrc_v_seq, 0, 2),
-            )
         for t in cutlass.range(t_tiles, unroll=1):
             cute.arch.mbarrier_wait(sMbarE_ptr + s_dyn_l, phase_emp)
             tg_l = tile_base + t
-            wt_l = head_idx * total_tiles + tg_l
+            wt_l = head_idx * TOTAL_TILES + tg_l
             bar_l = sMbar_ptr + s_dyn_l
             skipped = cutlass.Int32(0) if t >= first_compensated else cutlass.Int32(1)
             expected = cutlass.Int32(TMA_BYTES) - (kind + skipped) * cutlass.Int32(CHUNK * D * 2)
             with cute.arch.elect_one():
                 cute.arch.mbarrier_arrive_and_expect_tx(bar_l, expected)
             if kind == 0:
-                if cutlass.const_expr(v_is_varlen):
-                    cute.copy(tma_atom_v, tVg_seq[(None, t, 0, head_idx)], tVs_seq[(None, s_dyn_l)], tma_bar_ptr=bar_l)
-                else:
-                    cute.copy(tma_atom_v, tVg[(None, tg_l, 0, head_idx)], tVs[(None, s_dyn_l)], tma_bar_ptr=bar_l)
+                cute.copy(tma_atom_v, tVg[(None, tg_l, 0, head_idx)], tVs[(None, s_dyn_l)], tma_bar_ptr=bar_l)
             cute.copy(tma_atom_kd, tKDg[(None, 0, 0, wt_l)], tKDs[(None, s_dyn_l)], tma_bar_ptr=bar_l)
             if t >= first_compensated:
-                cute.copy(tma_atom_kr, tLowG[(None, 0, 0, wt_l + total_tiles * H)], tLowS[(None, s_dyn_l)], tma_bar_ptr=bar_l)
+                cute.copy(tma_atom_kr, tLowG[(None, 0, 0, wt_l + TOTAL_TILES * H)], tLowS[(None, s_dyn_l)], tma_bar_ptr=bar_l)
             cute.copy(tma_atom_kr, tKRg[(None, 0, 0, wt_l)], tKRs[(None, s_dyn_l)], tma_bar_ptr=bar_l)
             cute.copy(tma_atom_inv, tIg[(None, 0, 0, wt_l)], tIs[(None, s_dyn_l)], tma_bar_ptr=bar_l)
             cute.copy(tma_atom_gt, tGTg[(None, 0, 0, wt_l)], tGTs[(None, s_dyn_l)], tma_bar_ptr=bar_l)
@@ -330,39 +307,18 @@ def relay_prescan_kernel(
 
                 cute.arch.mbarrier_wait(sMbar_ptr + s_dyn, phase_full)
 
-                if cutlass.const_expr(v_is_varlen):
-                    actual_len = v_tile_actual_lens[tile_base + t]
-                    if actual_len < cutlass.Int32(CHUNK):
-                        if tidx < D:
-                            col_v_tail = tidx
-                            for r in cutlass.range_constexpr(CHUNK):
-                                if actual_len <= cutlass.Int32(r):
-                                    sV_s[r, col_v_tail] = cutlass.BFloat16(0.0)
-                        cute.arch.barrier(barrier_id=1, number_of_threads=128)
-
                 sKr_T_s = sKr_T_view[(None, None, s_dyn)]
 
                 # sigmoid(beta) * (v - u_pre)
                 lane_in_warp = tidx % 32
-                Rrow0 = lane_in_warp // 4
-                Rrow1 = Rrow0 + 8
-                b0 = cutlass.Float32(sBeta_s[Rrow0])
-                b1 = cutlass.Float32(sBeta_s[Rrow1])
-                sig0 = b0
-                sig1 = b1
+                beta_row = lane_in_warp // 4
+                beta_row_next = beta_row + 8
+                sig0 = cutlass.Float32(sBeta_s[beta_row])
+                sig1 = cutlass.Float32(sBeta_s[beta_row_next])
                 tCrU.fill(0.0)
                 for k in cutlass.range_constexpr(D // 16):
                     sKd_k = sKd_tile[None, None, 0, k]
-                    # 4 fragments per thread, each has two 8x8 subtiles.
-                    state_bf16 = cute.make_fragment_like(tCrU, cutlass.BFloat16)
-                    for ui in cutlass.range_constexpr(16):
-                        rid: cutlass.Constexpr[int] = (ui // 4) * 32 + k * 4 + (ui % 4)
-                        state_bf16[ui] = cutlass.BFloat16(tCrMAcc[rid])
-                        tCrMAcc[rid] = tCrMAcc[rid] * sGt_s[tCcM[rid][0]]
-                    rk_words = cute.recast_tensor(state_bf16, dtype=cutlass.Int32)
-                    rk_b = cute.recast_tensor(tCrState, dtype=cutlass.Int32)
-                    for wi in cutlass.range_constexpr(8):
-                        rk_b[wi] = movm_t_b16(cutlass.Int32(rk_words[wi]))
+                    load_and_decay_state(tCrMAcc, tCcM, sGt_s, tCrU, tCrState, k)
                     cute.copy(smem_tiled_copy_A, smem_thr_copy_A.partition_S(sKd_k), tCrKd_cv)
                     cute.gemm(tiled_mma, tCrU, tCrKd, tCrState, tCrU)
                 tCsV = thr_mma.partition_C(sV_s)
@@ -376,11 +332,7 @@ def relay_prescan_kernel(
                     diff = rhs - tCrU[ii]
                     tCrU_pre_bf16[ii] = cutlass.BFloat16(diff * sig)
                     tCrU_post[ii] = diff * sig - cutlass.Float32(tCrU_pre_bf16[ii])
-                tCrU_pre_u32 = cute.recast_tensor(tCrU_pre_bf16, dtype=cutlass.Int32)
-                tCrU_T_u32 = cute.recast_tensor(tCrU_T, dtype=cutlass.Int32)
-                for i in cutlass.range_constexpr(cute.size(tCrU_pre_u32)):
-                    ii: cutlass.Constexpr[int] = i
-                    tCrU_T_u32[ii] = movm_t_b16(cutlass.Int32(tCrU_pre_u32[ii]))
+                transpose_bf16(tCrU_pre_bf16, tCrU_T)
 
                 # U_post = INV @ U_pre
                 cute.copy(smem_tiled_copy_A, smem_thr_copy_A.partition_S(sINV_ref_s), tCrInv_cv)
@@ -388,11 +340,7 @@ def relay_prescan_kernel(
                 for i in cutlass.range_constexpr(cute.size(tCrU_post)):
                     ii: cutlass.Constexpr[int] = i
                     tCrU_post_bf16[ii] = cutlass.BFloat16(tCrU_post[ii])
-                tCrU_post_u32 = cute.recast_tensor(tCrU_post_bf16, dtype=cutlass.Int32)
-                tCrU_T_post_u32 = cute.recast_tensor(tCrU_T_post, dtype=cutlass.Int32)
-                for i in cutlass.range_constexpr(cute.size(tCrU_post_u32)):
-                    ii: cutlass.Constexpr[int] = i
-                    tCrU_T_post_u32[ii] = movm_t_b16(cutlass.Int32(tCrU_post_u32[ii]))
+                transpose_bf16(tCrU_post_bf16, tCrU_T_post)
 
                 if cutlass.const_expr(phase == 1):
                     cute.copy(smem_tiled_copy_A_state, smem_thr_copy_A_state.partition_S(sLow_T[(None, None, s_dyn)]), low_cv)
@@ -440,88 +388,26 @@ def run_pre_scan(
     ws_kr: cute.Tensor,
     ws_gt: cute.Tensor,
     ws_inv: cute.Tensor,
-    seg_cu_tiles: cute.Tensor,
-    seg_order: cute.Tensor,
     b_state_g: cute.Tensor,  # flat fp32 [S*H*D*D]
     m_state_g: cute.Tensor,  # FP32 transition
-    v_tile_starts: cute.Tensor,
-    v_tile_actual_lens: cute.Tensor,
     H: cutlass.Constexpr[int],
-    total_tiles: cutlass.Int32,
-    T_total: cutlass.Int32,
-    v_is_varlen: cutlass.Constexpr[bool],
-    S: cutlass.Int32,
+    t_tiles: cutlass.Int32,  # Uniform loop bound supplied at launch.
     stream: cuda_drv.CUstream,
 ):
-    cc_smem = cute.make_layout((CHUNK, CHUNK), stride=(CHUNK, 1))
-    kinter_smem = _make_out_kinter_one_stage()
-    raw_qk_smem = cute.make_layout((CHUNK, D), stride=(D, 1))
+    load = cpasync.CopyBulkTensorTileG2SOp()
+    tma_atom_v, tma_tensor_v = token_atom(v, load, H, value_layout())
+    tma_atom_kd, tma_tensor_kd = matrix_atom(ws_kd, load, H, D)
+    tma_atom_kr, tma_tensor_kr = matrix_atom(ws_kr, load, H, D, planes=2)
+    tma_atom_inv, tma_tensor_inv = matrix_atom(ws_inv, load, H, CHUNK)
+    tma_atom_gt, tma_tensor_gt = vector_atom(ws_gt, H, D, D)
+    tma_atom_beta, tma_tensor_beta = vector_atom(beta, H, CHUNK, 64)
 
-    def make_thd_atom(t, op):
-        view = cute.make_tensor(
-            t.iterator,
-            cute.make_layout((T_total, D, H), stride=((H * 128), 1, D)),
-        )
-        return cpasync.make_tiled_tma_atom(op, view, kinter_smem, (CHUNK, D))
-
-    def make_ws_cc_atom(t):
-        view = cute.make_tensor(
-            t.iterator,
-            cute.make_layout((CHUNK, CHUNK, total_tiles * H), stride=(CHUNK, 1, CHUNK * CHUNK)),
-        )
-        return cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), view, cc_smem, (CHUNK, CHUNK))
-
-    def make_raw_ws_qk_atom(t, planes):
-        view = cute.make_tensor(
-            t.iterator,
-            cute.make_layout((CHUNK, D, total_tiles * H * planes), stride=(D, 1, CHUNK * D)),
-        )
-        return cpasync.make_tiled_tma_atom(cpasync.CopyBulkTensorTileG2SOp(), view, raw_qk_smem, (CHUNK, D))
-
-    tma_atom_v, tma_tensor_v = make_thd_atom(v, cpasync.CopyBulkTensorTileG2SOp())
-    tma_atom_kd, tma_tensor_kd = make_raw_ws_qk_atom(ws_kd, 1)
-    tma_atom_kr, tma_tensor_kr = make_raw_ws_qk_atom(ws_kr, 2)
-    tma_atom_inv, tma_tensor_inv = make_ws_cc_atom(ws_inv)
-
-    gt_smem = cute.make_layout((D, 1), stride=(1, D))
-    beta_smem = cute.make_layout((CHUNK, 1), stride=(1, 64))
-
-    def make_gt_atom(t):
-        view = cute.make_tensor(
-            t.iterator,
-            cute.make_layout((D, 1, total_tiles * H), stride=(1, D, D)),
-        )
-        return cpasync.make_tiled_tma_atom(
-            cpasync.CopyBulkTensorTileG2SOp(),
-            view,
-            gt_smem,
-            (D, 1),
-        )
-
-    def make_beta_atom(t):
-        view = cute.make_tensor(
-            t.iterator,
-            cute.make_layout((CHUNK, 1, total_tiles * H), stride=(1, CHUNK, CHUNK)),
-        )
-        return cpasync.make_tiled_tma_atom(
-            cpasync.CopyBulkTensorTileG2SOp(),
-            view,
-            beta_smem,
-            (CHUNK, 1),
-        )
-
-    tma_atom_gt, tma_tensor_gt = make_gt_atom(ws_gt)
-    tma_atom_beta, tma_tensor_beta = make_beta_atom(beta)
-
-    STAGES_LOCAL = 4
     smem_bytes = (
-        0
-        + STAGES_LOCAL * 4 * (CHUNK * D * 2)  # V, decayed key and both restored key planes.
-        + STAGES_LOCAL * (CHUNK * CHUNK * 2)
-        + STAGES_LOCAL * (D * 4)
-        + STAGES_LOCAL * (64 * 4)
-        + STAGES_LOCAL * 8
-        + STAGES_LOCAL * 8
+        STAGES * 4 * (CHUNK * D * 2)  # V, decayed key and both restored key planes.
+        + STAGES * (CHUNK * CHUNK * 2)
+        + STAGES * (D * 4)
+        + STAGES * (64 * 4)
+        + STAGES * 2 * 8  # Full and empty mbarriers.
         + 2048
     )
 
@@ -538,19 +424,11 @@ def run_pre_scan(
         tma_tensor_gt,
         tma_atom_beta,
         tma_tensor_beta,
-        ws_kd,
-        ws_kr,
         ws_gt,
         H,
-        total_tiles,
-        T_total,
-        seg_cu_tiles,
-        seg_order,
+        t_tiles,
         b_state_g,
         m_state_g,
-        v_tile_starts,
-        v_tile_actual_lens,
-        v_is_varlen,
     ).launch(
         grid=(2 * MAP_COUNT, 1, 1),
         block=[THREADS_PER_CTA, 1, 1],
@@ -560,121 +438,40 @@ def run_pre_scan(
     )
 
 
-# Compile cache keyed on CONFIG ONLY — total_tiles/T_total/S are dynamic
-# cutlass.Int32, so one compiled kernel serves every batch shape.
-_prescan_kernel_cache: dict = {}
-
-
-def _compile_pre_scan(H, v_is_varlen):
-
-    sym_bt = cute.sym_int()  # beta/ws_beta (total_tiles*CHUNK*H)
-    sym_qk = cute.sym_int()  # ws_kd/kr (total_tiles*H*CHUNK*D)
-    sym_gt = cute.sym_int()  # ws_gt    (total_tiles*H*D)
-    sym_cc = cute.sym_int()  # ws_inv   (total_tiles*H*CHUNK*CHUNK)
-    sym_seg = cute.sym_int()  # seg_cu_tiles (S+1)
-    sym_so = cute.sym_int()  # seg_order (S) — own sym: length differs from seg_cu_tiles
-    sym_st = cute.sym_int()  # b_flat / m_flat (S*H*D*D)
-    sym_vs = cute.sym_int()  # v_tile_starts
-    sym_va = cute.sym_int()  # v_tile_actual_lens
-
-    v_fake = make_fake_compact_tensor(cutlass.BFloat16, (cute.sym_int(),), assumed_align=16)
-    beta_fake = make_fake_compact_tensor(cutlass.Float32, (sym_bt,), assumed_align=16)
-    ws_kd_fake = make_fake_compact_tensor(cutlass.BFloat16, (sym_qk,), assumed_align=16)
-    ws_kr_fake = make_fake_compact_tensor(cutlass.BFloat16, (cute.sym_int(),), assumed_align=16)
-    ws_gt_fake = make_fake_compact_tensor(cutlass.Float32, (sym_gt,), assumed_align=16)
-    ws_inv_fake = make_fake_compact_tensor(cutlass.BFloat16, (sym_cc,), assumed_align=16)
-    seg_fake = make_fake_compact_tensor(cutlass.Int32, (sym_seg,), assumed_align=4)
-    so_fake = make_fake_compact_tensor(cutlass.Int32, (sym_so,), assumed_align=4)
-    b_fake = make_fake_compact_tensor(cutlass.Float32, (sym_st,), assumed_align=16)
-    m_fake = make_fake_compact_tensor(cutlass.Float32, (sym_st,), assumed_align=16)
-    vts_fake = make_fake_compact_tensor(cutlass.Int32, (sym_vs,), assumed_align=4)
-    vtal_fake = make_fake_compact_tensor(cutlass.Int32, (sym_va,), assumed_align=4)
-    stream_fake = make_fake_stream()
-
+@lru_cache(maxsize=32)
+def _compile_pre_scan(device_index, heads):
+    bf16, fp32 = cutlass.BFloat16, cutlass.Float32
     return cute.compile(
         run_pre_scan,
-        v_fake,
-        beta_fake,
-        ws_kd_fake,
-        ws_kr_fake,
-        ws_gt_fake,
-        ws_inv_fake,
-        seg_fake,
-        so_fake,
-        b_fake,
-        m_fake,
-        vts_fake,
-        vtal_fake,
-        H,  # Constexpr -> baked
-        cutlass.Int32(1),  # total_tiles -> runtime (placeholder)
-        cutlass.Int32(1),  # T_total -> runtime
-        v_is_varlen,  # Constexpr
-        cutlass.Int32(1),  # S -> runtime
-        stream_fake,
+        flat_tensor(bf16),  # v
+        flat_tensor(fp32),  # beta
+        flat_tensor(bf16),  # decayed k
+        flat_tensor(bf16),  # restored k and residual
+        flat_tensor(fp32),  # decay, scores and scan order
+        flat_tensor(bf16),  # inverse
+        flat_tensor(fp32),  # bias
+        flat_tensor(fp32),  # transposed transition
+        heads,
+        cutlass.Int32(1),  # Runtime t_tiles placeholder for the FFI signature.
+        make_fake_stream(),
         options="--enable-tvm-ffi",
     )
 
 
-def _get_compiled_pre_scan(device_index, H, v_is_varlen):
-    key = (device_index, H, v_is_varlen)
-    cached = _prescan_kernel_cache.get(key)
-    if cached is None:
-        cached = _compile_pre_scan(H, v_is_varlen)
-        _prescan_kernel_cache[key] = cached
-    return cached
-
-
-def launch_pre_scan(
-    v: torch.Tensor,
-    beta: torch.Tensor,
-    ws_kd: torch.Tensor,
-    ws_kr: torch.Tensor,
-    ws_gt: torch.Tensor,
-    ws_inv: torch.Tensor,
-    b_state: torch.Tensor,  # [S, H, D, D] fp32, written (bhvk)
-    m_state: torch.Tensor,  # [S, H, D, D] FP32, transposed
-    seg_cu_tiles: torch.Tensor,  # int32 [S+1], global tile prefix sum
-    *,
-    total_tiles: int,
-    seg_order: torch.Tensor,  # int32 launch list
-    v_tile_starts: torch.Tensor | None = None,  # per-tile packed offset (native varlen)
-    v_tile_actual_lens: torch.Tensor | None = None,  # per-tile valid rows (partial-tile mask)
-) -> None:
-    """Compute the FP32 bias and transposed FP32 transition for each segment."""
-    B, T, H, K = v.shape
-    T_total = B * T
-    v_is_varlen = v_tile_starts is not None
-    if v_is_varlen or ws_gt.numel() != total_tiles * H * D + 2 * MAP_COUNT or seg_order.numel() * H != MAP_COUNT:
-        raise ValueError("expected the dense Relay segment schedule and scores")
-    if m_state.shape != b_state.shape or m_state.dtype != torch.float32 or not m_state.is_contiguous():
-        raise ValueError("expected a contiguous FP32 transition matrix")
-    v_tile_starts = v_tile_actual_lens = _get_dummy_int32(v.device)
-    device = v.device
-    device_index = device.index if device.index is not None else 0
-    with torch.cuda.device(device):
-        compiled_fn = _get_compiled_pre_scan(device_index, H, v_is_varlen)
-        stream = _get_current_custream(device)
-        # TMA descriptors are (re)built inside run_pre_scan from the dynamic Int32
-        # dims every launch, so one compiled kernel serves all shapes.
-        compiled_fn(
-            _span(v),
-            beta,
-            ws_kd,
-            ws_kr,
-            ws_gt,
-            ws_inv,
-            seg_cu_tiles,
-            seg_order,
-            b_state.reshape(-1),
-            m_state.reshape(-1),
-            v_tile_starts,
-            v_tile_actual_lens,
-            total_tiles,
-            T_total,
-            seg_order.numel(),
-            stream,
-        )
-
-
-def _span(t):
-    return t.as_strided(((t.size(1) - 1) * t.stride(1) + t.numel() // t.size(1),), (1,))
+def launch_pre_scan(v: torch.Tensor, work: _TileBuffers, bias: torch.Tensor, transition: torch.Tensor) -> None:
+    """Compute both FP32 maps using the launch order stored by K1."""
+    # Pass one uniform loop bound. K1 already placed the launch order beside the decay scores.
+    heads = v.size(2)
+    compiled = _compile_pre_scan(v.device.index, heads)
+    compiled(
+        v.view(-1),
+        work.beta,
+        work.k_decayed,
+        work.k_restored,
+        work.decay,
+        work.inverse,
+        bias.view(-1),
+        transition.view(-1),
+        tiles_per_segment(heads),
+        current_stream(v.device),
+    )

@@ -26,6 +26,7 @@ def test_relay_prefill(heads):
     torch.manual_seed(317)
     with torch.cuda.stream(torch.cuda.Stream()):
         plan = RelayPrefill(heads, torch.device("cuda"))
+        assert plan.segments == 128 // heads
         q, k, v, g = [torch.randn((1, 8192, heads, 128), device="cuda", dtype=torch.bfloat16) for _ in range(4)]
         beta = torch.randn(q.shape[:-1], device="cuda", dtype=torch.bfloat16)
         log = torch.linspace(-0.4, 0.4, heads, device="cuda")
@@ -78,6 +79,19 @@ def test_relay_prefill(heads):
             state.copy_(result[1])
         for old, ref in zip(first, saved):
             assert torch.equal(old, ref)
+
+
+def test_relay_carry_validation():
+    from cula.ops.kda.sm90.relay.carry import carry
+
+    state = torch.zeros((1, 8, 128, 128), device="cuda")
+    entries = state.new_empty((2, 8, 128, 128))
+    with pytest.raises(TypeError, match="FP32"):
+        carry(state, state.bfloat16(), state, entries)
+    with pytest.raises(ValueError, match="map"):
+        carry(state, state[:0], state[:0], entries)
+    with pytest.raises(ValueError, match="contiguous"):
+        carry(state, state.mT, state, entries)
 
 
 @pytest.mark.parametrize("heads", [8, 16, 32])

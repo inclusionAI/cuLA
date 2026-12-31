@@ -224,7 +224,7 @@ def test_relay_score_switch(heads):
     for got, expected in zip(original, reference, strict=True):
         assert torch.equal(got, expected)
 
-    end = TOKENS // adaptive.order.numel()
+    end = TOKENS // adaptive.segments
     # Make the first 64 tokens strong for both runs. Changing only the
     # final 64 tokens must switch the decision without changing the prefix.
     gate[:, :64].fill_(-3)
