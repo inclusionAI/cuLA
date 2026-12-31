@@ -9,12 +9,14 @@ Public entry points for KDA. For full examples (varlen, intracard CP, per-backen
 | `chunk_kda` | Chunked KDA with autograd and optional context parallelism (SM80: training orchestration, no CP) | SM80/SM90/SM100/SM103 | Forward + backward |
 | `chunk_kda_fwd_intra` | Atomic intra + W/U composition from cumulative gates | SM100 (Blackwell) | Forward primitives |
 | `flashkda_prefill` | KDA prefill (CuTeDSL K1+K2, intracard-CP capable) | SM90 (Hopper) | Forward only |
-| `kda_prefill` | Public FlashKDA prefill entry point | SM90/SM100 | Forward only |
+| `kda_prefill` | Public FlashKDA prefill entry point (GVA on SM80/SM90/SM100) | SM80/SM90/SM100 | Forward only |
 | `kda_decode` | Single-token decode | SM100 | Forward |
 | `fused_sigmoid_gating_delta_rule_update` | Decode state update | SM100 | Forward |
 
 `chunk_kda_fwd_intra` and `flashkda_prefill` each call owned CuTeDSL implementations.
 `kda_prefill` calls FlashKDA directly; there is no C++/CUDA extension fallback.
+Grouped-value attention (GVA: `HV >= H`, `HV % H == 0`) is supported on SM80,
+SM90 and SM100; GVA uses the serial prefill path and forced intracard CP raises.
 
 ## Prefill example
 

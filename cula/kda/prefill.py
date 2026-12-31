@@ -44,8 +44,9 @@ def kda_prefill(
 
     This forward-only API supports SM80, SM90 and SM100. It has no native-extension
     fallback: unsupported inputs are rejected by FlashKDA with a concrete
-    validation error. On SM90 and SM100, grouped-value attention is supported
-    when the value-head count is a positive multiple of the Q/K-head count.
+    validation error. Grouped-value attention is supported on all supported
+    prefill backends when the value-head count is a positive multiple of the
+    Q/K-head count.
     """
     tensors = (q, k, v, g, beta)
     if any(not isinstance(t, torch.Tensor) for t in tensors):
