@@ -293,6 +293,9 @@ def cula_kda_prefill(
             through its final replay, or wrap each capture in
             ``cula.ops.kda.sm90.fwd.varlen_graph_resources(graph)`` when sharing
             the tensor across graphs. Keep boundaries unchanged. Default: `None`.
+            SM90 graphs captured on the same stream may share writable scratch.
+            Serialize their replays with each other and with eager work using that
+            scratch, even when replaying on different streams.
         chunk_indices (torch.IntTensor):
             Accepted for API compatibility; unused by CuTeDSL.
         use_intracard_cp (Literal["auto"] | bool):

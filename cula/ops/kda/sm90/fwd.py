@@ -210,6 +210,9 @@ def varlen_graph_resources(graph: torch.cuda.CUDAGraph):
     Keep the graph alive until its last replay has completed. Without this
     scope, use a separate cu_seqlens tensor per graph and release it with
     that graph. A view with its own Python lifetime is sufficient.
+    SM90 graphs captured on the same stream may share writable scratch.
+    Serialize their replays with each other and with eager work using that
+    scratch, even when replaying on different streams.
     """
     token = _CAPTURE_OWNER.set(graph)
     try:
@@ -462,6 +465,9 @@ def flash_kda_fwd(
     _problem: _PrefillProblem | None = None,
 ) -> None:
     """FlashKDA fwd. ``out`` and ``final_state`` are written in-place.
+    SM90 graphs captured on the same stream may share writable scratch.
+    Serialize their replays with each other and with eager work using that
+    scratch, even when replaying on different streams.
 
     Args:
         q, k: [B, T, H, D] bf16.
@@ -484,29 +490,33 @@ def flash_kda_fwd(
             varlen_graph_resources(graph) when sharing cu_seqlens.
         state_transposed: False -> [N,HV,V,K] (default), True -> [N,HV,K,V].
     """
-    if _problem is None:
-        problem = _validate_inputs(q, k, v, g, beta, A_log, dt_bias, initial_state, final_state, cu_seqlens, cu_seqlens_cpu)
-        _validate_launch_options(v, out, lower_bound, use_gate_in_kernel)
-    else:
-        problem = _problem
+    # Capture status is queried on the current device, including during validation.
+    with torch.cuda.device_of(q):
+        if _problem is None:
+            problem = _validate_inputs(
+                q, k, v, g, beta, A_log, dt_bias, initial_state, final_state, cu_seqlens, cu_seqlens_cpu
+            )
+            _validate_launch_options(v, out, lower_bound, use_gate_in_kernel)
+        else:
+            problem = _problem
 
-    _dispatch_cute(
-        q,
-        k,
-        v,
-        g,
-        beta,
-        scale,
-        out,
-        A_log,
-        dt_bias,
-        lower_bound,
-        initial_state,
-        final_state,
-        cu_seqlens,
-        problem,
-        state_transposed=state_transposed,
-    )
+        _dispatch_cute(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale,
+            out,
+            A_log,
+            dt_bias,
+            lower_bound,
+            initial_state,
+            final_state,
+            cu_seqlens,
+            problem,
+            state_transposed=state_transposed,
+        )
 
 
 def _dispatch_cute(

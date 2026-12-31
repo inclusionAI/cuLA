@@ -87,9 +87,19 @@ def test_sm90_varlen_inference_cpu_mirror_caches_by_values_and_tracks_mutation()
 
 @pytest.mark.skipif(not _is_sm90(), reason="SM90 KDA prefill requires Hopper GPU")
 @pytest.mark.parametrize(
-    "use_cp,cu_vals", [(False, [0, 10, 32]), (False, [0, 128, 256]), (True, [0, 2049, 4096]), ("direct", [0, 2049, 4096])]
+    "use_cp,cu_vals,switch_device",
+    [
+        (False, [0, 10, 32], False),
+        (False, [0, 128, 256], False),
+        (True, [0, 2049, 4096], False),
+        ("direct", [0, 2049, 4096], False),
+        pytest.param(False, [0, 128, 256], True, id="switched-serial"),
+        pytest.param("direct", [0, 2049, 4096], True, id="switched-cp"),
+    ],
 )
-def test_sm90_varlen_inference_cuda_graph_capture_with_cpu_mirror(use_cp, cu_vals):
+def test_sm90_varlen_inference_cuda_graph_capture_with_cpu_mirror(use_cp, cu_vals, switch_device):
+    if switch_device and torch.cuda.device_count() < 2:
+        pytest.skip("Nested device switch requires a second CUDA device")
     from cula.ops.kda.sm90 import k2
     from cula.ops.kda.sm90.cp import merge
 
@@ -110,10 +120,12 @@ def test_sm90_varlen_inference_cuda_graph_capture_with_cpu_mirror(use_cp, cu_val
         final_state_graph = torch.empty(2, 2, 128, 128, dtype=torch.float32, device="cuda")
 
         def run(out, state, cu_gpu):
-            if use_cp == "direct":
+            if use_cp == "direct" or switch_device:
                 from cula.ops.kda.sm90.cp import intracard_prefill
 
-                intracard_prefill(
+                launch = intracard_prefill if use_cp else sm90_fwd.flash_kda_fwd
+                options = {"s_split": 4} if use_cp else {}
+                launch(
                     q,
                     k,
                     v,
@@ -127,7 +139,7 @@ def test_sm90_varlen_inference_cuda_graph_capture_with_cpu_mirror(use_cp, cu_val
                     final_state=state,
                     cu_seqlens=cu_gpu,
                     cu_seqlens_cpu=cu_cpu,
-                    s_split=4,
+                    **options,
                 )
                 return out, state
             return cula_kda_prefill(
@@ -159,8 +171,14 @@ def test_sm90_varlen_inference_cuda_graph_capture_with_cpu_mirror(use_cp, cu_val
         graph = torch.cuda.CUDAGraph()
         scoped = use_cp or cu_vals[-1] == 256
         scope = sm90_fwd.varlen_graph_resources(graph) if scoped else nullcontext()
+        other = (q.device.index + 1) % torch.cuda.device_count()
+        if switch_device:
+            torch.cuda.current_stream(other)  # Initialize before capture.
         with scope, torch.cuda.graph(graph, stream=capture_stream):
-            out_captured, state_captured = run(out_graph, final_state_graph, cu_gpu)
+            with torch.cuda.device(other) if switch_device else nullcontext():
+                out_captured, state_captured = run(out_graph, final_state_graph, cu_gpu)
+                if switch_device:
+                    assert torch.cuda.current_device() == other
             captured_meta = sm90_fwd._get_or_build_varlen_metadata(cu_gpu, cu_seqlens_cpu=cu_cpu)
 
         assert captured_meta is warmed_meta

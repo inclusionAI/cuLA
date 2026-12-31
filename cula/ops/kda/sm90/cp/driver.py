@@ -145,23 +145,47 @@ def intracard_prefill(
     warm up on the capture stream and keep a distinct CUDA cu_seqlens view
     per graph until the last replay completes. To share the tensor, wrap
     each capture in cula.ops.kda.sm90.fwd.varlen_graph_resources(graph).
+    SM90 graphs captured on the same stream may share writable scratch.
+    Serialize their replays with each other and with eager work using that
+    scratch, even when replaying on different streams.
     """
-    problem = _validate_inputs(q, k, v, g, beta, A_log, dt_bias, initial_state, final_state, cu_seqlens, cu_seqlens_cpu)
-    _validate_launch_options(v, out, lower_bound, True)
-    if problem.H != problem.HV:
-        raise NotImplementedError("SM90 KDA GVA prefill does not support intracard context parallelism")
-    seq_tiles = _seq_tiles_from_problem(problem)
-    H = q.shape[2]
-    if s_split is not None:
-        plan = plan_manual(seq_tiles, s_split)
-    elif allow_fallback:
-        plan = plan_auto(seq_tiles, H, get_device_sm_count(q.device))
-    else:
-        plan = split_balanced(seq_tiles, H, get_device_sm_count(q.device))
-    if plan.trivial:
-        if not allow_fallback:
-            raise NotSplittableError("SM90 intracard CP cannot split this shape.")
-        flash_kda_fwd(
+    # Capture status is queried on the current device, including during validation.
+    with torch.cuda.device_of(q):
+        problem = _validate_inputs(q, k, v, g, beta, A_log, dt_bias, initial_state, final_state, cu_seqlens, cu_seqlens_cpu)
+        _validate_launch_options(v, out, lower_bound, True)
+        if problem.H != problem.HV:
+            raise NotImplementedError("SM90 KDA GVA prefill does not support intracard context parallelism")
+        seq_tiles = _seq_tiles_from_problem(problem)
+        H = q.shape[2]
+        if s_split is not None:
+            plan = plan_manual(seq_tiles, s_split)
+        elif allow_fallback:
+            plan = plan_auto(seq_tiles, H, get_device_sm_count(q.device))
+        else:
+            plan = split_balanced(seq_tiles, H, get_device_sm_count(q.device))
+        if plan.trivial:
+            if not allow_fallback:
+                raise NotSplittableError("SM90 intracard CP cannot split this shape.")
+            flash_kda_fwd(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                scale=scale,
+                out=out,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                lower_bound=lower_bound,
+                initial_state=initial_state,
+                final_state=final_state,
+                cu_seqlens=cu_seqlens,
+                state_transposed=state_transposed,
+                _problem=problem,
+            )
+            return
+        _run_cp(
+            plan,
             q,
             k,
             v,
@@ -172,31 +196,12 @@ def intracard_prefill(
             A_log=A_log,
             dt_bias=dt_bias,
             lower_bound=lower_bound,
+            _problem=problem,
             initial_state=initial_state,
             final_state=final_state,
             cu_seqlens=cu_seqlens,
             state_transposed=state_transposed,
-            _problem=problem,
         )
-        return
-    _run_cp(
-        plan,
-        q,
-        k,
-        v,
-        g,
-        beta,
-        scale=scale,
-        out=out,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        lower_bound=lower_bound,
-        _problem=problem,
-        initial_state=initial_state,
-        final_state=final_state,
-        cu_seqlens=cu_seqlens,
-        state_transposed=state_transposed,
-    )
 
 
 # Dense partial-tile support — pad to CHUNK multiple, run aligned CP, strip back.
