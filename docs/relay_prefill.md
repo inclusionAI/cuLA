@@ -1,13 +1,14 @@
 # Experimental Relay prefill on SM90
 
-`RelayPrefill` runs a dense 8192-token request with FP32 state accumulation.
-It is an explicit entry point. Importing or using it leaves the standard
-FlashKDA API and its automatic intracard CP policy unchanged.
+`kda_prefill` accepts an optional `relay_plan` for dense inference with FP32
+state accumulation. Without a plan, FlashKDA keeps its usual dispatch and
+automatic intracard CP policy.
 
 ## Calling the plan
 
-Use one plan per active CUDA stream and warm it up before graph capture.
-In eager mode, each call returns tensors with their own storage. To continue
+Use one plan per active CUDA stream. Warm up each window and tail shape
+before graph capture. In eager mode the returned tensors have their own
+storage unless you supply output buffers. To continue
 a sequence, pass the returned state to the next call on the same stream.
 CUDA Graph replays reuse the captured buffers. Keep the plan and inputs
 alive, copy the returned state into the captured state input before continuing,
@@ -16,39 +17,64 @@ and clone outputs you need to retain across replays.
 ```python
 import torch
 
+from cula.kda import kda_prefill
 from cula.ops.kda.sm90.relay import RelayPrefill
 
 with torch.inference_mode():
     heads = q.shape[2]
     plan = RelayPrefill(heads, q.device)
-    state = torch.zeros((1, heads, 128, 128), device=q.device, dtype=torch.float32)
-    out, state = plan(q, k, v, g, beta, A_log, dt_bias, state, lower_bound=-5.0)
+    out, state = kda_prefill(
+        q, k, v, g, beta,
+        A_log=A_log, dt_bias=dt_bias,
+        use_beta_sigmoid_in_kernel=True,
+        output_final_state=True,
+        relay_plan=plan,
+    )
 ```
+
+Here `beta` contains logits. For probabilities leave
+`use_beta_sigmoid_in_kernel` at its default of `False`. Both conventions use
+the standard FlashKDA conversion. The public API accepts BF16 or FP32 beta,
+flat or two-dimensional `dt_bias`, and an optional FP32 `initial_state`.
+Omit the state for a fresh sequence. Caller-provided `out` and `final_state`
+must have storage separate from all inputs, the workspace and each other.
+
+For any positive T the public entry runs windows of at most 8192 tokens
+and passes the FP32 state to the next window. Each window writes directly
+to its slice of the output. A final partial tile uses zero keys and values
+and zero log decay in its unused rows. The scan fully compensates any
+incomplete segment. This avoids a change of precision at the tail.
+
+The low-level call `plan(q, k, v, g, beta, A_log, dt_bias, initial_state,
+lower_bound=-5.0)` accepts one window, requires an explicit initial state
+and uses the raw input types below.
 
 | Argument | Shape | Type |
 | --- | --- | --- |
-| q, k, v, raw g | (1, 8192, H, 128) | BF16 |
-| raw beta | (1, 8192, H) | BF16 |
+| q, k, v, raw g | (1, T, H, 128) | BF16 |
+| raw beta | (1, T, H) | BF16 |
 | A_log | (H,) | FP32 |
 | dt_bias | (H, 128) | FP32 |
 | initial state and returned state | (1, H, 128, 128) in V,K order | FP32 |
-| output | (1, 8192, H, 128) | BF16 |
+| output | (1, T, H, 128) | BF16 |
 
 H is 8, 16 or 32. All tensors must be contiguous, aligned to 16 bytes,
 on the active SM90 device and free of gradient tracking. The plan normalizes
 Q/K internally, uses a scale of `128**-0.5` and requires the safe gate with
-lower bound −5. Pass an explicit zero state for a fresh sequence. Use the
-standard API for other shapes, packed sequences, grouped value heads or
-other gate conventions.
+lower bound −5. Omit the plan for packed sequences, grouped value heads,
+other shapes and other gate settings. An explicit plan rejects unsupported
+configurations, including forced CP settings. It never switches to a
+different recurrence partway through a request.
 
 ## Computation
 
-1. K1 normalizes Q and K in FP32, then computes the decay factors. A
-   single BF16 copy of each decayed operand serves both the local products
-   and the recurrence. The local Gram matrix and the whole 16-by-16
+1. K1 normalizes Q and K in FP32, then computes the decay factors.
+   Both paths use the same 16-token Gram products and causal masks.
+   Relay also supplies an inverse-key residual to that routine.
+   The local Gram matrix and the whole 16-by-16
    triangular solve stay in FP32. Only the finished inverse goes to BF16.
-2. The request has 16, 8 or 4 segments for 8, 16 or 32 heads respectively.
-   K1 sorts the 128 (segment, head) pairs by the amount of compensation
+2. A full window has 16, 8 or 4 segments for 8, 16 or 32 heads respectively.
+   K1 sorts the active (segment, head) pairs by the amount of compensation
    needed. The two blocks for a map have adjacent indices in the grid.
    Only the bias block reads V. The two blocks write B and transposed M
    in FP32 at their original indices.
@@ -84,6 +110,13 @@ two log prefixes directly, avoiding a tiny-times-large intermediate.
 The scan and K2 form the subtraction in FP32 before rounding the write.
 No FP16 operand is used. The CuTe atom named MmaF16BF16Op is instantiated
 with BF16 inputs and an FP32 accumulator.
+
+The largest finite FP32 inputs can round to infinity in BF16. The carry
+bounds the high part of a state operand before taking its residual from
+the original FP32 value. The scan and readout use a paired saturating
+BF16 conversion for the matrix operands. The running state stays FP32.
+This prevents a spurious zero-times-infinity when the entry is finite.
+Products, sums and returned values must still fit their respective types.
 
 ### Why an outlier cannot rescale an earlier write
 
@@ -143,6 +176,9 @@ The reference uses KV layout internally, updates its own state, and checks each
 are regression budgets for the included synthetic distributions. Highly
 correlated keys can exceed them. The prefix checks require exact equality
 of all earlier outputs when only later inputs change.
+Splitting a request at a different segment boundary can change reduction
+order. Compare such continuations against the recurrence, without assuming
+that the suffix and the final state are bitwise identical across splits.
 
 ```bash
 python -m pytest -q -m cula_full tests/test_kda_sm90_relay.py tests/test_kda_sm90_relay_fp64.py

@@ -47,7 +47,7 @@ from cula.ops.kda.sm90.relay._common import (
     value_layout,
     vector_atom,
 )
-from cula.ops.kda.sm90.relay.plan import CHUNK, MAP_COUNT, TOKENS, TOTAL_TILES, D, _TileBuffers, tiles_per_segment
+from cula.ops.kda.sm90.relay.plan import CHUNK, TOTAL_TILES, D, _TileBuffers, tiles_per_segment
 
 THREADS_PER_CTA = 192  # 128 compute (4 MMA warps) + 32 load + 32 store
 LOAD_WARP_IDX = 4
@@ -78,6 +78,7 @@ def relay_readout_kernel(
     tma_tensor_beta: cute.Tensor,
     H: cutlass.Constexpr[int],
     entries: cute.Tensor,  # [segment, head, value, key] in FP32
+    live_tiles: cutlass.Int32,
 ):
     # One CTA per (segment, head). Warps 0-3 update the state in registers.
     # Warp 4 feeds the input stages. Warp 5 drains the output stages.
@@ -279,6 +280,8 @@ def relay_readout_kernel(
 
     t_tiles = cutlass.Int32(tiles_per_segment(H))
     tile_base = seg_idx * t_tiles
+    remaining = live_tiles - tile_base
+    t_tiles = remaining if remaining < t_tiles else t_tiles
     TMA_BYTES: cutlass.Constexpr[int] = 4 * CHUNK * D * 2 + 2 * CHUNK * CHUNK * 2 + D * 4 + CHUNK * 4
 
     if warp_idx == LOAD_WARP_IDX:
@@ -342,7 +345,7 @@ def relay_readout_kernel(
             for k in cutlass.range_constexpr(D // 16):
                 sKd_k = sKd_tile[None, None, 0, k]
                 sQd_k = sQd_tile[None, None, 0, k]
-                load_and_decay_state(tAcc, tLoc, sGt_s, tCrU, tCrState, k)
+                load_and_decay_state(tAcc, tLoc, sGt_s, tCrState, k)
                 cute.copy(smem_tiled_copy_A, smem_thr_copy_A.partition_S(sKd_k), tCrKd_cv)
                 cute.copy(smem_tiled_copy_A, smem_thr_copy_A.partition_S(sQd_k), tCrQd_cv)
                 cute.gemm(tiled_mma, tCrU, tCrKd, tCrState, tCrU)
@@ -445,6 +448,7 @@ def run_k2(
         + 2048
     )
 
+    tiles = cute.ceil_div(out.shape[0], CHUNK)
     relay_readout_kernel(
         tma_atom_v,
         tma_tensor_v,
@@ -466,8 +470,9 @@ def run_k2(
         tma_tensor_beta,
         H,
         entries,
+        tiles,
     ).launch(
-        grid=(MAP_COUNT // H, H, 1),
+        grid=(cute.ceil_div(tiles, tiles_per_segment(H)), H, 1),
         block=[THREADS_PER_CTA, 1, 1],
         smem=smem_bytes,
         stream=stream,
@@ -477,7 +482,7 @@ def run_k2(
 @lru_cache(maxsize=32)
 def _compile_k2(device_index, heads):
     bf16, fp32 = cutlass.BFloat16, cutlass.Float32
-    out = make_fake_compact_tensor(bf16, (TOKENS, heads, D), stride_order=(2, 1, 0), assumed_align=16)
+    out = make_fake_compact_tensor(bf16, (cute.sym_int(), heads, D), stride_order=(2, 1, 0), assumed_align=16)
     return cute.compile(
         run_k2,
         flat_tensor(bf16),  # v
@@ -509,7 +514,7 @@ def launch_k2(v: torch.Tensor, work: _TileBuffers, entries: torch.Tensor, out: t
         work.decay,
         work.inverse,
         work.local_qk,
-        out.view(TOKENS, heads, D),
+        out.view(-1, heads, D),
         entries.view(-1),
         current_stream(v.device),
     )

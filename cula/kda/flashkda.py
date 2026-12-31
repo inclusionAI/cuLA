@@ -300,6 +300,9 @@ def cula_kda_prefill(
         out (Optional[torch.Tensor]):
             Preallocated output buffer, bf16, same shape as ``v``, written in
             place (also returned). ``None`` allocates per call. Default: `None`.
+        relay_plan (Optional[RelayPrefill]):
+            Opt in to dense SM90 prefill with FP32 state accumulation.
+            Supply one plan per stream. Its last window may be shorter than 8192.
         final_state (Optional[torch.Tensor]):
             Preallocated final-state buffer, fp32, shape `[N, HV, V, K]`,
             written in place (also returned). Requires
@@ -326,6 +329,7 @@ def cula_kda_prefill(
     A_log = kwargs.pop("A_log", None)
     dt_bias = kwargs.pop("dt_bias", None)
     cu_seqlens_cpu = kwargs.pop("cu_seqlens_cpu", None)
+    relay_plan = kwargs.pop("relay_plan", None)
     use_intracard_cp = CPMode.parse(use_intracard_cp)
     if kwargs:
         raise TypeError(f"cula_kda_prefill got unexpected keyword arguments: {set(kwargs)}")
@@ -352,6 +356,23 @@ def cula_kda_prefill(
 
     if scale is None:
         scale = k.shape[-1] ** -0.5
+    if relay_plan is not None:
+        from cula.ops.kda.sm90.relay import RelayPrefill
+        from cula.ops.kda.sm90.relay.plan import GATE_LOWER_BOUND, SCALE
+
+        if not isinstance(relay_plan, RelayPrefill):
+            raise TypeError("relay_plan must be a RelayPrefill instance")
+        if cu_seqlens is not None or cu_seqlens_cpu is not None or chunk_indices is not None:
+            raise NotImplementedError("Relay requires dense input without packed metadata")
+        if use_intracard_cp not in (None, CPMode.AUTO):
+            raise NotImplementedError("Relay manages its own segmentation")
+        if lower_bound != GATE_LOWER_BOUND or scale != SCALE:
+            raise NotImplementedError("Relay requires the default scale and a gate lower bound of -5")
+        if beta.requires_grad:
+            raise ValueError("Relay requires inference inputs")
+        logits = _cast_beta_bf16(beta) if use_beta_sigmoid_in_kernel else _beta_logits_bf16(beta)
+        return relay_plan._prefill(q, k, v, g, logits, A_log, dt_bias, initial_state, output_final_state, out, final_state)
+
     fwd_args = (
         q,
         k,

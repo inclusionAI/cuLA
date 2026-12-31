@@ -31,6 +31,7 @@ from cutlass.cute.nvgpu.warpgroup import SmemLayoutAtomKind, make_smem_layout_at
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 
 from cula.ops.kda.sm90._common import _stream_key, movm_t_b16
+from cula.ops.kda.sm90._k1_gram import k1_gram_16x128
 
 CHUNK: int = 16
 D: int = 128
@@ -445,101 +446,7 @@ def k1_kernel(
         ws_gt[gt_base + cutlass.Int64(tidx)] = s_g_total[tidx]
     cute.arch.barrier()
 
-    # All 5 TMA stores must come from one thread (cp.async.bulk groups are per-thread).
-
-    mma_atom_mask_mma = warp.MmaF16BF16Op(cutlass.BFloat16, cutlass.Float32, (16, 8, 16))
-    tiled_mma_mask_mma = cute.make_tiled_mma(
-        mma_atom_mask_mma,
-        atom_layout_mnk=(1, 1, 1),
-        permutation_mnk=(16, 16, 16),
-    )
-    warp_lane = tidx % 32
-    thr_mma_mask_mma = tiled_mma_mask_mma.get_slice(warp_lane)
-
-    copy_atom_AB_mask_mma = cute.make_copy_atom(
-        warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4),
-        cutlass.BFloat16,
-    )
-    smem_tiled_copy_A_mask_mma = cute.make_tiled_copy_A(copy_atom_AB_mask_mma, tiled_mma_mask_mma)
-    smem_tiled_copy_B_mask_mma = cute.make_tiled_copy_B(copy_atom_AB_mask_mma, tiled_mma_mask_mma)
-    smem_thr_copy_A_mask_mma = smem_tiled_copy_A_mask_mma.get_slice(warp_lane)
-    smem_thr_copy_B_mask_mma = smem_tiled_copy_B_mask_mma.get_slice(warp_lane)
-
-    copy_atom_stsm_mask_mma = cute.make_copy_atom(
-        warp.StMatrix8x8x16bOp(transpose=False, num_matrices=2),
-        cutlass.BFloat16,
-    )
-    smem_tiled_store_mask_mma = cute.make_tiled_copy_C_atom(copy_atom_stsm_mask_mma, tiled_mma_mask_mma)
-    smem_thr_store_mask_mma = smem_tiled_store_mask_mma.get_slice(warp_lane)
-
-    sB_tile = cute.flat_divide(s_k_inv, (CHUNK, 16))  # ((16,16), 1, D//16)
-    sB_ref = sB_tile[None, None, 0, 0]
-
-    if warp_idx == 0:
-        sA_tile_l = cute.flat_divide(s_k_decayed, (CHUNK, 16))
-        sA_ref_l = sA_tile_l[None, None, 0, 0]
-        tCrA_l = thr_mma_mask_mma.make_fragment_A(thr_mma_mask_mma.partition_A(sA_ref_l))
-        tCrB_l = thr_mma_mask_mma.make_fragment_B(thr_mma_mask_mma.partition_B(sB_ref))
-        tCrC_l = thr_mma_mask_mma.make_fragment_C(tiled_mma_mask_mma.partition_shape_C((CHUNK, CHUNK)))
-        tCrA_l_cv = smem_thr_copy_A_mask_mma.retile(tCrA_l)
-        tCrB_l_cv = smem_thr_copy_B_mask_mma.retile(tCrB_l)
-
-        tCrC_l.fill(0.0)
-        for k_blk in cutlass.range_constexpr(D // 16):
-            sA_k = sA_tile_l[None, None, 0, k_blk]
-            sB_k = sB_tile[None, None, 0, k_blk]
-            cute.copy(smem_tiled_copy_A_mask_mma, smem_thr_copy_A_mask_mma.partition_S(sA_k), tCrA_l_cv)
-            cute.copy(smem_tiled_copy_B_mask_mma, smem_thr_copy_B_mask_mma.partition_S(sB_k), tCrB_l_cv)
-            cute.gemm(tiled_mma_mask_mma, tCrC_l, tCrA_l, tCrB_l, tCrC_l)
-
-        # L mask fold: factor = float(m > n) * sigmoid(beta[m]).
-        coord_Cl = cute.make_identity_tensor((CHUNK, CHUNK))
-        tCcC_l = thr_mma_mask_mma.partition_C(coord_Cl)
-        for ii in cutlass.range_constexpr(cute.size(tCrC_l)):
-            crd = tCcC_l[ii]
-            m = crd[0]
-            n = crd[1]
-            keep = cutlass.Float32(1.0) if m > n else cutlass.Float32(0.0)
-            tCrC_l[ii] = tCrC_l[ii] * keep * sBetaSig[m]
-
-        for ii in cutlass.range_constexpr(cute.size(tCrC_l)):
-            crd = tCcC_l[ii]
-            sL_fp32[crd[0], crd[1]] = tCrC_l[ii]
-    elif warp_idx == 1:
-        sA_tile_m = cute.flat_divide(s_q_decayed, (CHUNK, 16))
-        sA_ref_m = sA_tile_m[None, None, 0, 0]
-        tCrA_m = thr_mma_mask_mma.make_fragment_A(thr_mma_mask_mma.partition_A(sA_ref_m))
-        tCrB_m = thr_mma_mask_mma.make_fragment_B(thr_mma_mask_mma.partition_B(sB_ref))
-        tCrC_m = thr_mma_mask_mma.make_fragment_C(tiled_mma_mask_mma.partition_shape_C((CHUNK, CHUNK)))
-        tCrA_m_cv = smem_thr_copy_A_mask_mma.retile(tCrA_m)
-        tCrB_m_cv = smem_thr_copy_B_mask_mma.retile(tCrB_m)
-
-        tCrC_m.fill(0.0)
-        for k_blk in cutlass.range_constexpr(D // 16):
-            sA_k = sA_tile_m[None, None, 0, k_blk]
-            sB_k = sB_tile[None, None, 0, k_blk]
-            cute.copy(smem_tiled_copy_A_mask_mma, smem_thr_copy_A_mask_mma.partition_S(sA_k), tCrA_m_cv)
-            cute.copy(smem_tiled_copy_B_mask_mma, smem_thr_copy_B_mask_mma.partition_S(sB_k), tCrB_m_cv)
-            cute.gemm(tiled_mma_mask_mma, tCrC_m, tCrA_m, tCrB_m, tCrC_m)
-
-        # Mqk mask fold: factor = float(m >= n).
-        coord_Cm = cute.make_identity_tensor((CHUNK, CHUNK))
-        tCcC_m = thr_mma_mask_mma.partition_C(coord_Cm)
-        for ii in cutlass.range_constexpr(cute.size(tCrC_m)):
-            crd = tCcC_m[ii]
-            m = crd[0]
-            n = crd[1]
-            keep = cutlass.Float32(1.0) if m >= n else cutlass.Float32(0.0)
-            tCrC_m[ii] = tCrC_m[ii] * keep
-
-        tCrC_m_bf16 = cute.make_fragment_like(tCrC_m, cutlass.BFloat16)
-        for ii in cutlass.range_constexpr(cute.size(tCrC_m)):
-            tCrC_m_bf16[ii] = cutlass.BFloat16(tCrC_m[ii])
-        cute.copy(
-            smem_tiled_store_mask_mma,
-            smem_thr_store_mask_mma.retile(tCrC_m_bf16),
-            smem_thr_store_mask_mma.partition_D(sMqk_bf16),
-        )
+    k1_gram_16x128(tidx, warp_idx, s_k_decayed, s_q_decayed, s_k_inv, sBetaSig, sL_fp32, sMqk_bf16)
     cute.arch.barrier()
 
     if warp_idx == 0:
@@ -548,6 +455,7 @@ def k1_kernel(
     cute.arch.fence_view_async_shared()
     cute.arch.barrier()
 
+    # All 5 TMA stores must come from one thread (cp.async.bulk groups are per-thread).
     # Preserve the physical K_INTER byte image for qd/kd/kr; inv/mqk remain
     # layout-aware tensor TMA stores. This raw-workspace transport idea comes
     # from Flash-Flash-KDA: https://github.com/Itssshikhar/Flash-Flash-KDA

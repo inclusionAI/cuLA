@@ -33,10 +33,11 @@ import cuda.bindings.driver as cuda_drv
 import cutlass
 import cutlass.cute as cute
 import torch
-from cutlass.cute.nvgpu import cpasync, warp
+from cutlass.cute.nvgpu import cpasync
 from cutlass.cute.nvgpu.warpgroup import SmemLayoutAtomKind, make_smem_layout_atom
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 
+from cula.ops.kda.sm90._k1_gram import k1_gram_16x128
 from cula.ops.kda.sm90.relay._common import current_stream, flat_tensor, matrix_atom, token_atom
 from cula.ops.kda.sm90.relay.plan import (
     CHUNK,
@@ -45,7 +46,6 @@ from cula.ops.kda.sm90.relay.plan import (
     MIN_LOG_DECAY,
     SCALE,
     TAIL_TILES,
-    TOKENS,
     TOTAL_TILES,
     D,
     _TileBuffers,
@@ -97,17 +97,20 @@ def _score_segment_ends(
     end = (seg + 1) * tiles_per_segment(H) * CHUNK
     strength = cutlass.Float32(0.0)
     early_strength = cutlass.Float32(0.0)
-    for i in cutlass.range_constexpr(TAIL_TILES * CHUNK // 2):
-        t = end - (2 * i + 1) - tid // D
-        x = a * (cutlass.Float32(g[t, h, d]) + offset)
-        strength = strength - cutlass.Float32(GATE_LOWER_BOUND) * cute.arch.rcp_approx(
-            cutlass.Float32(1.0) + cute.exp(-x, fastmath=True)
-        )
-        u = end - tiles_per_segment(H) * CHUNK + 2 * i + tid // D
-        z = a * (cutlass.Float32(g[u, h, d]) + offset)
-        early_strength = early_strength - cutlass.Float32(GATE_LOWER_BOUND) * cute.arch.rcp_approx(
-            cutlass.Float32(1.0) + cute.exp(-z, fastmath=True)
-        )
+    # A partial segment has no complete right endpoint. Compensate all of
+    # its tiles without touching future gate rows.
+    if end <= g.shape[0]:
+        for i in cutlass.range_constexpr(TAIL_TILES * CHUNK // 2):
+            t = end - (2 * i + 1) - tid // D
+            x = a * (cutlass.Float32(g[t, h, d]) + offset)
+            strength = strength - cutlass.Float32(GATE_LOWER_BOUND) * cute.arch.rcp_approx(
+                cutlass.Float32(1.0) + cute.exp(-x, fastmath=True)
+            )
+            u = end - tiles_per_segment(H) * CHUNK + 2 * i + tid // D
+            z = a * (cutlass.Float32(g[u, h, d]) + offset)
+            early_strength = early_strength - cutlass.Float32(GATE_LOWER_BOUND) * cute.arch.rcp_approx(
+                cutlass.Float32(1.0) + cute.exp(-z, fastmath=True)
+            )
     partial[tid] = strength
     partial[tid + 256] = early_strength
     cute.arch.barrier()
@@ -126,7 +129,7 @@ def _score_segment_ends(
 
 
 @cute.jit
-def _rank_map(scores: cute.Tensor, base, slot, lane):
+def _rank_map(scores: cute.Tensor, base, slot, lane, active_maps):
     """Give each map a unique rank by (short scan, original map index)."""
     short = scores[base + slot] > cutlass.Float32(MIN_LOG_DECAY)
     rank = cutlass.Int32(0)
@@ -134,7 +137,7 @@ def _rank_map(scores: cute.Tensor, base, slot, lane):
         other = group * 32 + lane
         other_short = scores[base + other] > cutlass.Float32(MIN_LOG_DECAY)
         earlier = (short & (~other_short)) | ((short == other_short) & (other < slot))
-        rank = rank + cutlass.Int32(earlier)
+        rank = rank + cutlass.Int32(earlier & (other < active_maps))
     rank = cute.arch.warp_reduction(rank, lambda x, y: x + y, threads_in_group=32)
     if lane == 0:
         scores[base + MAP_COUNT + rank] = cutlass.Float32(slot)
@@ -161,6 +164,8 @@ def relay_prepare_kernel(
     ws_gt: cute.Tensor,
     ws_beta: cute.Tensor,
     H: cutlass.Constexpr[int],
+    tokens: cutlass.Int32,
+    active_maps: cutlass.Int32,
 ):
     # One CTA per (tile, head). Warps 0 and 1 form the local matrices.
     # After the barrier, warp 0 solves the triangle while warp 7 ranks maps.
@@ -276,7 +281,10 @@ def relay_prepare_kernel(
     # Pre-compute per-row sigmoid(beta). beta is the original packed [T, H]
     # layout, so no host-side transpose is needed.
     if tidx < CHUNK:
-        bv = cutlass.Float32(beta[(token_start + tidx) * H + head_idx])
+        # Scalar beta loads do not inherit the TMA boundary.
+        bv = cutlass.Float32(0.0)
+        if token_start + tidx < tokens:
+            bv = cutlass.Float32(beta[(token_start + tidx) * H + head_idx])
         beta_value = cutlass.Float32(0.5) * (cute.tanh(bv * cutlass.Float32(0.5), fastmath=True) + cutlass.Float32(1.0))
         # Avoid cancellation in the negative tail of 1 + tanh(beta / 2).
         if bv < cutlass.Float32(-6.0):
@@ -295,6 +303,10 @@ def relay_prepare_kernel(
         for r in cutlass.range_constexpr(CHUNK):
             x = cutlass.Float32(sG_raw[r, col_c]) + dt
             x = a_log_exp * x
+            # TMA zero-fills missing keys and values. A zero gate would decay
+            # the state. Mask the logit before sigmoid so the FP32 prefix
+            # update retains the same multiply-add rounding for live rows.
+            x = x if token_start + r < tokens else cutlass.Float32(-float("inf"))
             # Match the local sigmoid in its central range. Avoid cancellation
             # in 1 + tanh(x/2) on the slow-decay negative tail.
             central = cutlass.Float32(0.5) * (cute.tanh(x * cutlass.Float32(0.5), fastmath=True) + cutlass.Float32(1.0))
@@ -408,107 +420,7 @@ def relay_prepare_kernel(
 
     cute.arch.barrier()
 
-    mma_atom_mask_mma = warp.MmaF16BF16Op(cutlass.BFloat16, cutlass.Float32, (16, 8, 16))
-    tiled_mma_mask_mma = cute.make_tiled_mma(
-        mma_atom_mask_mma,
-        atom_layout_mnk=(1, 1, 1),
-        permutation_mnk=(16, 16, 16),
-    )
-    warp_lane = tidx % 32
-    thr_mma_mask_mma = tiled_mma_mask_mma.get_slice(warp_lane)
-
-    copy_atom_AB_mask_mma = cute.make_copy_atom(
-        warp.LdMatrix8x8x16bOp(transpose=False, num_matrices=4),
-        cutlass.BFloat16,
-    )
-    smem_tiled_copy_A_mask_mma = cute.make_tiled_copy_A(copy_atom_AB_mask_mma, tiled_mma_mask_mma)
-    smem_tiled_copy_B_mask_mma = cute.make_tiled_copy_B(copy_atom_AB_mask_mma, tiled_mma_mask_mma)
-    smem_thr_copy_A_mask_mma = smem_tiled_copy_A_mask_mma.get_slice(warp_lane)
-    smem_thr_copy_B_mask_mma = smem_tiled_copy_B_mask_mma.get_slice(warp_lane)
-
-    copy_atom_stsm_mask_mma = cute.make_copy_atom(
-        warp.StMatrix8x8x16bOp(transpose=False, num_matrices=2),
-        cutlass.BFloat16,
-    )
-    smem_tiled_store_mask_mma = cute.make_tiled_copy_C_atom(copy_atom_stsm_mask_mma, tiled_mma_mask_mma)
-    smem_thr_store_mask_mma = smem_tiled_store_mask_mma.get_slice(warp_lane)
-
-    sB_tile = cute.flat_divide(s_k_inv, (CHUNK, 16))  # ((16,16), 1, D//16)
-    inv_lo_tile = cute.flat_divide(s_inv_lo, (CHUNK, 16))
-    sB_ref = sB_tile[None, None, 0, 0]
-
-    if warp_idx == 0:
-        sA_tile_l = cute.flat_divide(s_k_decayed, (CHUNK, 16))
-        sA_ref_l = sA_tile_l[None, None, 0, 0]
-        tCrA_l = thr_mma_mask_mma.make_fragment_A(thr_mma_mask_mma.partition_A(sA_ref_l))
-        tCrB_l = thr_mma_mask_mma.make_fragment_B(thr_mma_mask_mma.partition_B(sB_ref))
-        tCrC_l = thr_mma_mask_mma.make_fragment_C(tiled_mma_mask_mma.partition_shape_C((CHUNK, CHUNK)))
-        tCrA_l_cv = smem_thr_copy_A_mask_mma.retile(tCrA_l)
-        tCrB_l_cv = smem_thr_copy_B_mask_mma.retile(tCrB_l)
-
-        tCrC_l.fill(0.0)
-        for k_blk in cutlass.range_constexpr(D // 16):
-            sA_k = sA_tile_l[None, None, 0, k_blk]
-            sB_k = sB_tile[None, None, 0, k_blk]
-            cute.copy(smem_tiled_copy_A_mask_mma, smem_thr_copy_A_mask_mma.partition_S(sA_k), tCrA_l_cv)
-            cute.copy(smem_tiled_copy_B_mask_mma, smem_thr_copy_B_mask_mma.partition_S(sB_k), tCrB_l_cv)
-            cute.gemm(tiled_mma_mask_mma, tCrC_l, tCrA_l, tCrB_l, tCrC_l)
-            lo = inv_lo_tile[None, None, 0, k_blk]
-            cute.copy(smem_tiled_copy_B_mask_mma, smem_thr_copy_B_mask_mma.partition_S(lo), tCrB_l_cv)
-            cute.gemm(tiled_mma_mask_mma, tCrC_l, tCrA_l, tCrB_l, tCrC_l)
-
-        # L mask fold: factor = float(m > n) * sigmoid(beta[m]).
-        coord_Cl = cute.make_identity_tensor((CHUNK, CHUNK))
-        tCcC_l = thr_mma_mask_mma.partition_C(coord_Cl)
-        for ii in cutlass.range_constexpr(cute.size(tCrC_l)):
-            crd = tCcC_l[ii]
-            m = crd[0]
-            n = crd[1]
-            keep = cutlass.Float32(1.0) if m > n else cutlass.Float32(0.0)
-            tCrC_l[ii] = tCrC_l[ii] * keep * sBetaSig[m]
-
-        for ii in cutlass.range_constexpr(cute.size(tCrC_l)):
-            crd = tCcC_l[ii]
-            sL_fp32[crd[0], crd[1]] = tCrC_l[ii]
-    elif warp_idx == 1:
-        sA_tile_m = cute.flat_divide(s_q_decayed, (CHUNK, 16))
-        sA_ref_m = sA_tile_m[None, None, 0, 0]
-        tCrA_m = thr_mma_mask_mma.make_fragment_A(thr_mma_mask_mma.partition_A(sA_ref_m))
-        tCrB_m = thr_mma_mask_mma.make_fragment_B(thr_mma_mask_mma.partition_B(sB_ref))
-        tCrC_m = thr_mma_mask_mma.make_fragment_C(tiled_mma_mask_mma.partition_shape_C((CHUNK, CHUNK)))
-        tCrA_m_cv = smem_thr_copy_A_mask_mma.retile(tCrA_m)
-        tCrB_m_cv = smem_thr_copy_B_mask_mma.retile(tCrB_m)
-
-        tCrC_m.fill(0.0)
-        for k_blk in cutlass.range_constexpr(D // 16):
-            sA_k = sA_tile_m[None, None, 0, k_blk]
-            sB_k = sB_tile[None, None, 0, k_blk]
-            cute.copy(smem_tiled_copy_A_mask_mma, smem_thr_copy_A_mask_mma.partition_S(sA_k), tCrA_m_cv)
-            cute.copy(smem_tiled_copy_B_mask_mma, smem_thr_copy_B_mask_mma.partition_S(sB_k), tCrB_m_cv)
-            cute.gemm(tiled_mma_mask_mma, tCrC_m, tCrA_m, tCrB_m, tCrC_m)
-            lo = inv_lo_tile[None, None, 0, k_blk]
-            cute.copy(smem_tiled_copy_B_mask_mma, smem_thr_copy_B_mask_mma.partition_S(lo), tCrB_m_cv)
-            cute.gemm(tiled_mma_mask_mma, tCrC_m, tCrA_m, tCrB_m, tCrC_m)
-
-        # Mqk mask fold: factor = float(m >= n).
-        coord_Cm = cute.make_identity_tensor((CHUNK, CHUNK))
-        tCcC_m = thr_mma_mask_mma.partition_C(coord_Cm)
-        for ii in cutlass.range_constexpr(cute.size(tCrC_m)):
-            crd = tCcC_m[ii]
-            m = crd[0]
-            n = crd[1]
-            keep = cutlass.Float32(1.0) if m >= n else cutlass.Float32(0.0)
-            tCrC_m[ii] = tCrC_m[ii] * keep
-
-        # Round the local readout like FlashKDA. Mqk never enters the state scan.
-        tCrC_m_bf16 = cute.make_fragment_like(tCrC_m, cutlass.BFloat16)
-        for ii in cutlass.range_constexpr(cute.size(tCrC_m)):
-            tCrC_m_bf16[ii] = cutlass.BFloat16(tCrC_m[ii])
-        cute.copy(
-            smem_tiled_store_mask_mma,
-            smem_thr_store_mask_mma.retile(tCrC_m_bf16),
-            smem_thr_store_mask_mma.partition_D(sMqk_bf16),
-        )
+    k1_gram_16x128(tidx, warp_idx, s_k_decayed, s_q_decayed, s_k_inv, sBetaSig, sL_fp32, sMqk_bf16, s_inv_lo)
     cute.arch.barrier()
 
     if warp_idx == 0:
@@ -517,7 +429,7 @@ def relay_prepare_kernel(
         # K1 sees all the segment scores. The first tile of each map ranks
         # itself during the block solve, without any cross-CTA dependency.
         if tile_idx % segment_tiles == 0:
-            _rank_map(ws_gt, TOTAL_TILES * H * D, (tile_idx // segment_tiles) * H + head_idx, tidx % 32)
+            _rank_map(ws_gt, TOTAL_TILES * H * D, (tile_idx // segment_tiles) * H + head_idx, tidx % 32, active_maps)
     # Generic-proxy smem writes -> visible to the async proxy.
     cute.arch.fence_view_async_shared()
     cute.arch.barrier()
@@ -573,9 +485,11 @@ def run_k1(
 
     smem_bytes = 28 * 1024  # Q/K storage is reused for the decayed pair.
 
+    tiles = cute.ceil_div(g.shape[0], CHUNK)
+    segments = cute.ceil_div(tiles, tiles_per_segment(H))
     if cutlass.const_expr(not full_compensation):
         _score_segment_ends(g, a_log, dt_bias, ws_gt, H).launch(
-            grid=(MAP_COUNT // H, H, 1), block=(256, 1, 1), smem=2048, stream=stream
+            grid=(segments, H, 1), block=(256, 1, 1), smem=2048, stream=stream
         )
     relay_prepare_kernel(
         tma_atom_q,
@@ -597,8 +511,10 @@ def run_k1(
         ws_gt,
         ws_beta,
         H,
+        g.shape[0],
+        segments * H,
     ).launch(
-        grid=(TOTAL_TILES, H, 1),
+        grid=(tiles, H, 1),
         block=[THREADS_PER_CTA, 1, 1],
         smem=smem_bytes,
         stream=stream,
@@ -609,7 +525,7 @@ def run_k1(
 @lru_cache(maxsize=32)
 def _compile_k1(device_index, heads, full_compensation):
     bf16, fp32 = cutlass.BFloat16, cutlass.Float32
-    gate = make_fake_compact_tensor(bf16, (TOKENS, heads, D), stride_order=(2, 1, 0), assumed_align=16)
+    gate = make_fake_compact_tensor(bf16, (cute.sym_int(), heads, D), stride_order=(2, 1, 0), assumed_align=16)
     dt_bias = make_fake_compact_tensor(fp32, (heads, D), stride_order=(1, 0), assumed_align=16)
     return cute.compile(
         run_k1,
@@ -650,7 +566,7 @@ def launch_k1(
     compiled(
         q.view(-1),
         k.view(-1),
-        g.view(TOKENS, heads, D),
+        g.view(-1, heads, D),
         a_log,
         dt_bias,
         beta.view(-1),

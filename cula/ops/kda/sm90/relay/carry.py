@@ -12,7 +12,7 @@ import torch
 from cutlass.cute.nvgpu import cpasync, warp
 from cutlass.cute.runtime import make_fake_compact_tensor, make_fake_stream
 
-from cula.ops.kda.sm90.relay._common import current_stream
+from cula.ops.kda.sm90.relay._common import current_stream, state_operand
 
 FP32 = cutlass.Float32
 BF16 = cutlass.BFloat16
@@ -73,8 +73,9 @@ class Carry:
         for i in cutlass.range_constexpr(cute.size(rState)):
             row, col = state_coords[i]
             z = s[0, h, self.rows * block + row, col]
-            sStateHi[row, col] = BF16(z)
-            sStateLo[row, col] = BF16(z - FP32(BF16(z)))
+            high = state_operand(z)
+            sStateHi[row, col] = high
+            sStateLo[row, col] = BF16(z - FP32(high))
             out[0, h, self.rows * block + row, col] = z
         for step in cutlass.range(self.n, unroll=2):
             curr = step % 2
@@ -108,8 +109,9 @@ class Carry:
             cute.arch.barrier()
             for i in cutlass.range_constexpr(cute.size(rState)):
                 row, col = state_coords[i]
-                sStateHi[row, col] = BF16(rState[i])
-                sStateLo[row, col] = BF16(rState[i] - FP32(BF16(rState[i])))
+                high = state_operand(rState[i])
+                sStateHi[row, col] = high
+                sStateLo[row, col] = BF16(rState[i] - FP32(high))
                 out[step + 1, h, self.rows * block + row, col] = rState[i]
 
 

@@ -37,7 +37,7 @@ class _TileBuffers(NamedTuple):
 
 
 class RelayPrefill:
-    """One stream-local workspace for a single dense 8192-token request.
+    """Stream-local workspace for a dense window of up to 8192 tokens.
 
     Inputs use BTHD (raw BF16 Q, K, V and gate), raw BF16 beta and FP32
     parameters. Q/K normalization and safe gating are part of the kernel.
@@ -64,7 +64,7 @@ class RelayPrefill:
         self.heads = heads
         self._full_compensation = full_compensation
         self.segments = MAP_COUNT // heads
-        self.warmed = False
+        self._warmed_segments: set[int] = set()
 
         def buffer(width, dtype=torch.bfloat16):
             return torch.empty(TOKENS * heads * width, device=device, dtype=dtype)
@@ -81,10 +81,10 @@ class RelayPrefill:
             beta=buffer(1, torch.float32),
         )
 
-        if full_compensation:
-            # K1 skips the score kernel in this mode. A zero score always
-            # selects all tiles. The TMA stores only address the tile data.
-            self.work.decay[-2 * MAP_COUNT : -MAP_COUNT].zero_()
+        # Initialize inactive scores as well. The rank pass reads a full warp
+        # even when the last segment has fewer active maps. Full compensation
+        # skips the score kernel and keeps all scores zero.
+        self.work.decay[-2 * MAP_COUNT : -MAP_COUNT].zero_()
 
         def states(count):
             return torch.empty((count, heads, D, D), device=device, dtype=torch.float32)
@@ -120,14 +120,23 @@ class RelayPrefill:
         """Run one inference step. Both return values have separate owned storage."""
         if lower_bound != GATE_LOWER_BOUND:
             raise NotImplementedError("only the safe gate with lower_bound=-5 is supported")
+        out, terminal = self._window(q, k, v, g, beta, A_log, dt_bias, initial_state)
+        return out, terminal.clone()
+
+    def _window(self, q, k, v, g, beta, A_log, dt_bias, initial_state, out=None):
+        """Write a dense window. The terminal view is valid until the next launch."""
         if torch.cuda.current_device() != self.device.index or self.stream != torch.cuda.current_stream(self.device):
             raise RuntimeError("prepare one plan per stream on the active device")
-        if not self.warmed and torch.cuda.is_current_stream_capturing():
-            raise RuntimeError("warm the plan outside CUDA graph capture")
-        h = self.heads
+        if not isinstance(q, torch.Tensor) or q.ndim != 4 or not 1 <= q.size(1) <= TOKENS:
+            raise ValueError("expected one dense window with 1 to 8192 tokens")
+        h, tokens = self.heads, q.size(1)
+        segment_size = tiles_per_segment(h) * CHUNK
+        count = (tokens + segment_size - 1) // segment_size
+        if count not in self._warmed_segments and torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("warm this segment count outside CUDA graph capture")
         for name, tensor in (("q", q), ("k", k), ("v", v), ("g", g)):
-            self._check(name, tensor, (1, TOKENS, h, D), torch.bfloat16)
-        self._check("beta", beta, (1, TOKENS, h), torch.bfloat16)
+            self._check(name, tensor, (1, tokens, h, D), torch.bfloat16)
+        self._check("beta", beta, (1, tokens, h), torch.bfloat16)
         self._check("A_log", A_log, (h,), torch.float32)
         self._check("dt_bias", dt_bias, (h, D), torch.float32)
         self._check("initial_state", initial_state, (1, h, D, D), torch.float32)
@@ -138,14 +147,55 @@ class RelayPrefill:
         from cula.ops.kda.sm90.relay.readout import launch_k2
         from cula.ops.kda.sm90.relay.scan import launch_pre_scan
 
-        out = torch.empty_like(v)
+        if out is None:
+            out = torch.empty_like(v)
         launch_k1(q, k, g, A_log, dt_bias, beta, self.work, full_compensation=self._full_compensation)
         launch_pre_scan(v, self.work, self.bias, self.transition)
 
         # The scan stores M transposed. The carry applies S -> S @ M + B.
-        carry(initial_state, self.transition, self.bias, self.entries, transposed=True)
-        launch_k2(v, self.work, self.entries, out)
+        entries = self.entries[: count + 1]
+        carry(initial_state, self.transition, self.bias, entries, transposed=True)
+        launch_k2(v, self.work, entries, out)
 
-        # Copy the terminal state before the next call reuses the workspace.
-        self.warmed = True
-        return out, self.entries[-1:].clone()
+        self._warmed_segments.add(count)
+        return out, entries[-1:]
+
+    def _prefill(self, q, k, v, g, beta, a_log, dt_bias, initial_state, output_final_state, out, final_state):
+        """Apply an explicit plan at the cuLA boundary. Keep every tail on the same recurrence."""
+        from cula.ops.kda.sm90 import fwd
+
+        fwd._validate_inputs(q, k, v, g, beta, a_log, dt_bias, initial_state, final_state, None)
+        if q.size(0) != 1 or q.size(2) != self.heads or v.size(2) != self.heads:
+            raise NotImplementedError("Relay requires one dense sequence and equal Q/K/V head counts")
+        if out is not None:
+            fwd._validate_launch_options(v, out, GATE_LOWER_BOUND, True)
+            if out.data_ptr() % 16:
+                raise ValueError("Relay output must be 16-byte aligned")
+        if out is not None or final_state is not None:
+            # Do not allow a caller-owned buffer to overwrite a later window.
+            sources = [q, k, v, g, beta, a_log, dt_bias, initial_state, *self.work, self.bias, self.transition, self.entries]
+            for dst in (out, final_state):
+                if dst is None:
+                    continue
+                if dst.requires_grad or dst.is_neg() or dst.is_conj():
+                    raise ValueError("expected writable inference buffers")
+                if any(t is not None and torch._C._overlaps(dst, t) for t in sources):
+                    raise ValueError("Relay output buffers must not overlap inputs or workspace")
+                sources.append(dst)
+
+        state = initial_state
+        if state is None:
+            state = q.new_zeros((1, self.heads, D, D), dtype=torch.float32)
+        if out is None:
+            out = torch.empty_like(v)
+        for start in range(0, q.size(1), TOKENS):
+            stop = start + TOKENS
+            inputs = (x[:, start:stop] for x in (q, k, v, g, beta))
+            _, terminal = self._window(*inputs, a_log, dt_bias, state, out[:, start:stop])
+            if stop < q.size(1):
+                # The next carry reuses entries. Preserve its input separately.
+                state = terminal.clone()
+
+        if not output_final_state:
+            return out, None
+        return out, terminal.clone() if final_state is None else final_state.copy_(terminal)

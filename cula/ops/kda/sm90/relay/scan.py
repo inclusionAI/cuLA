@@ -88,7 +88,8 @@ def relay_prescan_kernel(
     tma_tensor_beta: cute.Tensor,
     decay: cute.Tensor,
     H: cutlass.Constexpr[int],
-    t_tiles: cutlass.Int32,  # Uniform loop bound supplied at launch.
+    t_tiles: cutlass.Int32,
+    live_tiles: cutlass.Int32,
     b_state_g: cute.Tensor,  # flat fp32 [S*H*D*D] gmem, bhvk
     m_state_g: cute.Tensor,  # FP32 transition
 ):
@@ -255,6 +256,8 @@ def relay_prescan_kernel(
     tCrU_pre_bf16 = cute.make_fragment_like(tCrU, cutlass.BFloat16)
 
     tile_base = seg_idx * t_tiles
+    remaining = live_tiles - tile_base
+    t_tiles = remaining if remaining < t_tiles else t_tiles
     TMA_BYTES: cutlass.Constexpr[int] = 4 * CHUNK * D * 2 + CHUNK * CHUNK * 2 + D * 4 + CHUNK * 4
 
     strength = decay[TOTAL_TILES * H * D + slot]
@@ -318,7 +321,7 @@ def relay_prescan_kernel(
                 tCrU.fill(0.0)
                 for k in cutlass.range_constexpr(D // 16):
                     sKd_k = sKd_tile[None, None, 0, k]
-                    load_and_decay_state(tCrMAcc, tCcM, sGt_s, tCrU, tCrState, k)
+                    load_and_decay_state(tCrMAcc, tCcM, sGt_s, tCrState, k)
                     cute.copy(smem_tiled_copy_A, smem_thr_copy_A.partition_S(sKd_k), tCrKd_cv)
                     cute.gemm(tiled_mma, tCrU, tCrKd, tCrState, tCrU)
                 tCsV = thr_mma.partition_C(sV_s)
@@ -411,6 +414,7 @@ def run_pre_scan(
         + 2048
     )
 
+    tiles = cute.ceil_div(cute.size(v) // (H * D), CHUNK)
     relay_prescan_kernel(
         tma_atom_v,
         tma_tensor_v,
@@ -427,10 +431,11 @@ def run_pre_scan(
         ws_gt,
         H,
         t_tiles,
+        tiles,
         b_state_g,
         m_state_g,
     ).launch(
-        grid=(2 * MAP_COUNT, 1, 1),
+        grid=(2 * H * cute.ceil_div(tiles, tiles_per_segment(H)), 1, 1),
         block=[THREADS_PER_CTA, 1, 1],
         smem=smem_bytes,
         min_blocks_per_mp=2,

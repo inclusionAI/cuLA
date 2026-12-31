@@ -19,6 +19,7 @@ _EXTRA_KWARGS = {
     "use_intracard_cp",
     "out",
     "final_state",
+    "relay_plan",
 }
 
 
@@ -47,6 +48,9 @@ def kda_prefill(
     validation error. Grouped-value attention is supported on all supported
     prefill backends when the value-head count is a positive multiple of the
     Q/K-head count.
+
+    For opt-in dense SM90 inference, pass a stream-local RelayPrefill as
+    relay_plan. The standard FlashKDA path remains the default.
     """
     tensors = (q, k, v, g, beta)
     if any(not isinstance(t, torch.Tensor) for t in tensors):

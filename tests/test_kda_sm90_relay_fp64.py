@@ -5,6 +5,7 @@
 import pytest
 import torch
 
+from cula.kda import kda_prefill
 from cula.ops.kda.sm90.relay import RelayPrefill
 
 pytestmark = [
@@ -332,3 +333,59 @@ def test_relay_quiet_segment_tail():
     assert torch.equal(y, ref)
     assert torch.equal(last, final)
     assert (plan.work.decay[-256:-128] <= 2).all()
+
+
+@pytest.mark.kda_fast
+@torch.inference_mode()
+def test_relay_prefill_continuation():
+    """Use one public call for the full window and an unaligned tail."""
+    x = _inputs(8, seed=672)
+    plan = RelayPrefill(8, x[0].device)
+    qkvgb = tuple(torch.cat((a, a[:, :17]), dim=1) for a in x[:5])
+    options = dict(relay_plan=plan, A_log=x[5], dt_bias=x[6].flatten(), use_beta_sigmoid_in_kernel=True)
+    first, state = plan(*x, lower_bound=LOWER_BOUND)
+    last, expected = plan(*(a[:, :17] for a in x[:5]), *x[5:7], state, lower_bound=LOWER_BOUND)
+    out = torch.empty_like(qkvgb[2])
+    final = torch.empty_like(state)
+    y, s = kda_prefill(*qkvgb, initial_state=x[-1], out=out, final_state=final, **options)
+    assert y is out and s is final
+    assert torch.equal(y[:, :TOKENS], first) and torch.equal(y[:, TOKENS:], last)
+    assert torch.equal(s, expected)
+    with pytest.raises(ValueError, match="overlap"):
+        kda_prefill(*qkvgb, out=qkvgb[2], **options)
+    with pytest.raises(NotImplementedError, match="segmentation"):
+        kda_prefill(*qkvgb, use_intracard_cp=True, **options)
+    with pytest.raises(NotImplementedError, match="dense"):
+        kda_prefill(*qkvgb, cu_seqlens=torch.tensor([0, TOKENS + 17], device=y.device, dtype=torch.int32), **options)
+
+    # The public entry also accepts a post-sigmoid beta and no initial state.
+    short = tuple(a[:, :17] for a in x[:4])
+    prob = x[4][:, :17].float().sigmoid()
+    logits = torch.logit(prob, eps=1e-6).bfloat16()
+    want, _ = plan(*short, logits, *x[5:7], torch.zeros_like(state), lower_bound=LOWER_BOUND)
+    got, end = kda_prefill(*short, prob, A_log=x[5], dt_bias=x[6], relay_plan=plan, output_final_state=False)
+    assert end is None and torch.equal(got, want)
+
+
+@pytest.mark.kda_fast
+@torch.inference_mode()
+def test_relay_partial_tile_extreme_state():
+    """The largest FP32 state must not erase a small, unrelated write."""
+    x = _inputs(8, seed=224)
+    for item in x:
+        item.zero_()
+    q, k, v, g, _, _, _, state = x
+    state[0, 0, 0, 0] = -torch.finfo(torch.float32).max
+    q[0, 0, 0, 1] = k[0, 0, 0, 1] = 1
+    v[0, 0, 0, 7] = 2.0**-80
+    g.fill_(-10)
+    args = tuple(a[:, :17] for a in x[:5]) + x[5:]
+    plan = RelayPrefill(8, q.device)
+    y, s = plan(*args, lower_bound=LOWER_BOUND)
+    y64, s64 = _reference(*args)
+    assert torch.isfinite(y).all() and torch.isfinite(s).all()
+    torch.testing.assert_close(y[0, 0, 0, 7].double(), y64[0, 0, 0, 7], atol=0, rtol=0.01)
+    torch.testing.assert_close(s[0, 0, 7, 1].double(), s64[0, 0, 7, 1], atol=0, rtol=0.01)
+    v[:, 17].fill_(2**24)
+    full, _ = plan(*x, lower_bound=LOWER_BOUND)
+    assert torch.equal(full[:, :17], y)
