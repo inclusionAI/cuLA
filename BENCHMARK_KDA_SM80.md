@@ -65,6 +65,65 @@ python benchmarks/bench_kda_sm90_prefill.py --mode both --heads 64
 
 This command reproduces the timing tables only: it discards final states and does not run compute-sanitizer. The `ht` parity figures were measured separately with final states enabled, and sanitizer was run on the full dense, dense tail, and packed varlen tail cases listed above.
 
+## GVA Prefill vs FLA (H=64, HV=128)
+
+Grouped-value attention prefill (native SM80 GVA from #165, `HV >= H`, `HV % H == 0`) on
+`NVIDIA A100-SXM4-40GB` (sm_80), CUDA 13.0, PyTorch 2.14.1+cu130, Triton 3.8.0,
+nvidia-cutlass-dsl 4.8.1, FLA v0.5.0, at commit `6b25e4d`. Inputs are BF16, `H=64`,
+`HV=128`, `D=128`, `safe_gate=True`, no initial state; same 25 warmup / 100 measured
+CUDA-event iterations aggregated by IQR mean as the MHA tables above.
+
+```bash
+python benchmarks/bench_kda_sm90_prefill.py --mode both --heads 64 --v-heads 128
+```
+
+### Fixed-Length
+
+| B | T | rel_rmse | rel_max | mean_diff | FLA Triton (ms) | cuLA SM80 (ms) | Speedup |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 512 | 0.004631 | 0.009259 | 0.000012 | 1.2552 | 0.9520 | 1.32x |
+| 1 | 1024 | 0.004685 | 0.010638 | 0.000012 | 1.2723 | 1.4549 | 0.87x |
+| 1 | 4096 | 0.004585 | 0.009901 | 0.000011 | 4.3511 | 5.6728 | 0.77x |
+| 1 | 8192 | 0.004713 | 0.009852 | 0.000012 | 8.7434 | 11.3553 | 0.77x |
+| 1 | 16384 | 0.004610 | 0.008403 | 0.000011 | 18.0811 | 22.6212 | 0.80x |
+| 2 | 512 | 0.004668 | 0.007979 | 0.000012 | 1.2508 | 1.4629 | 0.86x |
+| 2 | 1024 | 0.004664 | 0.007576 | 0.000012 | 2.1860 | 2.8808 | 0.76x |
+| 2 | 4096 | 0.004711 | 0.009852 | 0.000012 | 8.6457 | 11.3047 | 0.76x |
+| 2 | 8192 | 0.004609 | 0.008403 | 0.000011 | 17.4506 | 22.6318 | 0.77x |
+| 2 | 16384 | 0.004595 | 0.008658 | 0.000011 | 36.0981 | 45.1366 | 0.80x |
+
+### Variable-Length
+
+| Config | rel_rmse | rel_max | mean_diff | FLA Triton (ms) | cuLA SM80 (ms) | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| uniform 10 seqs, T=4096 | 0.004548 | 0.009901 | 0.000011 | 4.3977 | 5.0912 | 0.86x |
+| random 10 seqs, T=4096 | 0.004559 | 0.007426 | 0.000011 | 4.3800 | 5.2530 | 0.83x |
+| skewed 10 seqs, T=4096 | 0.004552 | 0.009901 | 0.000011 | 4.4021 | 5.5973 | 0.79x |
+| uniform 10 seqs, T=8192 | 0.004696 | 0.009852 | 0.000012 | 8.5098 | 10.0914 | 0.84x |
+| random 10 seqs, T=8192 | 0.004694 | 0.009852 | 0.000012 | 8.5947 | 10.3997 | 0.83x |
+| skewed 10 seqs, T=8192 | 0.004698 | 0.009852 | 0.000012 | 8.6276 | 10.9248 | 0.79x |
+| uniform 10 seqs, T=16384 | 0.004601 | 0.008475 | 0.000011 | 17.6745 | 20.1624 | 0.88x |
+| random 10 seqs, T=16384 | 0.004602 | 0.008403 | 0.000011 | 17.6940 | 20.4456 | 0.87x |
+| skewed 10 seqs, T=16384 | 0.004599 | 0.008439 | 0.000011 | 17.8999 | 21.5622 | 0.83x |
+| uniform 20 seqs, T=4096 | 0.004511 | 0.009901 | 0.000011 | 4.6355 | 5.1505 | 0.90x |
+| random 20 seqs, T=4096 | 0.004521 | 0.007426 | 0.000011 | 4.5838 | 5.3235 | 0.86x |
+| skewed 20 seqs, T=4096 | 0.004517 | 0.009901 | 0.000011 | 4.5451 | 5.6655 | 0.80x |
+| uniform 20 seqs, T=8192 | 0.004676 | 0.009852 | 0.000012 | 8.7310 | 10.1262 | 0.86x |
+| random 20 seqs, T=8192 | 0.004680 | 0.009852 | 0.000012 | 8.7576 | 10.3156 | 0.85x |
+| skewed 20 seqs, T=8192 | 0.004677 | 0.009852 | 0.000012 | 8.8025 | 11.1110 | 0.79x |
+| uniform 20 seqs, T=16384 | 0.004595 | 0.008403 | 0.000011 | 17.5351 | 20.2128 | 0.87x |
+| random 20 seqs, T=16384 | 0.004595 | 0.008403 | 0.000011 | 17.6770 | 20.3604 | 0.87x |
+| skewed 20 seqs, T=16384 | 0.004589 | 0.008403 | 0.000011 | 17.8359 | 21.5632 | 0.83x |
+
+Across all 28 GVA configs, the arithmetic mean of the per-row speedups is **0.84x** over FLA
+(geometric mean **0.84x**; minimum **0.76x**, maximum **1.32x**). GVA prefill is currently
+slower than FLA except at `B=1, T=512`; the MHA path (`H=HV=64`) remains faster than FLA as
+shown above.
+
+Output parity vs FLA on the same inputs: max `rel_rmse` = 4.713e-03, max `rel_max` = 1.064e-02,
+`mean_diff` in 1.1e-05..1.2e-05. Final-state (`ht`) parity is not reported by this timing
+script (it discards `ht`).
+
 ## Full SM80 chunk KDA training orchestration
 
 `cula.kda.chunk_kda` now runs forward + backward on SM80-family GPUs. The orchestration
