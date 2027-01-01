@@ -41,6 +41,7 @@ include = ["cula", "cula.*"]
 
 [tool.setuptools.package-data]
 "cula._vendor.fla" = ["LICENSE", "README.md"]
+"cula.ops.kda.sm90.relay" = ["LICENSE-Apache-2.0.txt", "NOTICE.md"]
 
 [tool.ruff]
 target-version = "py312"
