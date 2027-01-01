@@ -14,13 +14,13 @@ import torch
 
 from cula.ops.kda.cp_mode import NotSplittableError
 from cula.ops.kda.sm90._common import _stream_key
-from cula.ops.kda.sm90.cp.merge import launch_merge
+from cula.ops.kda.sm90.cp.merge import _get_per_seq_tensors, launch_merge
 from cula.ops.kda.sm90.cp.plan import CPPlan, plan_auto, plan_manual, split_balanced
 from cula.ops.kda.sm90.cp.pre_scan import launch_pre_scan
 from cula.ops.kda.sm90.fwd import (
     _get_or_alloc_workspaces,
-    _get_or_build_varlen_metadata,
     _PrefillProblem,
+    _retain_for_replay,
     _seq_tiles_from_problem,
     _validate_inputs,
     _validate_launch_options,
@@ -112,8 +112,9 @@ def _run_cp(
             lower_bound,
             initial_state,
             final_state,
-            cu_seqlens,
+            _problem.varlen_meta,
             state_transposed,
+            cu_seqlens=cu_seqlens,
         )
 
 
@@ -134,26 +135,57 @@ def intracard_prefill(
     state_transposed=False,
     s_split=None,
     allow_fallback=True,
+    cu_seqlens_cpu=None,
 ) -> None:
     """Plan-and-run for direct callers. s_split forces a manual split;
     allow_fallback=False means forced CP (structural split only, raise on a
-    trivial plan); otherwise a trivial plan falls back to the serial kernel."""
-    problem = _validate_inputs(q, k, v, g, beta, A_log, dt_bias, initial_state, final_state, cu_seqlens)
-    _validate_launch_options(v, out, lower_bound, True)
-    if problem.H != problem.HV:
-        raise NotImplementedError("SM90 KDA GVA prefill does not support intracard context parallelism")
-    seq_tiles = _seq_tiles_from_problem(problem)
-    H = q.shape[2]
-    if s_split is not None:
-        plan = plan_manual(seq_tiles, s_split)
-    elif allow_fallback:
-        plan = plan_auto(seq_tiles, H, get_device_sm_count(q.device))
-    else:
-        plan = split_balanced(seq_tiles, H, get_device_sm_count(q.device))
-    if plan.trivial:
-        if not allow_fallback:
-            raise NotSplittableError("SM90 intracard CP cannot split this shape.")
-        flash_kda_fwd(
+    trivial plan); otherwise a trivial plan falls back to the serial kernel.
+
+    For inference-mode graph capture, pass a matching cu_seqlens_cpu mirror,
+    warm up on the capture stream and keep a distinct CUDA cu_seqlens view
+    per graph until the last replay completes. To share the tensor, wrap
+    each capture in cula.ops.kda.sm90.fwd.varlen_graph_resources(graph).
+    SM90 graphs captured on the same stream may share writable scratch.
+    Serialize their replays with each other and with eager work using that
+    scratch, even when replaying on different streams.
+    """
+    # Capture status is queried on the current device, including during validation.
+    with torch.cuda.device_of(q):
+        problem = _validate_inputs(q, k, v, g, beta, A_log, dt_bias, initial_state, final_state, cu_seqlens, cu_seqlens_cpu)
+        _validate_launch_options(v, out, lower_bound, True)
+        if problem.H != problem.HV:
+            raise NotImplementedError("SM90 KDA GVA prefill does not support intracard context parallelism")
+        seq_tiles = _seq_tiles_from_problem(problem)
+        H = q.shape[2]
+        if s_split is not None:
+            plan = plan_manual(seq_tiles, s_split)
+        elif allow_fallback:
+            plan = plan_auto(seq_tiles, H, get_device_sm_count(q.device))
+        else:
+            plan = split_balanced(seq_tiles, H, get_device_sm_count(q.device))
+        if plan.trivial:
+            if not allow_fallback:
+                raise NotSplittableError("SM90 intracard CP cannot split this shape.")
+            flash_kda_fwd(
+                q,
+                k,
+                v,
+                g,
+                beta,
+                scale=scale,
+                out=out,
+                A_log=A_log,
+                dt_bias=dt_bias,
+                lower_bound=lower_bound,
+                initial_state=initial_state,
+                final_state=final_state,
+                cu_seqlens=cu_seqlens,
+                state_transposed=state_transposed,
+                _problem=problem,
+            )
+            return
+        _run_cp(
+            plan,
             q,
             k,
             v,
@@ -164,31 +196,12 @@ def intracard_prefill(
             A_log=A_log,
             dt_bias=dt_bias,
             lower_bound=lower_bound,
+            _problem=problem,
             initial_state=initial_state,
             final_state=final_state,
             cu_seqlens=cu_seqlens,
             state_transposed=state_transposed,
-            _problem=problem,
         )
-        return
-    _run_cp(
-        plan,
-        q,
-        k,
-        v,
-        g,
-        beta,
-        scale=scale,
-        out=out,
-        A_log=A_log,
-        dt_bias=dt_bias,
-        lower_bound=lower_bound,
-        _problem=problem,
-        initial_state=initial_state,
-        final_state=final_state,
-        cu_seqlens=cu_seqlens,
-        state_transposed=state_transposed,
-    )
 
 
 # Dense partial-tile support — pad to CHUNK multiple, run aligned CP, strip back.
@@ -258,18 +271,19 @@ def _run_pipeline(
     lower_bound,
     initial_state,
     final_state,
-    cu_seqlens,
+    varlen_meta,
     state_transposed,
+    *,
+    cu_seqlens=None,
 ) -> None:
     B, T, H, K = q.shape
     device = q.device
 
-    if cu_seqlens is None:
+    if varlen_meta is None:
         T_total = B * T
         tile_starts = tile_actual_lens = None
         is_varlen_padded = False
     else:
-        varlen_meta = _get_or_build_varlen_metadata(cu_seqlens)
         T_total = T
         is_varlen_padded = varlen_meta.needs_padding
         tile_starts = varlen_meta.tile_starts if is_varlen_padded else None
@@ -341,7 +355,8 @@ def _run_pipeline(
         if state_transposed:
             init_bhvk = init_bhvk.transpose(-1, -2).contiguous()
     carries = _get_scratch("carries", (n_seg, H, D, D), torch.float32, device)
-    launch_merge(carries, m_seg, b_seg, plan.per_seq, init_bhvk)
+    per_seq_tensors = _get_per_seq_tensors(tuple(plan.per_seq), device)
+    launch_merge(carries, m_seg, b_seg, plan.per_seq, init_bhvk, per_seq_tensors=per_seq_tensors)
 
     out_flat = out.view(1, T_total, H, D) if B > 1 else out
     seg_final = None
@@ -372,3 +387,19 @@ def _run_pipeline(
             torch.index_select(seg_final, 0, last_idx, out=final_state)
         else:
             final_state.copy_(seg_final.index_select(0, last_idx).transpose(-1, -2))
+
+    if cu_seqlens is not None and torch.cuda.is_current_stream_capturing():
+        _retain_for_replay(
+            cu_seqlens,
+            varlen_meta,
+            ws_qd,
+            seg_cu_tiles,
+            seg_order,
+            prescan_order,
+            *per_seq_tensors,
+            b_seg,
+            m_seg,
+            carries,
+            seg_final,
+            last_idx if final_state is not None else None,
+        )

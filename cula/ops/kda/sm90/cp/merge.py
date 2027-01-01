@@ -411,13 +411,15 @@ def launch_merge(
     b_seg: torch.Tensor,
     per_seq: list[tuple[int, int]],
     init_bhvk: torch.Tensor | None,
+    *,
+    per_seq_tensors: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """CuTeDSL merge: SMEM-resident carry, TF32 MMA."""
     n_seqs = len(per_seq)
     H = carries.shape[1]
     device = carries.device
 
-    firsts, nsegs = _get_per_seq_tensors(tuple(per_seq), device)
+    firsts, nsegs = per_seq_tensors if per_seq_tensors is not None else _get_per_seq_tensors(tuple(per_seq), device)
     has_init = 1 if init_bhvk is not None else 0
     init_arg = init_bhvk if init_bhvk is not None else _get_dummy_init(H, device)
 

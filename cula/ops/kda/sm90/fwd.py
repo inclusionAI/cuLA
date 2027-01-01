@@ -25,6 +25,8 @@ two-kernel (K1 Prepare + K2 Recurrence), CHUNK=16, D=128.
 from __future__ import annotations
 
 import weakref
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 
 import torch
@@ -144,15 +146,8 @@ def _validate_inputs(
                 f"cu_seqlens ({cu_seqlens.numel()}), got device={cu_seqlens_cpu.device}, "
                 f"shape={tuple(cu_seqlens_cpu.shape)}"
             )
-        varlen_meta = _get_or_build_varlen_metadata(cu_seqlens, cu_seqlens_cpu)
+        varlen_meta = _get_or_build_varlen_metadata(cu_seqlens, cu_seqlens_cpu, packed_len=T)
         N = len(varlen_meta.seq_lens)
-        if varlen_meta.cu_values[0] != 0:
-            raise ValueError("cu_seqlens must start at 0")
-        if varlen_meta.cu_values[-1] != T:
-            raise ValueError(f"cu_seqlens[-1] must equal packed T={T}, got {varlen_meta.cu_values[-1]}")
-        seq_lens = varlen_meta.seq_lens
-        if any(sl <= 0 for sl in seq_lens):
-            raise ValueError(f"all variable-length sequences must be non-empty, got seq_lens={seq_lens}")
         total_tiles = varlen_meta.total_tiles
     else:
         N = B
@@ -198,8 +193,47 @@ def _validate_launch_options(v, out, lower_bound, use_gate_in_kernel) -> None:
         raise ValueError(f"lower_bound must be in the safe range [-5, 0), got {lower_bound}.")
 
 
+# Replay reads raw addresses even after eviction from the eager caches.
+_CAPTURE_REFS: dict[int, dict[int, object]] = {}
+_CAPTURE_OWNER: ContextVar[torch.cuda.CUDAGraph | None] = ContextVar("kda_capture_owner", default=None)
+
+
+@contextmanager
+def varlen_graph_resources(graph: torch.cuda.CUDAGraph):
+    """Bind SM90 varlen prefill buffers to one CUDA graph's lifetime.
+
+    Use a fresh graph per capture when sharing a static cu_seqlens tensor::
+
+        with varlen_graph_resources(graph), torch.cuda.graph(graph, stream=stream):
+            ...
+
+    Keep the graph alive until its last replay has completed. Without this
+    scope, use a separate cu_seqlens tensor per graph and release it with
+    that graph. A view with its own Python lifetime is sufficient.
+    SM90 graphs captured on the same stream may share writable scratch.
+    Serialize their replays with each other and with eager work using that
+    scratch, even when replaying on different streams.
+    """
+    token = _CAPTURE_OWNER.set(graph)
+    try:
+        yield
+    finally:
+        _CAPTURE_OWNER.reset(token)
+
+
+def _retain_for_replay(cu_seqlens, *resources):
+    graph = _CAPTURE_OWNER.get()
+    owner = cu_seqlens if graph is None else graph
+    key = id(owner)
+    if key not in _CAPTURE_REFS:
+        _CAPTURE_REFS[key] = {}
+        weakref.finalize(owner, _CAPTURE_REFS.pop, key, None)
+    _CAPTURE_REFS[key].update((id(x), x) for x in resources if x is not None)
+
+
 _VARLEN_LAYOUT_CACHE: dict = {}
 _VARLEN_METADATA_CACHE: dict[tuple, tuple[weakref.ReferenceType[torch.Tensor], tuple, _VarlenMetadata]] = {}
+_VARLEN_VALUES_METADATA_CACHE: dict[tuple[tuple[int, ...], tuple[str, int], torch.dtype], _VarlenMetadata] = {}
 _K1_SYMBOLS = None
 _K2_LAUNCHER = None
 
@@ -274,6 +308,8 @@ def _get_or_build_varlen_layout(seq_lens: tuple[int, ...], device, cu_dtype):
     if cached is not None:
         return cached
 
+    if torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("Warm up the same varlen layout on the capture stream before capture")
     out_offsets = [0]
     for sl in seq_lens:
         aligned = ((sl + CHUNK - 1) // CHUNK) * CHUNK
@@ -288,64 +324,103 @@ def _get_or_build_varlen_layout(seq_lens: tuple[int, ...], device, cu_dtype):
     return cached
 
 
-def _get_or_build_varlen_metadata(cu_seqlens: torch.Tensor, cu_seqlens_cpu: torch.Tensor | None = None) -> _VarlenMetadata:
-    """Cache varlen metadata (seq_lens, tile offsets, padding flags) for cu_seqlens."""
-    cache_key = (id(cu_seqlens), _stream_key(cu_seqlens.device))
-    version = 0 if torch.is_inference(cu_seqlens) else int(cu_seqlens._version)
-    attrs = (
-        cu_seqlens.data_ptr(),
-        tuple(cu_seqlens.shape),
-        str(cu_seqlens.device),
-        cu_seqlens.dtype,
-        version,
-    )
-    cached = _VARLEN_METADATA_CACHE.get(cache_key)
-    if cached is not None:
-        tensor_ref, cached_attrs, meta = cached
-        if tensor_ref() is cu_seqlens and cached_attrs == attrs:
-            return meta
-        _VARLEN_METADATA_CACHE.pop(cache_key, None)
+def _get_or_build_varlen_metadata(
+    cu_seqlens: torch.Tensor, cu_seqlens_cpu: torch.Tensor | None = None, *, packed_len: int | None = None
+) -> _VarlenMetadata:
+    """Cache varlen metadata (seq_lens, tile offsets, padding flags) for cu_seqlens.
 
+    Non-inference tensors cache by ``(id(cu_seqlens), stream)`` validated with
+    ``_version``. Inference tensors do not track ``_version``, so they bypass
+    the tensor-identity cache to avoid returning stale metadata after in-place
+    mutations; instead, derived metadata is cached by
+    ``(cu_values, stream, dtype)``.
+
+    For CUDA Graph capture with inference tensors, pass ``cu_seqlens_cpu`` (a
+    CPU mirror of ``cu_seqlens``) and warm up on the capture stream so capture
+    hits the value cache without device-to-host synchronization or new device
+    allocations.
+    """
+    stream_key = _stream_key(cu_seqlens.device)
+    is_inference = torch.is_inference(cu_seqlens)
+    cache_key = None
+    attrs = None
+    if not is_inference:
+        cache_key = (id(cu_seqlens), stream_key)
+        attrs = (
+            cu_seqlens.data_ptr(),
+            tuple(cu_seqlens.shape),
+            str(cu_seqlens.device),
+            cu_seqlens.dtype,
+            int(cu_seqlens._version),
+        )
+        cached = _VARLEN_METADATA_CACHE.get(cache_key)
+        if cached is not None:
+            tensor_ref, cached_attrs, meta = cached
+            if tensor_ref() is cu_seqlens and cached_attrs == attrs:
+                if packed_len is not None and meta.cu_values[-1] != packed_len:
+                    raise ValueError(f"cu_seqlens[-1] must equal packed T={packed_len}, got {meta.cu_values[-1]}")
+                return meta
+            _VARLEN_METADATA_CACHE.pop(cache_key, None)
+
+    if cu_seqlens_cpu is None and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("Pass cu_seqlens_cpu and warm up varlen metadata before capture")
     src_cpu = cu_seqlens_cpu if cu_seqlens_cpu is not None else cu_seqlens.detach().to("cpu")
     cu_values = tuple(int(v) for v in src_cpu.tolist())
-    seq_lens = tuple(cu_values[i + 1] - cu_values[i] for i in range(len(cu_values) - 1))
-    total_tiles = _compute_total_tiles(seq_lens)
-    needs_padding = any((sl % CHUNK) != 0 for sl in seq_lens)
-    aligned_lens = tuple(((sl + CHUNK - 1) // CHUNK) * CHUNK for sl in seq_lens)
-    total_aligned = sum(aligned_lens)
-    tile_starts_list: list[int] = []
-    tile_actual_lens_list: list[int] = []
-    for bos, sl in zip(cu_values[:-1], seq_lens):
-        for offset in range(0, sl, CHUNK):
-            tile_starts_list.append(bos + offset)
-            tile_actual_lens_list.append(min(CHUNK, sl - offset))
-    tile_starts = torch.tensor(tile_starts_list, dtype=torch.int32, device=cu_seqlens.device)
-    tile_actual_lens = torch.tensor(tile_actual_lens_list, dtype=torch.int32, device=cu_seqlens.device)
-    cu_tiles = None
-    if not needs_padding:
-        cu_tiles = torch.tensor(
-            [v // CHUNK for v in cu_values],
-            dtype=torch.int32,
-            device=cu_seqlens.device,
-        )
+    if cu_values[0] != 0:
+        raise ValueError("cu_seqlens must start at 0")
+    if packed_len is not None and cu_values[-1] != packed_len:
+        raise ValueError(f"cu_seqlens[-1] must equal packed T={packed_len}, got {cu_values[-1]}")
+    values_key = (cu_values, stream_key, cu_seqlens.dtype)
+    meta = _VARLEN_VALUES_METADATA_CACHE.get(values_key)
+    if meta is None:
+        if torch.cuda.is_current_stream_capturing():
+            raise RuntimeError("Warm up the same cu_seqlens on the capture stream before capture")
+        seq_lens = tuple(cu_values[i + 1] - cu_values[i] for i in range(len(cu_values) - 1))
+        if any(sl <= 0 for sl in seq_lens):
+            raise ValueError(f"all variable-length sequences must be non-empty, got seq_lens={seq_lens}")
+        total_tiles = _compute_total_tiles(seq_lens)
+        needs_padding = any((sl % CHUNK) != 0 for sl in seq_lens)
+        aligned_lens = tuple(((sl + CHUNK - 1) // CHUNK) * CHUNK for sl in seq_lens)
+        total_aligned = sum(aligned_lens)
+        tile_starts_list: list[int] = []
+        tile_actual_lens_list: list[int] = []
+        for bos, sl in zip(cu_values[:-1], seq_lens):
+            for offset in range(0, sl, CHUNK):
+                tile_starts_list.append(bos + offset)
+                tile_actual_lens_list.append(min(CHUNK, sl - offset))
+        with torch.inference_mode(False), torch.no_grad():
+            tile_starts = torch.tensor(tile_starts_list, dtype=torch.int32, device=cu_seqlens.device)
+            tile_actual_lens = torch.tensor(tile_actual_lens_list, dtype=torch.int32, device=cu_seqlens.device)
+            cu_tiles = None
+            if not needs_padding:
+                cu_tiles = torch.tensor(
+                    [v // CHUNK for v in cu_values],
+                    dtype=torch.int32,
+                    device=cu_seqlens.device,
+                )
 
-    meta = _VarlenMetadata(
-        cu_values=cu_values,
-        seq_lens=seq_lens,
-        total_tiles=total_tiles,
-        needs_padding=needs_padding,
-        total_aligned=total_aligned,
-        cu_tiles=cu_tiles,
-        tile_starts=tile_starts,
-        tile_actual_lens=tile_actual_lens,
-    )
-    if len(_VARLEN_METADATA_CACHE) >= _VARLEN_LAYOUT_CACHE_MAXSIZE:
-        for k, (ref, _a, _m) in list(_VARLEN_METADATA_CACHE.items()):
-            if ref() is None:
-                _VARLEN_METADATA_CACHE.pop(k, None)
-    if len(_VARLEN_METADATA_CACHE) >= _VARLEN_LAYOUT_CACHE_MAXSIZE:
-        _VARLEN_METADATA_CACHE.pop(next(iter(_VARLEN_METADATA_CACHE)))
-    _VARLEN_METADATA_CACHE[cache_key] = (weakref.ref(cu_seqlens), attrs, meta)
+        meta = _VarlenMetadata(
+            cu_values=cu_values,
+            seq_lens=seq_lens,
+            total_tiles=total_tiles,
+            needs_padding=needs_padding,
+            total_aligned=total_aligned,
+            cu_tiles=cu_tiles,
+            tile_starts=tile_starts,
+            tile_actual_lens=tile_actual_lens,
+        )
+        if len(_VARLEN_VALUES_METADATA_CACHE) >= _VARLEN_LAYOUT_CACHE_MAXSIZE:
+            _VARLEN_VALUES_METADATA_CACHE.pop(next(iter(_VARLEN_VALUES_METADATA_CACHE)))
+        _VARLEN_VALUES_METADATA_CACHE[values_key] = meta
+
+    if not is_inference:
+        if len(_VARLEN_METADATA_CACHE) >= _VARLEN_LAYOUT_CACHE_MAXSIZE:
+            for k, (ref, _a, _m) in list(_VARLEN_METADATA_CACHE.items()):
+                if ref() is None:
+                    _VARLEN_METADATA_CACHE.pop(k, None)
+        if len(_VARLEN_METADATA_CACHE) >= _VARLEN_LAYOUT_CACHE_MAXSIZE:
+            _VARLEN_METADATA_CACHE.pop(next(iter(_VARLEN_METADATA_CACHE)))
+        _VARLEN_METADATA_CACHE[cache_key] = (weakref.ref(cu_seqlens), attrs, meta)
     return meta
 
 
@@ -390,6 +465,9 @@ def flash_kda_fwd(
     _problem: _PrefillProblem | None = None,
 ) -> None:
     """FlashKDA fwd. ``out`` and ``final_state`` are written in-place.
+    SM90 graphs captured on the same stream may share writable scratch.
+    Serialize their replays with each other and with eager work using that
+    scratch, even when replaying on different streams.
 
     Args:
         q, k: [B, T, H, D] bf16.
@@ -404,32 +482,41 @@ def flash_kda_fwd(
         final_state: [N, HV, D, D] bf16/fp32 or None (written in-place).
         cu_seqlens: [N+1] int32/int64 for variable-length, or None.
         cu_seqlens_cpu: optional CPU copy of cu_seqlens (same values) to skip the
-            GPU->host sync when first building varlen metadata.
+            GPU->host sync when building varlen metadata. Required when capturing
+            a CUDA Graph with inference-tensor ``cu_seqlens`` (after warming up on
+            the capture stream) so cached metadata is reused without host sync or
+            device allocation during capture. Use a distinct cu_seqlens view per
+            graph until its last replay completes, or wrap each capture with
+            varlen_graph_resources(graph) when sharing cu_seqlens.
         state_transposed: False -> [N,HV,V,K] (default), True -> [N,HV,K,V].
     """
-    if _problem is None:
-        problem = _validate_inputs(q, k, v, g, beta, A_log, dt_bias, initial_state, final_state, cu_seqlens, cu_seqlens_cpu)
-        _validate_launch_options(v, out, lower_bound, use_gate_in_kernel)
-    else:
-        problem = _problem
+    # Capture status is queried on the current device, including during validation.
+    with torch.cuda.device_of(q):
+        if _problem is None:
+            problem = _validate_inputs(
+                q, k, v, g, beta, A_log, dt_bias, initial_state, final_state, cu_seqlens, cu_seqlens_cpu
+            )
+            _validate_launch_options(v, out, lower_bound, use_gate_in_kernel)
+        else:
+            problem = _problem
 
-    _dispatch_cute(
-        q,
-        k,
-        v,
-        g,
-        beta,
-        scale,
-        out,
-        A_log,
-        dt_bias,
-        lower_bound,
-        initial_state,
-        final_state,
-        cu_seqlens,
-        problem,
-        state_transposed=state_transposed,
-    )
+        _dispatch_cute(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            scale,
+            out,
+            A_log,
+            dt_bias,
+            lower_bound,
+            initial_state,
+            final_state,
+            cu_seqlens,
+            problem,
+            state_transposed=state_transposed,
+        )
 
 
 def _dispatch_cute(
@@ -483,6 +570,7 @@ def _dispatch_cute(
 
     # Varlen: K1/K2 read original q/k/g/v; beta remains padded for the
     # existing compact workspace layout.
+    static_cu = cu_seqlens
     k2_cu_seqlens_tiles_cached = None
     k2_v_tile_starts = None
     k2_v_tile_actual_lens = None
@@ -538,6 +626,15 @@ def _dispatch_cute(
         n_qk, n_cc, total_tiles * HV * K1_D, T_total * HV, q.device, beta.dtype
     )
 
+    seq_order = None
+    if static_cu is not None and torch.cuda.is_current_stream_capturing():
+        from cula.ops.kda.sm90.k2 import _get_identity_order
+
+        # Pass the exact buffer we retain, even if another launch evicts it.
+        seq_order = _get_identity_order(k2_cu_seqlens_tiles.numel() - 1, v.device)
+        # All workspace views share the same arena storage.
+        _retain_for_replay(static_cu, varlen_meta, k2_cu_seqlens_tiles, ws_qd, seq_order)
+
     # K1 reads beta from its original packed [T, HV] layout and emits raw beta
     # into ws_beta (tail rows = -80); K2 reads ws_beta directly, so no
     # host-side transpose/padding/gather of beta is needed.
@@ -579,6 +676,7 @@ def _dispatch_cute(
         state_transposed=state_transposed,
         v_tile_starts=k2_v_tile_starts,
         v_tile_actual_lens=k2_v_tile_actual_lens,
+        seq_order=seq_order,
     )
 
     if need_t_pad:
