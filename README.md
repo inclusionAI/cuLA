@@ -12,15 +12,17 @@
 
 Linear attention mechanisms reformulate standard attention to use linear-time state updates instead of quadratic pairwise interactions, making them well suited for long-context LLM workloads. Recent variants such as [GLA](https://arxiv.org/abs/2312.06635), [KDA](http://arxiv.org/abs/2510.26692), [GDN](https://arxiv.org/abs/2412.06464), and [Lightning Attention](https://arxiv.org/abs/2405.17381) further improve expressiveness with gating, delta-style updates, and chunkwise decomposition.
 
-**cuLA** provides hand-tuned CuTeDSL implementations of these linear attention variants, targeting NVIDIA Blackwell (SM10X) and Hopper (SM90) GPUs. The standalone operators and primitives in `cula.kernels` use CuTeDSL without a C++ extension or an external FLA package. [Optional KDA training](cula/kda/README.md#training) uses Triton and a private, MIT-licensed subset of FLA for autograd and context parallelism.
+**cuLA** provides hand-tuned CuTeDSL implementations of these linear attention variants, targeting NVIDIA Blackwell (SM10X), Hopper (SM90), and Ampere (SM80) GPUs. The standalone operators and primitives in `cula.kernels` use CuTeDSL without a C++ extension or an external FLA package. [Optional KDA training](cula/kda/README.md#training) uses Triton and a private, MIT-licensed subset of FLA for autograd and context parallelism.
+
+On Ampere (SM80), cuLA supports Lightning Attention prefill (fixed and packed varlen) and decode (single-token, MTP, and KV-buffer paths), KDA prefill (MHA and grouped-value attention; fixed and packed varlen) and decode (single-token, packed, MTP, conv-MTP, and KV-buffer paths), and full `chunk_kda` training orchestration (forward + backward). GDN2 and context-parallel/distributed paths are not supported on SM80.
 
 > **⚠️ Early Stage:** cuLA is in its early development phase. Many kernels still have significant room for optimization, and the API may evolve. We warmly welcome contributions from the community — whether it's performance tuning, new algorithm support, bug fixes, or architectural improvements. Every contribution helps push the boundaries of linear attention on modern GPUs!
 
 ## Installation
 
-cuLA supports both **Hopper (SM90)** and **Blackwell (SM10X)** GPUs.
+cuLA supports **Ampere (SM80)**, **Hopper (SM90)**, and **Blackwell (SM10X)** GPUs.
 
-> **Requirements (Hopper & Blackwell):** Python 3.12+, CUDA Toolkit 12.9+, PyTorch 2.8.0+, and a matching `nvidia-cutlass-dsl` installation. cuLA does not build a C++/CUDA extension.
+> **Requirements (SM80, SM90 & SM10X):** Python 3.12+, CUDA Toolkit 12.9+, PyTorch 2.8.0+, and a matching `nvidia-cutlass-dsl` installation. cuLA does not build a C++/CUDA extension.
 
 > **Note:** The PyTorch CUDA version must match your system CUDA Toolkit version. Check with `nvcc --version` and `python -c "import torch; print(torch.version.cuda)"`.
 
@@ -100,6 +102,10 @@ See [the SM90 Lightning prefill pipeline](docs/lightning_attn_sm90.md) for the
 warp-group roles, WGMMA dataflow, pipeline stages, recurrent-state placement,
 and fixed/packed scheduling modes.
 
+Ampere (SM80) uses the same `lightning_attn_fwd` and
+`lightning_attn_fwd_varlen` entry points for fixed and packed variable-length
+prefill.
+
 ### KDA (Kimi Delta Attention) prefill
 
 ```python
@@ -136,10 +142,10 @@ print(f'Final state shape: {final_state.shape}')  # [2, 32, 128, 128]
 ```
 
 **Notes:**
-- `kda_prefill` is forward-only. Use `cula.kda.chunk_kda` for training or call the SM100 primitives directly.
+- `kda_prefill` is forward-only. Use `cula.kda.chunk_kda` for training (SM80, SM90, SM100) or call the SM100 primitives directly.
 - `safe_gate=True` is required by this path.
 - `beta` supports both `float32` and `bfloat16`; `initial_state` must be `float32`.
-- Grouped-value attention is supported when `V` heads (`HV`) are a positive multiple of Q/K heads (`H`); see the GVA shape contract in `USAGE.md`.
+- Grouped-value attention (GVA) is supported on SM80, SM90 and SM100 when `V` heads (`HV`) are a positive multiple of Q/K heads (`H`); GVA uses the serial prefill path and forced intracard CP raises. See the GVA shape contract in `USAGE.md`.
 - `cu_seqlens` (for variable-length sequences) must be `int32`.
 
 ## Usage
@@ -167,6 +173,11 @@ reported speedups for comparisons within a run.
   Prefill averaged **2.72×** over FLA across 28 configurations. On the 28
   long-sequence cases where CP engaged, its geometric mean speedup over
   serial FlashKDA was **4.29×**.
+- [KDA prefill and training on SM80](BENCHMARK_KDA_SM80.md) (CUDA 13.0).
+  Prefill averaged **1.53×** over FLA across 28 configurations; also covers
+  full `chunk_kda` training orchestration and the SM80 fused WY backward kernel.
+- [KDA decode on SM80](BENCHMARK_KDA_DECODE_SM80.md) (CUDA 13.0).
+  Single-token decode, MTP/conv-MTP, and KV-buffer variants.
 
 The commands below run the currently maintained benchmark entry points. The
 Blackwell KDA command is an intra-kernel microbenchmark; it does not reproduce
@@ -185,6 +196,9 @@ python benchmarks/bench_la_decode_vs_fla.py --heads 64 --head-dim 128
 python benchmarks/bench_kda_sm90_prefill.py --mode both
 python benchmarks/bench_kda_sm90_cp.py
 python benchmarks/bench_kda_bwd_wy_dqkg_sm90.py --mode both --heads 32
+
+# Ampere (SM80)
+python benchmarks/bench_kda_sm90_prefill.py --mode both --heads 64
 ```
 
 ## Tests
@@ -208,6 +222,8 @@ python tests/test_lightning_sm100_prefill.py
 python -m pytest tests/test_lightning_attn_prefill_dispatch.py tests/test_lightning_attn_prefill_sm90.py -v
 # Tests for Lightning Attention decode
 python -m pytest tests/test_lightning_decode.py -v
+# SM80 CuTeDSL kernels (require an SM80-family GPU)
+python -m pytest -m cula_full tests/test_lightning_attn_prefill_sm80.py tests/test_lightning_decode_sm80.py tests/test_kda_prefill_sm80.py tests/test_kda_chunk_sm80.py tests/test_kda_bwd_wy_dqkg_sm80.py tests/test_kda_decode_sm80_fp16.py tests/test_kda_conv_mtp_sm80.py tests/test_kda_flush_kvbuffer_sm80.py tests/test_la_decode_mtp_sm80.py tests/test_la_kvbuffer_sm80.py -v
 
 ```
 
@@ -252,6 +268,8 @@ See [REPO_LAYOUT.md](REPO_LAYOUT.md) for the full directory structure and a summ
   * [x] recompute wu
   * [x] chunk fwd o
 
+* [x] Full chunk KDA training orchestration on SM80 (forward + backward; no CP)
+
 * [ ] Modular GDN Forward / Backward Kernels (compatible with [Kimi CP](https://github.com/fla-org/flash-linear-attention/blob/main/fla/ops/cp/README.md))
 
 * [ ] Backward pass optimizations.
@@ -260,11 +278,11 @@ See [REPO_LAYOUT.md](REPO_LAYOUT.md) for the full directory structure and a summ
 
 **Inference**
 
-* [x] Lightning prefill kernel (SM90 & SM10X)
+* [x] Lightning prefill kernel (SM80, SM90 & SM10X)
 
-* [x] Lightning decode kernel (SM90 & SM10X)
+* [x] Lightning decode kernel (SM80, SM90 & SM10X)
 
-* [x] Fused KDA prefill kernel (SM90)
+* [x] Fused KDA prefill kernel (SM80 & SM90)
 
 * [ ] Fused KDA prefill kernel (SM10X)
 
