@@ -15,7 +15,7 @@ sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent.parent))
 
 from cula.kda import chunk_bwd
 from cula.ops.kda.index import prepare_chunk_indices
-from cula.ops.kda.sm80.bwd_wy_dqkg import BT, chunk_kda_bwd_wy_dqkg_fused
+from cula.ops.kda.sm80.bwd_wy_dqkg import BT, _check_state_extent, chunk_kda_bwd_wy_dqkg_fused
 
 pytestmark = [
     pytest.mark.kda_fast,
@@ -233,6 +233,47 @@ def test_sm80_bwd_wy_dqkg_dispatch():
     inputs, _, _ = _inputs(1, 64, 2, 2, seed=99)
     assert chunk_bwd._select_chunk_kda_bwd_wy_dqkg_fused(inputs["q"], inputs["v"]) is chunk_kda_bwd_wy_dqkg_fused
     assert chunk_bwd._select_chunk_kda_bwd_wy_dqkg_fused(inputs["q"], inputs["v"])(**inputs) is not None
+
+
+@pytest.mark.parametrize(
+    ("total_nt", "value_heads", "ok"),
+    [(2047, 64, True), (2048, 64, False), (131071, 1, True), (131072, 1, False)],
+)
+def test_sm80_bwd_wy_dqkg_state_extent_boundary(total_nt, value_heads, ok):
+    if ok:
+        _check_state_extent(total_nt, value_heads, D, D)
+    else:
+        with pytest.raises(ValueError, match="h/dH state elements"):
+            _check_state_extent(total_nt, value_heads, D, D)
+
+
+def test_sm80_bwd_wy_dqkg_rejects_oversized_state_extent_without_launch():
+    # 2049 one-token chunks at HV=64 reaches the signed 32-bit h/dH element offset limit.
+    B, T, H, HV = 1, 1, 1, 64
+    q = torch.zeros(B, T, H, D, dtype=torch.bfloat16, device="cuda")
+    v = torch.zeros(B, T, HV, D, dtype=torch.bfloat16, device="cuda")
+    g = torch.zeros(B, T, HV, D, dtype=torch.float32, device="cuda")
+    beta = torch.zeros(B, T, HV, dtype=torch.float32, device="cuda")
+    A = torch.zeros(B, T, HV, BT, dtype=torch.bfloat16, device="cuda")
+    cu = torch.tensor([0, T], dtype=torch.int32, device="cuda")
+    ci = torch.zeros(2049, 2, dtype=torch.int32, device="cuda")
+    empty = torch.empty(0, dtype=torch.bfloat16, device="cuda")
+    with pytest.raises(ValueError, match="h/dH state elements"):
+        chunk_kda_bwd_wy_dqkg_fused(
+            q=q,
+            k=q,
+            v=v,
+            v_new=v,
+            g=g,
+            beta=beta,
+            A=A,
+            h=empty,
+            do=v,
+            dh=empty,
+            dv=v,
+            cu_seqlens=cu,
+            chunk_indices=ci,
+        )
 
 
 def test_sm80_bwd_wy_dqkg_rejects_bad_inputs():

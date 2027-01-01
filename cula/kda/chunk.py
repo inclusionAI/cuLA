@@ -243,6 +243,14 @@ class ChunkKDAFunction(torch.autograd.Function):
         )
 
 
+def _total_chunks(B: int, T: int, cu_seqlens_cpu: torch.Tensor | None) -> int:
+    """Total chunk count for chunk_size=64 from shapes and the validated CPU offset mirror."""
+    if cu_seqlens_cpu is None:
+        return B * ((T + 63) // 64)
+    lengths = cu_seqlens_cpu[1:] - cu_seqlens_cpu[:-1]
+    return int(((lengths + 63) // 64).sum().item())
+
+
 @torch.compiler.disable
 def chunk_kda(
     q: torch.Tensor,
@@ -450,6 +458,13 @@ def chunk_kda(
     # gate and cumsum launches map batch and value heads to grid.z.
     if v.numel() >= 2**31:
         raise ValueError("KDA requires fewer than 2**31 value elements per device")
+    total_chunks = _total_chunks(B, T, cu_seqlens_cpu if cu_seqlens is not None else None)
+    state_elements = total_chunks * HV * K * V
+    if state_elements >= 2**31:
+        raise ValueError(
+            f"KDA requires fewer than 2**31 intermediate h/dH state elements per device, "
+            f"got {state_elements} ({total_chunks} chunks * {HV} heads * {K} * {V})"
+        )
     if B * HV > 65535:
         raise ValueError("KDA requires batch size times value heads <= 65535")
     if g.shape != (B, T, HV, K) or beta.shape != (B, T, HV):

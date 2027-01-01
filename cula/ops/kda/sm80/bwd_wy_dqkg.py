@@ -640,6 +640,15 @@ def _get_compiled_bwd_wy(H: int, HV: int, K: int, V: int, beta_dtype: torch.dtyp
     return compiled_fn
 
 
+def _check_state_extent(total_nt: int, HV: int, K: int, V: int) -> None:
+    state_elements = total_nt * HV * K * V
+    if state_elements >= 2**31:
+        raise ValueError(
+            f"SM80 bwd_wy_dqkg requires fewer than 2**31 intermediate h/dH state elements per device, "
+            f"got {state_elements} ({total_nt} chunks * {HV} heads * {K} * {V})"
+        )
+
+
 def chunk_kda_bwd_wy_dqkg_fused(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -754,6 +763,7 @@ def chunk_kda_bwd_wy_dqkg_fused(
     total_nt = int(chunk_indices.shape[0])
     if total_nt <= 0:
         raise ValueError("chunk_indices must contain at least one chunk")
+    _check_state_extent(total_nt, HV, K, V)
     for name, tensor in (("h", h), ("dh", dh)):
         if not isinstance(tensor, torch.Tensor):
             raise TypeError(f"{name} must be a tensor")
