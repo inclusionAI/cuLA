@@ -32,6 +32,7 @@ class FLACPContext:
     post_num_ranks: int | None = None
     conv1d_kernel_size: int | None = None
     pre_num_conv_tokens: int | None = None
+    head_exchange_counts: torch.Tensor | None = None  # [2, CP], preceding and following ranks
 
     def copy_for_backward(self) -> FLACPContext:
         """Create a copy for backward pass (useful when PP_SIZE > 1)."""
@@ -45,6 +46,7 @@ class FLACPContext:
             post_num_ranks=self.post_num_ranks,
             conv1d_kernel_size=self.conv1d_kernel_size,
             pre_num_conv_tokens=self.pre_num_conv_tokens,
+            head_exchange_counts=self.head_exchange_counts.clone() if self.head_exchange_counts is not None else None,
         )
 
     @property
@@ -66,6 +68,8 @@ def get_cp_cu_seqlens(
     rank: int | None = None,
     group: dist.ProcessGroup | None = None,
     conv1d_kernel_size: int | None = None,
+    *,
+    head_exchange: bool = False,
 ) -> FLACPContext:
     # 1. Initialize environment info
     if world_size is None:
@@ -140,8 +144,20 @@ def get_cp_cu_seqlens(
     # Whether current rank is the last in the sequence's processing chain
     is_last_rank = rank == last_rank_of_last_seq
 
+    counts = None
+    if head_exchange and world_size > 1:
+        ranks = torch.arange(world_size, device="cpu")
+        # An aligned cut belongs to the document on the right at the start of
+        # a slab and to the document on the left at its exclusive end.
+        first = torch.searchsorted(cu_seqlens_cpu[1:], ranks * part_len, right=True)
+        last = torch.searchsorted(cu_seqlens_cpu[:-1], (ranks + 1) * part_len)
+        preceding = ranks - cu_seqlens_cpu[first] // part_len
+        following = (cu_seqlens_cpu[last] - 1) // part_len - ranks
+        counts = torch.stack((preceding, following)).to(device=cu_seqlens.device, dtype=torch.int32, non_blocking=True)
+
     return FLACPContext(
         group=group,
+        head_exchange_counts=counts,
         cu_seqlens=local_cu_seqlens_gpu,
         cu_seqlens_cpu=local_cu_seqlens_cpu,
         is_last_rank=is_last_rank,
@@ -158,6 +174,8 @@ def build_cp_context(
     group: ProcessGroup,
     conv1d_kernel_size: int | None = None,
     cu_seqlens_cpu: torch.Tensor | None = None,
+    *,
+    head_exchange: bool = False,
 ) -> FLACPContext:
     """Build a CP context for the given cu_seqlens and process group.
 
@@ -166,8 +184,17 @@ def build_cp_context(
         group: Process group for CP communication.
         conv1d_kernel_size: Kernel size for convolution (optional).
         cu_seqlens_cpu: CPU version of cu_seqlens to avoid d2h transfer (optional).
+        head_exchange: Shard boundary merges by value head across equal token
+            partitions. Enable on every group member. Groups with fewer value
+            heads than ranks keep AllGather. The default is False.
 
     Returns:
         FLACPContext with computed cu_seqlens and rank information.
     """
-    return get_cp_cu_seqlens(cu_seqlens, cu_seqlens_cpu=cu_seqlens_cpu, group=group, conv1d_kernel_size=conv1d_kernel_size)
+    return get_cp_cu_seqlens(
+        cu_seqlens,
+        cu_seqlens_cpu=cu_seqlens_cpu,
+        group=group,
+        conv1d_kernel_size=conv1d_kernel_size,
+        head_exchange=head_exchange,
+    )
