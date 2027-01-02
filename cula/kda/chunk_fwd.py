@@ -21,7 +21,6 @@ import torch
 from cula._vendor.fla.ops.common.chunk_delta_h import chunk_gated_delta_rule_fwd_h as _triton_chunk_gated_delta_rule_fwd_h
 from cula._vendor.fla.ops.cp import FLACPContext
 from cula._vendor.fla.ops.cp.chunk_delta_h import (
-    chunk_gated_delta_rule_fwd_h_pre_process,
     compress_h0,
 )
 from cula._vendor.fla.ops.gla.chunk import chunk_gla_fwd_o_gk as _triton_chunk_gla_fwd_o_gk
@@ -29,6 +28,7 @@ from cula._vendor.fla.ops.kda.gate import kda_gate_chunk_cumsum
 from cula._vendor.fla.ops.utils import chunk_local_cumsum
 from cula._vendor.fla.ops.utils.constant import RCP_LN2
 from cula.kda._training_intra import chunk_kda_fwd_intra
+from cula.kda.cp_overlap import chunk_gated_delta_rule_fwd_h_pre_process_overlap
 from cula.ops.kda.cp_mode import CPMode, NotSplittableError
 from cula.utils import get_device_sm_version
 
@@ -191,7 +191,7 @@ def chunk_kda_fwd(
     )
 
     if cp_context is not None:
-        initial_state = chunk_gated_delta_rule_fwd_h_pre_process(
+        initial_state = chunk_gated_delta_rule_fwd_h_pre_process_overlap(
             k=kg,
             w=w,
             u=u,
