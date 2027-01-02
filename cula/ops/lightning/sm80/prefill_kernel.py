@@ -275,9 +275,10 @@ class LightningSm80PrefillKernel:
             for prev in cutlass.range(batch_idx, unroll=1):
                 prev_bos = cu_seqlens[prev]
                 prev_eos = cu_seqlens[prev + cutlass.Int32(1)]
-                if raw_bos < prev_eos:
-                    if prev_bos < raw_eos:
-                        overlap = cutlass.Int32(1)
+                if prev_bos < prev_eos:  # empty/inverted earlier ranges cannot overlap
+                    if raw_bos < prev_eos:
+                        if prev_bos < raw_eos:
+                            overlap = cutlass.Int32(1)
                 if cutlass.const_expr(not self.generated_state_indices):
                     if initial_state_indices[prev] == raw_state_idx:
                         duplicate = cutlass.Int32(1)

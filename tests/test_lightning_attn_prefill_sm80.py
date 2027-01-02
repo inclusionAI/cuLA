@@ -252,6 +252,30 @@ def test_sm80_packed_adjacent_range_at_previous_end_is_allowed() -> None:
     assert torch.equal(updated[1], initial_pool[1])
 
 
+@pytest.mark.parametrize("cu_values", [[8, 8, 0, 16], [12, 4, 0, 16]])
+@pytest.mark.parametrize("generated_indices", [False, True])
+def test_sm80_packed_empty_or_reversed_earlier_range_keeps_final_range(cu_values, generated_indices) -> None:
+    total, H, HV = 16, 1, 2
+    q, k, v, decay = _inputs(1, total, H, HV, seed=13)
+    cu = torch.tensor(cu_values, dtype=torch.int32, device="cuda")
+    pool = torch.randn(3, HV, HEAD_DIM, HEAD_DIM, dtype=torch.float32, device="cuda") * 0.1
+    initial_pool = pool.clone()
+    indices = None if generated_indices else torch.tensor([0, 1, 2], dtype=torch.int32, device="cuda")
+    out, updated = lightning_attn_fwd_varlen(q, k, v, decay, cu, state_pool=pool, initial_state_indices=indices)
+    _assert_slice_matches_tokenwise(out, updated, initial_pool, q, k, v, decay, 0, total, 2)
+    assert torch.equal(updated[0], initial_pool[0])
+    assert torch.equal(updated[1], initial_pool[1])
+
+    # Tokens outside every valid range remain zero while skipped slots stay untouched.
+    short_cu = torch.tensor([8, 8, 0, 12], dtype=torch.int32, device="cuda")
+    pool2 = initial_pool.clone()
+    out2, updated2 = lightning_attn_fwd_varlen(q, k, v, decay, short_cu, state_pool=pool2, initial_state_indices=indices)
+    _assert_slice_matches_tokenwise(out2, updated2, initial_pool, q, k, v, decay, 0, 12, 2)
+    assert torch.all(out2[:, 12:total] == 0)
+    assert torch.equal(updated2[0], initial_pool[0])
+    assert torch.equal(updated2[1], initial_pool[1])
+
+
 def test_sm80_packed_overlap_guard_is_cuda_graph_replay_safe() -> None:
     total, H, HV = 16, 1, 2
     q, k, v, decay = _inputs(1, total, H, HV, seed=12)
