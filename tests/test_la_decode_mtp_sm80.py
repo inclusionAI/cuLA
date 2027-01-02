@@ -524,6 +524,10 @@ def test_sm80_mtp_duplicate_offsets_first_writer_wins_and_readonly_sharing() -> 
     scale = D**-0.5
     decay = torch.full((H,), 0.2, device="cuda", dtype=torch.float32)
     q, k, v, state = _inputs(B, T, H, HV, seed=14)
+    # Distinct pool slots so an accidental read from slot 1 cannot match slot 0.
+    state[0].fill_(0.25)
+    state[1].fill_(-1.5)
+    assert not torch.equal(state[0], state[1])
     offsets = torch.tensor([0, 0], device="cuda", dtype=torch.int32)
     sentinel = 123.0
     o_got, s_got, inter_got = _run(q, k, v, state, decay, scale, T, cache=True, offsets=offsets, fill=sentinel)
@@ -535,10 +539,17 @@ def test_sm80_mtp_duplicate_offsets_first_writer_wins_and_readonly_sharing() -> 
     torch.testing.assert_close(s_got[:1], s_ref, atol=2e-3, rtol=2e-2)
     assert torch.equal(s_got[1], state[1])
 
-    # Read-only sharing (disabled state updates) still computes both rows.
+    # Read-only sharing (disabled state updates): both rows read slot 0.
     o_ro, s_ro, _ = _run(q, k, v, state, decay, scale, T, cache=False, disable=True, offsets=offsets, fill=sentinel)
     o_ref0, _, _ = _ref(q[:1], k[:1], v[:1], state[:1], decay, scale, T)
-    o_ref1, _, _ = _ref(q[1:], k[1:], v[1:], state[1:], decay, scale, T)
+    o_ref1, _, _ = _ref(q[1:], k[1:], v[1:], state[:1], decay, scale, T)
+    o_wrong0, _, _ = _ref(q[:1], k[:1], v[:1], state[1:], decay, scale, T)
+    o_wrong1, _, _ = _ref(q[1:], k[1:], v[1:], state[1:], decay, scale, T)
+    # A slot-1 read would be clearly distinguishable from the slot-0 reference.
+    assert _rmse_rel(o_wrong0, o_ref0) > 0.1
+    assert _rmse_rel(o_wrong1, o_ref1) > 0.1
     assert _rmse_rel(o_ro[:1], o_ref0) < 0.01
     assert _rmse_rel(o_ro[1:], o_ref1) < 0.01
+    assert _rmse_rel(o_ro[:1], o_wrong0) > 0.1
+    assert _rmse_rel(o_ro[1:], o_wrong1) > 0.1
     assert torch.equal(s_ro, state)
