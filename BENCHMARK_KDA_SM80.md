@@ -68,9 +68,10 @@ This command reproduces the timing tables only: it discards final states and doe
 ## GVA Prefill vs FLA (H=64, HV=128)
 
 Grouped-value attention prefill (native SM80 GVA from #165, `HV >= H`, `HV % H == 0`) on
-`NVIDIA A100-SXM4-40GB` (sm_80), CUDA 13.0, PyTorch 2.14.1+cu130, Triton 3.8.0,
-nvidia-cutlass-dsl 4.8.1, FLA v0.5.0, at commit `6b25e4d`. Inputs are BF16, `H=64`,
-`HV=128`, `D=128`, `safe_gate=True`, no initial state; same 25 warmup / 100 measured
+an NVIDIA SM80 (Ampere) GPU, CUDA 13.0, PyTorch 2.14.1+cu130, Triton 3.8.0,
+nvidia-cutlass-dsl 4.8.1, FLA v0.5.0, at commit `6b25e4d`. Inputs use BF16 for Q, K, V and g,
+and FP32 for beta probabilities, `A_log`, and `dt_bias`; `H=64`, `HV=128`, `D=128`,
+`safe_gate=True`, no initial state. Timing uses the same 25 warmup / 100 measured
 CUDA-event iterations aggregated by IQR mean as the MHA tables above.
 
 ```bash
