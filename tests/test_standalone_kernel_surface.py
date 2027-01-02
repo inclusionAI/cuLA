@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 import torch
 
+import cula.kernels.gdn as gdn
 import cula.kernels.kda as kda
 import cula.kernels.lightning as lightning
 from cula.kernels import get_kernel, list_kernels
@@ -64,7 +65,7 @@ assert not any(name.startswith("cula._vendor.fla") for name in sys.modules)
 
 
 def test_registry_names_are_exported():
-    namespaces = {"kda": kda, "lightning": lightning}
+    namespaces = {"kda": kda, "lightning": lightning, "gdn": gdn}
     registered_by_family = {family: set() for family in namespaces}
     for spec in list_kernels():
         assert spec.name in namespaces[spec.family].__all__

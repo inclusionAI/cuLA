@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
-KernelFamily = Literal["kda", "lightning"]
+KernelFamily = Literal["kda", "lightning", "gdn"]
 KernelLevel = Literal["operator", "composite", "primitive"]
 KernelStatus = Literal["stable", "specialized", "experimental"]
 
@@ -213,6 +213,102 @@ _KERNELS = (
         ("sm80", "sm90+"),
         "specialized",
         "Fused Lightning Attention state/KV-buffer update.",
+    ),
+    KernelSpec(
+        "gdn_decode",
+        "gdn",
+        "operator",
+        ("sm90",),
+        "stable",
+        "Hopper SM90 single-token Gated DeltaNet (GDN) recurrent decode with native GVA support.",
+    ),
+    KernelSpec(
+        "gdn_packed_decode",
+        "gdn",
+        "operator",
+        ("sm90",),
+        "stable",
+        "Hopper SM90 packed single-token GDN decode.",
+    ),
+    KernelSpec(
+        "gdn_decode_mtp",
+        "gdn",
+        "operator",
+        ("sm90",),
+        "specialized",
+        "Hopper SM90 GDN multi-token prediction (MTP) verify/decode.",
+    ),
+    KernelSpec(
+        "gdn_decode_mtp_recurrent",
+        "gdn",
+        "operator",
+        ("sm90",),
+        "specialized",
+        "Hopper SM90 recurrent GDN MTP decode.",
+    ),
+    KernelSpec(
+        "gdn_decode_mtp_recurrent_ws",
+        "gdn",
+        "operator",
+        ("sm90",),
+        "specialized",
+        "Hopper SM90 workspace-managed recurrent GDN MTP decode.",
+    ),
+    KernelSpec(
+        "gdn_varlen_decode_mtp",
+        "gdn",
+        "operator",
+        ("sm90",),
+        "specialized",
+        "Hopper SM90 continuous-batching variable-length GDN decode/MTP.",
+    ),
+    KernelSpec(
+        "gdn_conv_decode_mtp_verify",
+        "gdn",
+        "operator",
+        ("sm90",),
+        "specialized",
+        "Hopper SM90 fused Short-Conv1d(W=4) + SiLU + L2Norm + GDN MTP verification.",
+    ),
+    KernelSpec(
+        "gdn_conv_decode_mtp_gated_norm",
+        "gdn",
+        "operator",
+        ("sm90",),
+        "specialized",
+        "Hopper SM90 fused Short-Conv1d(W=4) + GDN MTP + gated RMSNorm.",
+    ),
+    KernelSpec(
+        "gdn_conv_decode_mtp_kvbuffer",
+        "gdn",
+        "operator",
+        ("sm90",),
+        "specialized",
+        "Hopper SM90 fused Short-Conv1d(W=4) + GDN MTP verification with speculative KV-buffer.",
+    ),
+    KernelSpec(
+        "gdn_flush_kvbuffer",
+        "gdn",
+        "operator",
+        ("sm90",),
+        "specialized",
+        "Flush accepted speculative tokens into one GDN state pool.",
+    ),
+    KernelSpec(
+        "gdn_flush_kvbuffer_and_conv",
+        "gdn",
+        "operator",
+        ("sm90",),
+        "specialized",
+        "Fused speculative commit flushing GDN KV-buffer state and conv_state rollback.",
+    ),
+    KernelSpec(
+        "gdn_flush_kvbuffer_all_layers",
+        "gdn",
+        "operator",
+        ("sm90",),
+        "specialized",
+        "Single-launch multi-layer flush of accepted speculative tokens across GDN state pools.",
     ),
 )
 
