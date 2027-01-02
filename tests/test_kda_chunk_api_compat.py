@@ -268,3 +268,47 @@ def test_reject_unsupported_launch_sizes(tokens, heads, error):
     x = torch.empty((1, tokens, heads, 128), dtype=torch.bfloat16, device="meta")
     with pytest.raises(ValueError, match=error):
         chunk.chunk_kda(x, x, x, x, x[..., 0])
+
+
+def _meta_inputs(batch, tokens, qk_heads, value_heads):
+    q = torch.empty((batch, tokens, qk_heads, 128), dtype=torch.bfloat16, device="meta")
+    v = torch.empty((batch, tokens, value_heads, 128), dtype=torch.bfloat16, device="meta")
+    g = torch.empty((batch, tokens, value_heads, 128), dtype=torch.float32, device="meta")
+    beta = torch.empty((batch, tokens, value_heads), dtype=torch.bfloat16, device="meta")
+    return q, q.clone(), v, g, beta
+
+
+def test_chunk_total_chunks_from_shapes_and_cpu_offsets():
+    assert chunk._total_chunks(2, 65, None) == 4
+    cu = torch.tensor([0, 1, 1, 65], dtype=torch.int32)
+    assert chunk._total_chunks(1, 64, cu) == 2
+
+
+@pytest.mark.parametrize(
+    ("batch", "tokens", "value_heads", "cu"),
+    [
+        (1, 2048, 64, torch.arange(0, 2049, dtype=torch.int32)),
+        (1, 2049, 64, torch.arange(0, 2050, dtype=torch.int32)),
+        (1, 192, 65535, None),
+    ],
+)
+def test_reject_oversized_intermediate_state_without_launching(batch, tokens, value_heads, cu):
+    q, k, v, g, beta = _meta_inputs(batch, tokens, 1, value_heads)
+    with pytest.raises(ValueError, match="h/dH state elements"):
+        chunk.chunk_kda(q, k, v, g, beta, cu_seqlens=cu, cu_seqlens_cpu=cu)
+
+
+def test_accepts_state_extent_below_limit_shape_without_launching(monkeypatch):
+    captured = None
+
+    def fake_apply(*args):
+        nonlocal captured
+        captured = args
+        return args[2], None
+
+    monkeypatch.setattr(chunk.ChunkKDAFunction, "apply", fake_apply)
+    cu = torch.arange(0, 2048, dtype=torch.int32)
+    q, k, v, g, beta = _meta_inputs(1, 2047, 1, 64)
+    out = chunk.chunk_kda(q, k, v, g, beta, cu_seqlens=cu, cu_seqlens_cpu=cu)
+    assert captured is not None
+    assert out[0] is v and out[1] is None
